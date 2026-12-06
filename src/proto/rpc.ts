@@ -1,0 +1,346 @@
+/**
+ * JSON-RPC method params and results, and notification params (SPEC section 4), as Zod schemas.
+ *
+ * Every object is `z.looseObject`: an unknown field is accepted and kept. An event or delta of a type
+ * this build does not know is accepted too, so a client can receive what a newer daemon wrote.
+ */
+import { z } from "zod";
+import { SnapshotSchema, ThreadInfoSchema } from "./events.js";
+
+export const PROTOCOL = 1;
+
+// ---------------------------------------------------------------- error codes
+
+/** JSON-RPC error codes. The reserved ones are the spec's; the rest are application codes. */
+export const code = {
+  PARSE: -32700,
+  INVALID_REQUEST: -32600,
+  METHOD_NOT_FOUND: -32601,
+  INVALID_PARAMS: -32602,
+  INTERNAL: -32603,
+  THREAD_NOT_FOUND: -32001,
+  BOARD_NOT_FOUND: -32002,
+  /** A board operation the rules refuse (EPERM and EINVALID); the message says why. */
+  REFUSED: -32004,
+  HANDSHAKE: -32003,
+  SHUTTING_DOWN: -32005,
+  UNKNOWN_MODEL: -32007,
+} as const;
+
+// ---------------------------------------------------------------- notification names
+
+export const notify = {
+  THREAD_EVENT: "thread.event",
+  THREAD_DELTA: "thread.delta",
+  THREAD_SNAPSHOT: "thread.snapshot",
+  SHUTTING_DOWN: "daemon.shutting_down",
+  BOARD_EVENT: "board.event",
+  TRACE_EVENT: "trace.event",
+} as const;
+
+// ---------------------------------------------------------------- primitives
+
+const ThreadIdSchema = z.number().int();
+const SeqSchema = z.number().int().nonnegative();
+const CountSchema = z.number().int().nonnegative();
+const MillisSchema = z.number().int();
+
+/**
+ * An event with only its type checked. The full `EventSchema` rejects a type this build does not
+ * know, so the wire schema must not use it.
+ */
+const WireEventSchema = z.looseObject({ type: z.string() });
+
+/** A stored envelope as sent on the wire: the event is only checked for its type. */
+const WireEnvelopeSchema = z.looseObject({
+  thread: ThreadIdSchema,
+  seq: SeqSchema,
+  at_ms: MillisSchema,
+  event: WireEventSchema,
+});
+
+const ClientInfoSchema = z.looseObject({ name: z.string(), version: z.string() });
+
+const DaemonInfoSchema = z.looseObject({
+  version: z.string(),
+  /** Empty from a daemon that predates the field. */
+  build: z.string().default(""),
+  pid: CountSchema,
+  started_ms: MillisSchema,
+});
+
+// ---------------------------------------------------------------- board shapes
+
+const BoardIdSchema = z.number().int().positive();
+const HandleSchema = z.string().min(1);
+
+export const BoardInfoSchema = z.looseObject({
+  id: BoardIdSchema,
+  cwd: z.string(),
+  project_root: z.string(),
+  title: z.string().nullable(),
+  head_seq: SeqSchema,
+  created_ms: MillisSchema,
+  updated_ms: MillisSchema,
+  working: CountSchema,
+});
+
+export const MemberStateSchema = z.looseObject({ state: z.string() });
+
+export const MemberInfoSchema = z.looseObject({
+  handle: HandleSchema,
+  permission: z.string(),
+  owner: HandleSchema.nullable(),
+  driver: z.string().nullable(),
+  cwd: z.string(),
+  options: z.record(z.string(), z.unknown()),
+  joined_seq: SeqSchema,
+  joined_ms: MillisSchema,
+  board_cursor: SeqSchema,
+  status: MemberStateSchema,
+});
+
+export const BoardThreadSchema = z.looseObject({
+  id: z.number().int().positive(),
+  slug: z.string(),
+  title: z.string().nullable(),
+  created_by: HandleSchema,
+  participants: z.union([z.literal("all"), z.array(HandleSchema)]),
+});
+
+export const PostViewSchema = z.looseObject({
+  seq: SeqSchema,
+  thread: z.number().int().positive(),
+  at_ms: MillisSchema,
+  author: HandleSchema,
+  kind: z.string(),
+  body: z.string(),
+  wake: z.array(HandleSchema),
+  refs: z.array(HandleSchema),
+  reply_to: SeqSchema.nullable(),
+  origin: z.string(),
+});
+
+const WireBoardEnvelopeSchema = z.looseObject({ board: BoardIdSchema, seq: SeqSchema, at_ms: MillisSchema, event: WireEventSchema });
+const WireTraceEnvelopeSchema = z.looseObject({
+  board: BoardIdSchema,
+  handle: HandleSchema,
+  seq: SeqSchema,
+  at_ms: MillisSchema,
+  event: WireEventSchema,
+});
+
+function boardMethods() {
+  return {
+    "board.create": {
+      params: z.looseObject({
+        cwd: z.string(),
+        title: z.string().optional(),
+        /** The lead's model; omitted: the default model. */
+        model: z.string().optional(),
+        /** Add a lead (`@lead`, orchestrator). Default true. */
+        lead: z.boolean().default(true),
+        /** A first message from the human in #main, waking the lead. */
+        text: z.string().optional(),
+      }),
+      result: z.looseObject({ board: BoardInfoSchema }),
+    },
+    "board.list": {
+      params: z.looseObject({}).prefault({}),
+      result: z.looseObject({ boards: z.array(BoardInfoSchema) }),
+    },
+    "board.get": {
+      params: z.looseObject({ board: BoardIdSchema, posts: CountSchema.max(500).default(50) }),
+      result: z.looseObject({
+        board: BoardInfoSchema,
+        threads: z.array(BoardThreadSchema),
+        members: z.array(MemberInfoSchema),
+        posts: z.array(PostViewSchema),
+      }),
+    },
+    "board.post": {
+      params: z.looseObject({
+        board: BoardIdSchema,
+        /** Slug ("main"), "t3" or an id. Default "main". */
+        thread: z.union([z.string(), z.number().int().positive()]).default("main"),
+        body: z.string(),
+        /** Who it wakes. Omitted in #main: the lead. Omitted elsewhere: nobody. */
+        wake: z.array(z.string()).optional(),
+        reply_to: SeqSchema.optional(),
+      }),
+      result: z.looseObject({
+        seq: SeqSchema,
+        thread: z.number().int().positive(),
+        woke: z.array(HandleSchema),
+        added: z.array(HandleSchema),
+      }),
+    },
+    "board.events": {
+      params: z.looseObject({ board: BoardIdSchema, after_seq: SeqSchema.default(0), limit: CountSchema.max(500).optional() }),
+      result: z.looseObject({ events: z.array(WireBoardEnvelopeSchema), head_seq: SeqSchema }),
+    },
+    "board.subscribe": {
+      params: z.looseObject({ board: BoardIdSchema, after_seq: SeqSchema.default(0) }),
+      result: z.looseObject({ subscription: CountSchema, head_seq: SeqSchema }),
+    },
+    "board.unsubscribe": {
+      params: z.looseObject({ subscription: CountSchema }),
+      result: z.looseObject({}),
+    },
+    "member.add": {
+      params: z.looseObject({
+        board: BoardIdSchema,
+        handle: z.string(),
+        permission: z.enum(["orchestrator", "worker"]).default("worker"),
+        model: z.string().optional(),
+        owner: z.string().optional(),
+      }),
+      result: z.looseObject({ member: MemberInfoSchema }),
+    },
+    "member.retire": {
+      params: z.looseObject({ board: BoardIdSchema, handle: z.string() }),
+      result: z.looseObject({ retired: z.array(HandleSchema) }),
+    },
+    "trace.events": {
+      params: z.looseObject({
+        board: BoardIdSchema,
+        handle: z.string(),
+        after_seq: SeqSchema.default(0),
+        limit: CountSchema.max(500).optional(),
+      }),
+      result: z.looseObject({ events: z.array(WireTraceEnvelopeSchema), head_seq: SeqSchema }),
+    },
+    "trace.subscribe": {
+      params: z.looseObject({ board: BoardIdSchema, handle: z.string(), after_seq: SeqSchema.default(0) }),
+      result: z.looseObject({ subscription: CountSchema, head_seq: SeqSchema }),
+    },
+  } as const;
+}
+
+/** `board.event`: one stored board envelope, flat. */
+export const BoardEventNoteSchema = z.looseObject({
+  subscription: CountSchema,
+  board: BoardIdSchema,
+  seq: SeqSchema,
+  at_ms: MillisSchema,
+  event: WireEventSchema,
+});
+export type BoardEventNote = z.infer<typeof BoardEventNoteSchema>;
+
+/** `trace.event`: one stored trace envelope, flat. */
+export const TraceEventNoteSchema = z.looseObject({
+  subscription: CountSchema,
+  board: BoardIdSchema,
+  handle: HandleSchema,
+  seq: SeqSchema,
+  at_ms: MillisSchema,
+  event: WireEventSchema,
+});
+export type TraceEventNote = z.infer<typeof TraceEventNoteSchema>;
+
+// ---------------------------------------------------------------- methods
+
+/** Params of a method called with no params at all: an empty object, or none. */
+const NoParamsSchema = z.looseObject({}).prefault({});
+
+export const methods = {
+  initialize: {
+    params: z.looseObject({ protocol: z.number().int(), client: ClientInfoSchema }),
+    result: z.looseObject({ protocol: z.number().int(), daemon: DaemonInfoSchema }),
+  },
+  "daemon.status": {
+    params: NoParamsSchema,
+    result: z.looseObject({
+      uptime_ms: z.number().int(),
+      /** Absent (0) from a daemon that predates the field. */
+      started_ms: MillisSchema.default(0),
+      /** Absent (empty) from a daemon that predates the field. */
+      build: z.string().default(""),
+      running: CountSchema,
+      threads_loaded: CountSchema,
+      /** Absent (0) from a daemon without boards. */
+      boards_loaded: CountSchema.default(0),
+      members_working: CountSchema.default(0),
+      connections: CountSchema,
+    }),
+  },
+  "daemon.shutdown": {
+    params: z
+      .looseObject({
+        force: z.boolean().default(false),
+        reason: z.string().nullable().optional(),
+      })
+      .prefault({}),
+    result: z.looseObject({}),
+  },
+  "thread.create": {
+    params: z.looseObject({
+      cwd: z.string(),
+      model: z.string().optional(),
+      text: z.string().optional(),
+    }),
+    result: z.looseObject({
+      thread: ThreadInfoSchema,
+      disposition: z.literal("started").nullable(),
+    }),
+  },
+  "thread.get": {
+    params: z.looseObject({ thread: ThreadIdSchema }),
+    result: z.looseObject({ thread: ThreadInfoSchema, snapshot: SnapshotSchema }),
+  },
+  "thread.subscribe": {
+    params: z.looseObject({ thread: ThreadIdSchema, after_seq: SeqSchema.default(0) }),
+    result: z.looseObject({ subscription: CountSchema, head_seq: SeqSchema }),
+  },
+  "thread.unsubscribe": {
+    params: z.looseObject({ subscription: CountSchema }),
+    result: z.looseObject({}),
+  },
+  "thread.events": {
+    params: z.looseObject({
+      thread: ThreadIdSchema,
+      after_seq: SeqSchema.default(0),
+      before_seq: SeqSchema.optional(),
+      limit: CountSchema.max(500).optional(),
+    }),
+    result: z.looseObject({ events: z.array(WireEnvelopeSchema), head_seq: SeqSchema }),
+  },
+  ...boardMethods(),
+} as const;
+
+export type MethodName = keyof typeof methods;
+export type Params<M extends MethodName> = z.infer<(typeof methods)[M]["params"]>;
+export type Result<M extends MethodName> = z.infer<(typeof methods)[M]["result"]>;
+
+// ---------------------------------------------------------------- notifications
+
+/** `thread.event`: one stored envelope, flat. */
+export const EventNoteSchema = z.looseObject({
+  subscription: CountSchema,
+  thread: ThreadIdSchema,
+  seq: SeqSchema,
+  at_ms: MillisSchema,
+  event: WireEventSchema,
+});
+export type EventNote = z.infer<typeof EventNoteSchema>;
+
+/** `thread.delta`: an ephemeral streaming update, nested under `delta`. */
+export const DeltaNoteSchema = z.looseObject({
+  subscription: CountSchema,
+  thread: ThreadIdSchema,
+  after_seq: SeqSchema,
+  delta: z.looseObject({ kind: z.string() }),
+});
+export type DeltaNote = z.infer<typeof DeltaNoteSchema>;
+
+/** `thread.snapshot`: the thread's state as of now. */
+export const SnapshotNoteSchema = z.looseObject({
+  subscription: CountSchema,
+  thread: ThreadIdSchema,
+  snapshot: SnapshotSchema,
+});
+export type SnapshotNote = z.infer<typeof SnapshotNoteSchema>;
+
+/** `daemon.shutting_down`: the daemon is stopping; `reason` says why. */
+export const ShuttingDownNoteSchema = z.looseObject({ reason: z.string() });
+export type ShuttingDownNote = z.infer<typeof ShuttingDownNoteSchema>;
