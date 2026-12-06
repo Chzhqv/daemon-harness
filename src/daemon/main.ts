@@ -1,0 +1,331 @@
+/**
+ * The long-lived daemon process (SPEC section 8): lock, startup, serving, shutdown.
+ *
+ * Nothing a client, a closed pipe or a bug in one request does may take the process down. After the
+ * lock is taken the daemon writes only to daemon.log.
+ */
+import { appendFileSync, chmodSync, mkdirSync, rmSync } from "node:fs";
+import type { Socket } from "node:net";
+import { statePaths, assertSocketPathFits } from "../paths.js";
+import { notify } from "../proto/rpc.js";
+import { listenUnix, type UnixServer } from "../rpc/unix.js";
+import { serveConnection, type Connection } from "../rpc/server.js";
+import { buildString, VERSION } from "../version.js";
+import { DaemonHandler, type DaemonControl } from "./handler.js";
+import { acquireDaemonLock, type DaemonLock } from "./lock.js";
+import { sweepOrphans } from "./orphans.js";
+import { ThreadRegistry } from "./registry.js";
+import { BoardHub } from "../board/hub.js";
+import { BoardStore } from "../board/store.js";
+
+export interface RunDaemonOptions {
+  /** Default: os.homedir(). */
+  home?: string;
+}
+
+/** How long runs get to stop before shutdown carries on regardless. */
+const INTERRUPT_CAP_MS = 5000;
+/** How long ended connections get to close before they are destroyed. */
+const END_CONNECTIONS_MS = 500;
+
+const noop = (): void => {};
+
+function describe(err: unknown): string {
+  if (err instanceof Error) return err.stack ?? err.message;
+  try {
+    return String(err);
+  } catch {
+    return "(unprintable)";
+  }
+}
+
+function writeStdout(text: string): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, 1000);
+    try {
+      process.stdout.write(text, () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    } catch {
+      clearTimeout(timer);
+      resolve();
+    }
+  });
+}
+
+/**
+ * Runs the daemon until it has shut down. Resolves with the exit code (0). Rejects only when startup
+ * fails, after giving the lock back.
+ */
+export async function runDaemon(options: RunDaemonOptions = {}): Promise<number> {
+  const paths = statePaths(options.home);
+
+  let logging = false;
+  const log = (msg: string): void => {
+    if (!logging) return;
+    try {
+      appendFileSync(paths.log, `${JSON.stringify({ at: new Date().toISOString(), msg })}\n`);
+    } catch {
+      // the log is the last place a failure can be reported
+    }
+  };
+
+  // ---- process-wide handlers; all removed when this function settles
+  const removers: Array<() => void> = [];
+  const listen = (emitter: NodeJS.EventEmitter, event: string, fn: (...args: never[]) => void): void => {
+    emitter.on(event, fn as (...args: unknown[]) => void);
+    removers.push(() => {
+      emitter.removeListener(event, fn as (...args: unknown[]) => void);
+    });
+  };
+  const removeHandlers = (): void => {
+    for (const remove of removers.splice(0)) {
+      try {
+        remove();
+      } catch {
+        // nothing to do
+      }
+    }
+  };
+
+  let stopping = false;
+  let listener: UnixServer | null = null;
+  let lock: DaemonLock | null = null;
+  let registry: ThreadRegistry | null = null;
+  let boardStore: BoardStore | null = null;
+  let hub: BoardHub | null = null;
+  const live = new Map<Socket, Connection>();
+  let onNoConnections: (() => void) | null = null;
+
+  let markStartupDone: () => void = noop;
+  const startupSettled = new Promise<void>((resolve) => {
+    markStartupDone = resolve;
+  });
+  let markStopped: () => void = noop;
+  const stopped = new Promise<void>((resolve) => {
+    markStopped = resolve;
+  });
+
+  const teardown = async (reason: string): Promise<void> => {
+    try {
+      await startupSettled;
+      log(`shutting down: ${reason}`);
+
+      try {
+        await listener?.close();
+      } catch (err) {
+        log(`closing the listener failed: ${describe(err)}`);
+      }
+
+      for (const connection of live.values()) {
+        try {
+          connection.notify(notify.SHUTTING_DOWN, { reason });
+        } catch {
+          // Connection.notify never throws; belt and braces
+        }
+      }
+
+      const activeRegistry = registry;
+      if (activeRegistry !== null) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            log(`runs did not stop within ${INTERRUPT_CAP_MS} ms; carrying on`);
+            resolve();
+          }, INTERRUPT_CAP_MS);
+          Promise.resolve()
+            .then(() => Promise.all([activeRegistry.interruptAll(), hub?.interruptAll()]))
+            .catch((err: unknown) => log(`interrupting runs failed: ${describe(err)}`))
+            .finally(() => {
+              clearTimeout(timer);
+              resolve();
+            });
+        });
+        try {
+          activeRegistry.closeAll();
+        } catch (err) {
+          log(`closing threads failed: ${describe(err)}`);
+        }
+        try {
+          hub?.closeAll();
+          boardStore?.close();
+        } catch (err) {
+          log(`closing boards failed: ${describe(err)}`);
+        }
+      }
+
+      if (live.size > 0) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            onNoConnections = null;
+            for (const socket of live.keys()) socket.destroy();
+            resolve();
+          }, END_CONNECTIONS_MS);
+          onNoConnections = () => {
+            clearTimeout(timer);
+            onNoConnections = null;
+            resolve();
+          };
+          for (const socket of live.keys()) {
+            try {
+              socket.end();
+            } catch {
+              socket.destroy();
+            }
+          }
+        });
+      }
+
+      if (listener !== null) {
+        try {
+          rmSync(paths.socket, { force: true });
+        } catch (err) {
+          log(`removing the socket failed: ${describe(err)}`);
+        }
+      }
+      try {
+        await lock?.release();
+      } catch (err) {
+        log(`releasing the lock failed: ${describe(err)}`);
+      }
+      log("stopped");
+    } catch (err) {
+      log(`shutdown failed: ${describe(err)}`);
+      try {
+        await lock?.release();
+      } catch {
+        // gone with the process anyway
+      }
+    } finally {
+      markStopped();
+    }
+  };
+
+  let shutdownPromise: Promise<void> | null = null;
+  const shutdown = (reason: string): Promise<void> => {
+    stopping = true;
+    shutdownPromise ??= teardown(reason);
+    return shutdownPromise;
+  };
+
+  // A closed pipe on stdout or stderr must not kill the daemon.
+  for (const name of ["stdout", "stderr"] as const) {
+    try {
+      listen(process[name], "error", noop);
+    } catch {
+      // no such stream; nothing to guard
+    }
+  }
+  listen(process, "SIGHUP", noop);
+  listen(process, "SIGTERM", () => void shutdown("signal"));
+  listen(process, "SIGINT", () => void shutdown("signal"));
+  listen(process, "uncaughtException", (err: unknown) => log(`uncaught exception: ${describe(err)}`));
+  listen(process, "unhandledRejection", (reason: unknown) => log(`unhandled rejection: ${describe(reason)}`));
+
+  try {
+    // 1. state directory
+    mkdirSync(paths.stateDir, { recursive: true });
+    chmodSync(paths.stateDir, 0o700);
+
+    // 2. lock
+    lock = await acquireDaemonLock(paths.stateDir);
+    if (lock === null) {
+      await writeStdout("daemon already running\n");
+      markStartupDone();
+      removeHandlers();
+      return 0;
+    }
+
+    // 3. log
+    assertSocketPathFits(paths.socket);
+    logging = true;
+    log(`daemon starting: pid ${process.pid}, build ${buildString()}`);
+
+    // 4. orphans
+    const threads = new ThreadRegistry({ paths, logMessage: log });
+    registry = threads;
+    if (!stopping) {
+      const ended = await sweepOrphans(paths.processGroupsDir, log);
+      log(`orphan sweep: ${ended} process group(s) ended`);
+    }
+
+    // 5. recovery
+    if (!stopping) {
+      try {
+        const { recovered, failed } = threads.recoverAll();
+        log(`recovered ${recovered.length} thread(s), ${failed.length} failed`);
+      } catch (err) {
+        log(`recovery failed: ${describe(err)}`);
+      }
+      // Boards: a store that cannot open is a startup error, so it never runs half-loaded.
+      boardStore = BoardStore.open(paths.db);
+      hub = new BoardHub({ store: boardStore, paths, logMessage: log });
+      const loaded = hub.loadAll();
+      log(`loaded ${loaded.boards} board(s), closed ${loaded.interrupted} interrupted run(s)`);
+    }
+
+    // 6. serve
+    if (!stopping) {
+      const control: DaemonControl = {
+        info: { version: VERSION, build: buildString(), pid: process.pid, started_ms: Date.now() },
+        get connections(): number {
+          return live.size;
+        },
+        get stopping(): boolean {
+          return stopping;
+        },
+        shutdown(reason: string | null): void {
+          void shutdown(reason ?? "requested");
+        },
+      };
+      const handler = new DaemonHandler({
+        registry: threads,
+        control,
+        ...(hub !== null && boardStore !== null ? { boards: { hub, store: boardStore } } : {}),
+      });
+      rmSync(paths.socket, { force: true }); // stale: we hold the lock
+      listener = await listenUnix(paths.socket, (socket) => {
+        if (stopping) {
+          socket.destroy();
+          return;
+        }
+        const connection = serveConnection(socket, handler);
+        live.set(socket, connection);
+        const gone = (): void => {
+          if (live.delete(socket) && live.size === 0) onNoConnections?.();
+        };
+        socket.once("close", gone);
+        if (socket.closed) gone();
+      });
+      log(`listening on ${paths.socket}`);
+      // Members whose runs a crash or stop cut short are woken again now.
+      hub?.startAll();
+    }
+  } catch (err) {
+    stopping = true;
+    log(`startup failed: ${describe(err)}`);
+    markStartupDone();
+    if (listener !== null) {
+      try {
+        await listener.close();
+      } catch {
+        // going down anyway
+      }
+    }
+    try {
+      await lock?.release();
+    } catch {
+      // gone with the process anyway
+    }
+    removeHandlers();
+    throw err;
+  }
+
+  markStartupDone();
+  try {
+    await stopped;
+  } finally {
+    removeHandlers();
+  }
+  return 0;
+}

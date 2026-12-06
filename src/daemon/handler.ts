@@ -1,0 +1,318 @@
+/**
+ * The daemon's RPC method handler (SPEC section 4). One instance serves every connection; the only
+ * per-connection state is whether it has initialized and its subscriptions.
+ *
+ * A closing connection drops its subscriptions and nothing else: no thread and no run is touched.
+ */
+import { code, methods, notify, PROTOCOL, type MethodName } from "../proto/rpc.js";
+import { RpcError } from "../rpc/error.js";
+import type { Connection, RequestContext, RpcHandler } from "../rpc/server.js";
+import { BoardError } from "../board/board.js";
+import type { BoardHub } from "../board/hub.js";
+import type { BoardStore } from "../board/store.js";
+import { LogPump } from "../board/subscription.js";
+import { HUMAN, MAIN_THREAD } from "../proto/board.js";
+import { InvalidCwd, ThreadLoadError, ThreadNotFound, ThreadRegistry, UnknownModel } from "./registry.js";
+import { Subscription } from "./subscription.js";
+
+export interface DaemonControl {
+  readonly info: { version: string; build: string; pid: number; started_ms: number };
+  readonly connections: number;
+  readonly stopping: boolean;
+  shutdown(reason: string | null): void;
+}
+
+export interface DaemonHandlerOptions {
+  registry: ThreadRegistry;
+  control: DaemonControl;
+  /** Boards; absent in tests that only exercise threads. */
+  boards?: { hub: BoardHub; store: BoardStore };
+}
+
+interface ConnectionState {
+  initialized: boolean;
+  readonly subscriptions: Map<number, { stop(): void }>;
+}
+
+/** Process-wide, so a subscription id is unique across connections. */
+let nextSubscriptionId = 1;
+
+function mapError(err: unknown): unknown {
+  if (err instanceof RpcError) return err;
+  if (err instanceof ThreadNotFound) return new RpcError(code.THREAD_NOT_FOUND, err.message);
+  if (err instanceof UnknownModel) return new RpcError(code.UNKNOWN_MODEL, err.message);
+  if (err instanceof InvalidCwd) return new RpcError(code.INVALID_PARAMS, err.message);
+  if (err instanceof ThreadLoadError) return new RpcError(code.INTERNAL, err.message);
+  if (err instanceof BoardError) {
+    return new RpcError(err.code === "ENOTFOUND" ? code.BOARD_NOT_FOUND : code.REFUSED, `${err.code}: ${err.message}`);
+  }
+  return err;
+}
+
+function isMethod(name: string): name is MethodName {
+  return Object.hasOwn(methods, name);
+}
+
+export class DaemonHandler implements RpcHandler {
+  readonly #registry: ThreadRegistry;
+  readonly #control: DaemonControl;
+  readonly #boards: { hub: BoardHub; store: BoardStore } | null;
+  readonly #states = new Map<Connection, ConnectionState>();
+
+  constructor(options: DaemonHandlerOptions) {
+    this.#registry = options.registry;
+    this.#control = options.control;
+    this.#boards = options.boards ?? null;
+  }
+
+  get #hub(): BoardHub {
+    if (this.#boards === null) throw new RpcError(code.METHOD_NOT_FOUND, "this daemon has no boards");
+    return this.#boards.hub;
+  }
+
+  async call(context: RequestContext, method: string, params: unknown): Promise<unknown> {
+    try {
+      return await this.#dispatch(context, method, params);
+    } catch (err) {
+      throw mapError(err);
+    }
+  }
+
+  closed(connection: Connection): void {
+    const state = this.#states.get(connection);
+    this.#states.delete(connection);
+    if (state === undefined) return;
+    for (const subscription of state.subscriptions.values()) subscription.stop();
+    state.subscriptions.clear();
+  }
+
+  #state(connection: Connection): ConnectionState {
+    let state = this.#states.get(connection);
+    if (state === undefined) {
+      state = { initialized: false, subscriptions: new Map() };
+      this.#states.set(connection, state);
+    }
+    return state;
+  }
+
+  async #dispatch(context: RequestContext, method: string, rawParams: unknown): Promise<unknown> {
+    const connection = context.connection;
+    if (connection.isClosed) throw new RpcError(code.INTERNAL, "connection closed");
+    const state = this.#state(connection);
+    if (method !== "initialize" && !state.initialized) {
+      throw new RpcError(code.HANDSHAKE, "call initialize first");
+    }
+    if (!isMethod(method)) throw new RpcError(code.METHOD_NOT_FOUND, `method not found: ${method}`);
+
+    const parsed = methods[method].params.safeParse(rawParams ?? undefined);
+    if (!parsed.success) {
+      throw new RpcError(code.INVALID_PARAMS, `invalid params for ${method}: ${parsed.error.message}`);
+    }
+    const params = parsed.data as Record<string, unknown>;
+
+    switch (method) {
+      case "initialize": {
+        const protocol = params["protocol"];
+        if (protocol !== PROTOCOL) {
+          throw new RpcError(code.HANDSHAKE, `protocol ${String(protocol)} not supported`);
+        }
+        state.initialized = true;
+        return { protocol: PROTOCOL, daemon: { ...this.#control.info } };
+      }
+      case "daemon.status": {
+        const info = this.#control.info;
+        return {
+          uptime_ms: Math.max(0, Date.now() - info.started_ms),
+          started_ms: info.started_ms,
+          build: info.build,
+          running: this.#registry.running + (this.#boards?.hub.working ?? 0),
+          threads_loaded: this.#registry.loaded,
+          connections: this.#control.connections,
+          boards_loaded: this.#boards?.hub.loaded ?? 0,
+          members_working: this.#boards?.hub.working ?? 0,
+        };
+      }
+      case "daemon.shutdown": {
+        const reason = params["reason"];
+        context.afterReply(() => this.#control.shutdown(typeof reason === "string" ? reason : null));
+        return {};
+      }
+      case "thread.create": {
+        if (this.#control.stopping) throw new RpcError(code.SHUTTING_DOWN, "daemon is shutting down");
+        const text = params["text"];
+        const model = params["model"];
+        const runtime = this.#registry.create({
+          cwd: params["cwd"] as string,
+          ...(typeof model === "string" ? { model } : {}),
+          ...(typeof text === "string" ? { text } : {}),
+        });
+        return { thread: runtime.info, disposition: typeof text === "string" ? "started" : null };
+      }
+      case "thread.get": {
+        const runtime = this.#registry.get(params["thread"] as number);
+        return { thread: runtime.info, snapshot: runtime.snapshot() };
+      }
+      case "thread.events": {
+        const runtime = this.#registry.get(params["thread"] as number);
+        const limit = params["limit"] as number | undefined;
+        const before = params["before_seq"] as number | undefined;
+        const events = runtime.log.read(params["after_seq"] as number, limit ?? 500, before);
+        return { events, head_seq: runtime.log.head };
+      }
+      case "thread.subscribe": {
+        const runtime = this.#registry.get(params["thread"] as number);
+        const id = nextSubscriptionId++;
+        const subscription = new Subscription({
+          id,
+          connection,
+          thread: runtime,
+          afterSeq: params["after_seq"] as number,
+        });
+        state.subscriptions.set(id, subscription);
+        // After the reply, so the result always comes before any event.
+        context.afterReply(() => subscription.start());
+        return { subscription: id, head_seq: runtime.log.head };
+      }
+      case "board.create": {
+        if (this.#control.stopping) throw new RpcError(code.SHUTTING_DOWN, "daemon is shutting down");
+        const p = params as { cwd: string; title?: string; model?: string; lead: boolean; text?: string };
+        const board = this.#hub.create({
+          cwd: p.cwd,
+          lead: p.lead,
+          ...(p.title !== undefined ? { title: p.title } : {}),
+          ...(p.model !== undefined ? { leadModel: p.model } : {}),
+          ...(p.text !== undefined ? { text: p.text } : {}),
+        });
+        return { board: board.info() };
+      }
+      case "board.list":
+        return { boards: this.#hub.list() };
+      case "board.get": {
+        const board = this.#hub.get(params["board"] as number);
+        return {
+          board: board.info(),
+          threads: board.threads(),
+          members: board.members(),
+          posts: board.posts({ limit: params["posts"] as number }),
+        };
+      }
+      case "board.post": {
+        if (this.#control.stopping) throw new RpcError(code.SHUTTING_DOWN, "daemon is shutting down");
+        const board = this.#hub.get(params["board"] as number);
+        const thread = board.resolveThread(params["thread"] as string | number);
+        let wake = params["wake"] as string[] | undefined;
+        if (wake === undefined) {
+          wake =
+            thread.id === MAIN_THREAD
+              ? board
+                  .members()
+                  .filter((m) => m.permission === "orchestrator" && m.status.state !== "retired")
+                  .map((m) => m.handle)
+              : [];
+        }
+        const replyTo = params["reply_to"] as number | undefined;
+        return board.post({
+          author: HUMAN,
+          thread: thread.id,
+          body: params["body"] as string,
+          wake,
+          ...(replyTo !== undefined ? { replyTo } : {}),
+        });
+      }
+      case "board.events": {
+        const board = this.#hub.get(params["board"] as number);
+        const store = this.#boards!.store;
+        const limit = (params["limit"] as number | undefined) ?? 500;
+        return { events: store.readBoard(board.id, params["after_seq"] as number, limit), head_seq: board.fold.head };
+      }
+      case "board.subscribe": {
+        const board = this.#hub.get(params["board"] as number);
+        const store = this.#boards!.store;
+        const id = nextSubscriptionId++;
+        const pump = new LogPump({
+          id,
+          connection,
+          method: notify.BOARD_EVENT,
+          afterSeq: params["after_seq"] as number,
+          source: {
+            head: () => board.fold.head,
+            read: (after, limit) => store.readBoard(board.id, after, limit),
+            onAppend: (listener) =>
+              store.onBoardAppend((env) => {
+                if (env.board === board.id) listener();
+              }),
+          },
+        });
+        state.subscriptions.set(id, pump);
+        context.afterReply(() => pump.start());
+        return { subscription: id, head_seq: board.fold.head };
+      }
+      case "member.add": {
+        if (this.#control.stopping) throw new RpcError(code.SHUTTING_DOWN, "daemon is shutting down");
+        const board = this.#hub.get(params["board"] as number);
+        const model = params["model"] as string | undefined;
+        const owner = params["owner"] as string | undefined;
+        const member = board.addMember({
+          handle: params["handle"] as string,
+          permission: params["permission"] as "orchestrator" | "worker",
+          ...(model !== undefined ? { model } : {}),
+          ...(owner !== undefined ? { owner } : {}),
+        });
+        return { member };
+      }
+      case "member.retire": {
+        const board = this.#hub.get(params["board"] as number);
+        return { retired: await board.retire(params["handle"] as string, HUMAN) };
+      }
+      case "trace.events": {
+        const board = this.#hub.get(params["board"] as number);
+        const handle = this.#memberOf(board, params["handle"] as string);
+        const store = this.#boards!.store;
+        const limit = (params["limit"] as number | undefined) ?? 500;
+        return {
+          events: store.readTrace(board.id, handle, params["after_seq"] as number, limit),
+          head_seq: store.traceHead(board.id, handle),
+        };
+      }
+      case "trace.subscribe": {
+        const board = this.#hub.get(params["board"] as number);
+        const handle = this.#memberOf(board, params["handle"] as string);
+        const store = this.#boards!.store;
+        const id = nextSubscriptionId++;
+        const pump = new LogPump({
+          id,
+          connection,
+          method: notify.TRACE_EVENT,
+          afterSeq: params["after_seq"] as number,
+          source: {
+            head: () => store.traceHead(board.id, handle),
+            read: (after, limit) => store.readTrace(board.id, handle, after, limit),
+            onAppend: (listener) =>
+              store.onTraceAppend((env) => {
+                if (env.board === board.id && env.handle === handle) listener();
+              }),
+          },
+        });
+        state.subscriptions.set(id, pump);
+        context.afterReply(() => pump.start());
+        return { subscription: id, head_seq: store.traceHead(board.id, handle) };
+      }
+      case "board.unsubscribe":
+      case "thread.unsubscribe": {
+        const id = params["subscription"] as number;
+        const subscription = state.subscriptions.get(id);
+        if (subscription !== undefined) {
+          subscription.stop();
+          state.subscriptions.delete(id);
+        }
+        return {};
+      }
+    }
+  }
+
+  #memberOf(board: { fold: { members: Map<string, unknown> } }, raw: string): string {
+    const handle = raw.replace(/^@/, "");
+    if (!board.fold.members.has(handle)) throw new BoardError("ENOTFOUND", `no member @${handle}`);
+    return handle;
+  }
+}
