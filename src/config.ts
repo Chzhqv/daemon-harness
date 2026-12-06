@@ -1,0 +1,191 @@
+import { readFileSync } from "node:fs";
+import { parse, TomlError } from "smol-toml";
+import { z } from "zod";
+import type { StatePaths } from "./paths.js";
+
+export interface ProviderConfig {
+  id: string;
+  url: string;
+  apiKey?: string;
+  /** One of this provider's own models, used for the rest of a run when a call fails for good. */
+  fallbackModel?: string;
+  /** Caps the context window of every model of this provider, in tokens. */
+  context?: number;
+  /** Caps the output of every model of this provider, in tokens (sent as max_tokens). */
+  maxOutput?: number;
+}
+
+export interface Config {
+  defaultModel?: string;
+  /** Any provider's model (`<provider>/<model>`), used when the model's provider names no fallback. */
+  fallbackModel?: string;
+  /** The effort a model starts at, by full model id. */
+  modelEffort?: Map<string, string>;
+  /** Extra tier patterns; they extend and override BUILTIN_TIERS. */
+  tiers?: Map<string, number>;
+  providers: Map<string, ProviderConfig>;
+}
+
+export interface ResolvedModel {
+  id: string;
+  provider: ProviderConfig;
+  upstream: string;
+  /** Reasoning effort sent with every call ("low", "medium", "high", ...); unset: the model's default. */
+  effort?: string;
+  /** Where a run moves when this model fails for good; never itself has a fallback. */
+  fallback?: ResolvedModel;
+}
+
+/** How strong a model is, by a pattern in its id. A worker may spawn only lower tiers. */
+export const BUILTIN_TIERS: ReadonlyMap<string, number> = new Map([
+  ["haiku", 1],
+  ["flash", 1],
+  ["sonnet", 2],
+  ["opus", 3],
+  ["fable", 3],
+  ["-pro", 3],
+]);
+
+export const EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+export class ConfigError extends Error {}
+
+// Unknown keys are stripped by default (never rejected).
+const Tokens = z.number().int().positive();
+const Effort = z.enum(EFFORTS);
+
+const ProviderSchema = z.object({
+  url: z.string().min(1),
+  api_key: z.string().optional(),
+  fallback_model: z.string().min(1).optional(),
+  context: Tokens.optional(),
+  max_output: Tokens.optional(),
+});
+
+const FileSchema = z.object({
+  default_model: z.string().optional(),
+  fallback_model: z.string().min(1).optional(),
+  model_effort: z.record(z.string(), Effort).optional(),
+  tiers: z.record(z.string().min(1), z.number().int().min(0)).optional(),
+  providers: z.record(z.string(), ProviderSchema).optional(),
+});
+
+function emptyConfig(): Config {
+  return { providers: new Map(), modelEffort: new Map(), tiers: new Map() };
+}
+
+export function loadConfig(paths: StatePaths): Config {
+  const file = paths.configFile;
+
+  let text: string;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch (err) {
+    if (isNodeError(err, "ENOENT") || isNodeError(err, "ENOTDIR")) return emptyConfig();
+    throw new ConfigError(`cannot read config file ${file}: ${errorCode(err)}`);
+  }
+
+  // Never include TomlError.message: it embeds the offending source line, which may hold an api_key.
+  let raw: unknown;
+  try {
+    raw = parse(text);
+  } catch (err) {
+    if (err instanceof TomlError) {
+      throw new ConfigError(
+        `invalid TOML in config file ${file} at line ${err.line}, column ${err.column}`,
+      );
+    }
+    throw new ConfigError(`invalid TOML in config file ${file}`);
+  }
+
+  const result = FileSchema.safeParse(raw);
+  if (!result.success) {
+    const first = result.error.issues[0];
+    const where = first ? first.path.map(String).join(".") : "";
+    throw new ConfigError(
+      `invalid config file ${file}: ${where === "" ? "root" : where} is not valid`,
+    );
+  }
+
+  const config = emptyConfig();
+  if (result.data.default_model !== undefined) config.defaultModel = result.data.default_model;
+  if (result.data.fallback_model !== undefined) config.fallbackModel = result.data.fallback_model;
+  for (const [id, effort] of Object.entries(result.data.model_effort ?? {})) config.modelEffort?.set(id, effort);
+  for (const [pattern, tier] of Object.entries(result.data.tiers ?? {})) config.tiers?.set(pattern.toLowerCase(), tier);
+  for (const [id, provider] of Object.entries(result.data.providers ?? {})) {
+    const entry: ProviderConfig = { id, url: provider.url };
+    if (provider.api_key !== undefined) entry.apiKey = provider.api_key;
+    if (provider.fallback_model !== undefined) entry.fallbackModel = provider.fallback_model;
+    if (provider.context !== undefined) entry.context = provider.context;
+    if (provider.max_output !== undefined) entry.maxOutput = provider.max_output;
+    config.providers.set(id, entry);
+  }
+  return config;
+}
+
+/** `<provider>/<model>` split at the FIRST "/", with its provider; null when that does not resolve. */
+function lookup(config: Config, model: string): ResolvedModel | null {
+  const slash = model.indexOf("/");
+  if (slash < 0) return null;
+  const providerId = model.slice(0, slash);
+  const upstream = model.slice(slash + 1);
+  if (providerId === "" || upstream === "") return null;
+
+  const provider = config.providers.get(providerId);
+  if (provider === undefined) return null;
+  const out: ResolvedModel = { id: model, provider, upstream };
+  const effort = config.modelEffort?.get(model);
+  if (effort !== undefined) out.effort = effort;
+  return out;
+}
+
+/**
+ * Resolves `id` (or the default model), with its configured effort and its fallback: the provider's
+ * own `fallback_model`, else the top-level one. A fallback equal to the model, or one that does not
+ * resolve, is no fallback. Returns null when there is no model, no "/", an empty part, or an unknown
+ * provider.
+ */
+export function resolveModel(config: Config, id?: string): ResolvedModel | null {
+  const model = id !== undefined ? id : config.defaultModel;
+  if (model === undefined) return null;
+  const out = lookup(config, model);
+  if (out === null) return null;
+
+  const own = out.provider.fallbackModel;
+  const fallbackId = own !== undefined ? `${out.provider.id}/${own}` : config.fallbackModel;
+  if (fallbackId !== undefined && fallbackId !== model) {
+    const fallback = lookup(config, fallbackId);
+    if (fallback !== null) out.fallback = fallback;
+  }
+  return out;
+}
+
+/**
+ * The tier of a model id: the longest pattern (config `tiers`, then BUILTIN_TIERS) found in its
+ * lowercased id. null when no pattern matches.
+ */
+export function modelTier(config: Pick<Config, "tiers">, id: string): number | null {
+  const lower = id.toLowerCase();
+  const merged = new Map(BUILTIN_TIERS);
+  for (const [p, t] of config.tiers ?? []) merged.set(p, t);
+  let bestLen = -1;
+  let tier: number | null = null;
+  for (const [pattern, t] of merged) {
+    if (lower.includes(pattern) && pattern.length > bestLen) {
+      bestLen = pattern.length;
+      tier = t;
+    }
+  }
+  return tier;
+}
+
+function isNodeError(err: unknown, code: string): boolean {
+  return errorCode(err) === code;
+}
+
+function errorCode(err: unknown): string {
+  if (typeof err === "object" && err !== null && "code" in err && typeof err.code === "string") {
+    return err.code;
+  }
+  return "unknown error";
+}
