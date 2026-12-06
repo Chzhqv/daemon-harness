@@ -1,0 +1,172 @@
+/**
+ * Every board of the daemon. Boards are loaded and recovered at startup, before any client connects;
+ * after recovery each board schedules, so members whose runs were cut short are woken again.
+ */
+import { statSync } from "node:fs";
+import { isAbsolute } from "node:path";
+import { ConfigError, loadConfig, modelTier, resolveModel, type ResolvedModel } from "../config.js";
+import type { StatePaths } from "../paths.js";
+import { HUMAN, MAIN_THREAD, formatBoardId, type BoardId, type BoardInfo } from "../proto/board.js";
+import { BoardError, BoardRuntime } from "./board.js";
+import type { BoardStore } from "./store.js";
+
+export interface BoardHubOptions {
+  store: BoardStore;
+  paths: StatePaths;
+  logMessage: (message: string) => void;
+  /** For tests: resolve models without reading the config file. */
+  resolveModel?: (id?: string) => ResolvedModel;
+  /** For tests: model tiers without reading the config file. */
+  modelTier?: (id: string) => number | null;
+  /** For tests: how long a retire waits for a working run. */
+  retireGraceMs?: number;
+}
+
+function describe(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+export class BoardHub {
+  readonly #store: BoardStore;
+  readonly #paths: StatePaths;
+  readonly #logMessage: (message: string) => void;
+  readonly #resolve: (id?: string) => ResolvedModel;
+  readonly #tier: (id: string) => number | null;
+  readonly #retireGraceMs: number | undefined;
+  readonly #boards = new Map<BoardId, BoardRuntime>();
+
+  constructor(options: BoardHubOptions) {
+    this.#store = options.store;
+    this.#paths = options.paths;
+    this.#logMessage = options.logMessage;
+    this.#resolve = options.resolveModel ?? ((id) => this.#resolveFromConfig(id));
+    this.#tier = options.modelTier ?? ((id) => this.#tierFromConfig(id));
+    this.#retireGraceMs = options.retireGraceMs;
+  }
+
+  #tierFromConfig(id: string): number | null {
+    try {
+      return modelTier(loadConfig(this.#paths), id);
+    } catch {
+      return modelTier({}, id); // a broken config still has the built-in tiers
+    }
+  }
+
+  #resolveFromConfig(requested?: string): ResolvedModel {
+    const file = this.#paths.configFile;
+    let model: ResolvedModel | null;
+    try {
+      model = resolveModel(loadConfig(this.#paths), requested);
+    } catch (err) {
+      if (err instanceof ConfigError) throw new Error(`cannot resolve a model: ${err.message}`);
+      throw err;
+    }
+    if (model === null) {
+      throw new Error(
+        requested === undefined
+          ? `no model given and no usable default_model in ${file}`
+          : `unknown model "${requested}": it must be <provider>/<model> with a provider defined in ${file}`,
+      );
+    }
+    return model;
+  }
+
+  #runtime(id: BoardId): BoardRuntime {
+    return new BoardRuntime(id, {
+      store: this.#store,
+      paths: this.#paths,
+      logMessage: this.#logMessage,
+      resolveModel: this.#resolve,
+      modelTier: this.#tier,
+      ...(this.#retireGraceMs !== undefined ? { retireGraceMs: this.#retireGraceMs } : {}),
+    });
+  }
+
+  /** Loads and recovers every board. Synchronous; call before serving. Then call `startAll`. */
+  loadAll(): { boards: number; interrupted: number } {
+    let interrupted = 0;
+    for (const row of this.#store.boards()) {
+      try {
+        const runtime = this.#runtime(row.id);
+        const r = runtime.recover();
+        interrupted += r.interrupted.length;
+        for (const h of r.interrupted) this.#logMessage(`recovery: ${formatBoardId(row.id)} @${h}: closed an interrupted run`);
+        this.#boards.set(row.id, runtime);
+      } catch (err) {
+        this.#logMessage(`recovery: ${formatBoardId(row.id)} failed and is not loaded: ${describe(err)}`);
+      }
+    }
+    return { boards: this.#boards.size, interrupted };
+  }
+
+  /** Wakes whoever has something pending on every board. */
+  startAll(): void {
+    for (const b of this.#boards.values()) b.schedule();
+  }
+
+  create(params: { cwd: string; title?: string | null; leadModel?: string; lead?: boolean; text?: string }): BoardRuntime {
+    const { cwd } = params;
+    if (!isAbsolute(cwd)) throw new BoardError("EINVALID", `cwd must be an absolute path: ${cwd}`);
+    let isDir = false;
+    try {
+      isDir = statSync(cwd).isDirectory();
+    } catch {
+      isDir = false;
+    }
+    if (!isDir) throw new BoardError("EINVALID", `cwd is not an existing directory: ${cwd}`);
+    const withLead = params.lead ?? true;
+    if (withLead) {
+      // Refuse before anything is written, so a bad model leaves no half-made board behind.
+      try {
+        this.#resolve(params.leadModel);
+      } catch (err) {
+        throw new BoardError("EINVALID", describe(err));
+      }
+    }
+
+    const env = this.#store.createBoard({ cwd, project_root: cwd, title: params.title ?? null });
+    const runtime = this.#runtime(env.board);
+    this.#boards.set(env.board, runtime);
+    if (withLead) {
+      runtime.addMember({
+        handle: "lead",
+        permission: "orchestrator",
+        ...(params.leadModel !== undefined ? { model: params.leadModel } : {}),
+      });
+      if (params.text !== undefined && params.text.trim() !== "") {
+        runtime.post({ author: HUMAN, thread: MAIN_THREAD, body: params.text, wake: ["lead"] });
+      }
+    }
+    return runtime;
+  }
+
+  get(id: BoardId): BoardRuntime {
+    const b = this.#boards.get(id);
+    if (b === undefined) throw new BoardError("ENOTFOUND", `board ${formatBoardId(id)} not found`);
+    return b;
+  }
+
+  list(): BoardInfo[] {
+    return [...this.#boards.values()].map((b) => b.info());
+  }
+
+  /** Members in a run, over every board. */
+  get working(): number {
+    let n = 0;
+    for (const b of this.#boards.values()) n += b.working;
+    return n;
+  }
+
+  get loaded(): number {
+    return this.#boards.size;
+  }
+
+  async interruptAll(): Promise<void> {
+    await Promise.all([...this.#boards.values()].map((b) => b.interruptAll()));
+  }
+
+  closeAll(): void {
+    for (const b of this.#boards.values()) b.close();
+    this.#boards.clear();
+  }
+}

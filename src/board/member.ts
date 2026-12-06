@@ -1,0 +1,211 @@
+/**
+ * What a board member's model sees and can do: its system prompt, how posts are rendered for it,
+ * and its board tools (`board_post`, `board_read`, `member_spawn`, and for a lead `member_retire`),
+ * offered next to the four native tools.
+ *
+ * The system prompt is fixed text per member, the same bytes on every run, so a provider can cache it.
+ */
+import { z } from "zod";
+import type { ToolSet } from "../agent/loop.js";
+import { loadSkill } from "../agent/project.js";
+import { runTool, TOOL_SCHEMAS, type ToolOutcome } from "../agent/tools/registry.js";
+import { formatBoardId, isMemberHandle, type Handle, type PostView } from "../proto/board.js";
+import { BoardError, type BoardRuntime } from "./board.js";
+import type { BoardFold } from "./fold.js";
+
+/** One post as a member reads it. */
+export function renderPost(p: PostView, fold: BoardFold): string {
+  const slug = fold.threads.get(p.thread)?.slug ?? `t${p.thread}`;
+  const kind = p.kind === "chat" ? "" : ` (${p.kind})`;
+  const wake = p.wake.length > 0 ? ` -> wakes ${p.wake.map((h) => `@${h}`).join(" ")}` : "";
+  const reply = p.reply_to !== null ? ` (reply to #${p.reply_to})` : "";
+  return `#${slug} · post ${p.seq} · @${p.author}${kind}${reply}${wake}\n${p.body}`;
+}
+
+export function memberPrompt(fold: BoardFold, handle: Handle): string {
+  const m = fold.members.get(handle);
+  const lead = m?.permission === "orchestrator";
+  const lines = [
+    `You are @${handle}, ${lead ? "the lead" : "a worker"} on board ${formatBoardId(fold.id)}: a shared workspace where a human and AI agents work together through posts in threads. Your working directory is ${m?.cwd ?? fold.cwd}.`,
+    "",
+    "How the board works:",
+    "- #main is the private room of the human and the lead. #general is the shared room every member is in.",
+    "- You are woken when a post wakes you. The new posts arrive as a message. Each run ends when you reply without calling a tool.",
+    "- Nothing you write reaches the board unless you call board_post. Your final reply text stays private, so post what others need to see.",
+    '- A post wakes exactly the handles in its `wake` list; [] wakes nobody. Writing @name in the body only mentions; it never wakes. Waking someone in a thread adds them to it.',
+    "- Post in the thread the conversation is in. Keep posts short and concrete: what you did, what you found, what you need.",
+    "",
+    "You also have read, write, edit and shell for the files in your working directory.",
+    "",
+  ];
+  if (lead) {
+    lines.push(
+      "As the lead:",
+      '- Answer the human in #main. Wake ["human"] when you need a decision or when the work is done; otherwise leave them be.',
+      "- For work that splits, start workers with member_spawn. Each gets your brief in #general and reports back by waking you. Give a worker everything it needs in its brief: it sees only the posts that reach it.",
+      "- When a worker has finished, retire it with member_retire.",
+    );
+  } else {
+    lines.push(
+      "As a worker:",
+      `- You were started by @${m?.owner ?? "the lead"}. Do the task in your brief.`,
+      `- When you are done or blocked, report with board_post in the thread you were briefed in, waking @${m?.owner ?? "your lead"}. You cannot wake the human.`,
+      "- You may split off a helper with member_spawn, but only on a cheaper model tier than your own (haiku < sonnet < opus). Helpers report to you; retire them with member_retire when they are done.",
+    );
+  }
+  return lines.join("\n");
+}
+
+const object = (properties: Record<string, unknown>, required: string[]): Record<string, unknown> => ({
+  type: "object",
+  properties,
+  required,
+  additionalProperties: false,
+});
+
+const POST_SCHEMA = {
+  name: "board_post",
+  description:
+    "Post to a board thread. `wake` lists who this post wakes ([] wakes nobody); @name in the body does not wake. Returns the post's seq and who was woken.",
+  parameters: object(
+    {
+      thread: { type: "string", description: 'Thread slug or id, e.g. "main", "general" or "t3".' },
+      body: { type: "string", description: "The post, in markdown." },
+      wake: { type: "array", items: { type: "string" }, description: 'Handles to wake, e.g. ["lead"], or ["all"].' },
+      kind: { type: "string", enum: ["chat", "finding", "decision", "artifact"], description: "Default chat." },
+    },
+    ["thread", "body", "wake"],
+  ),
+};
+
+const READ_SCHEMA = {
+  name: "board_read",
+  description: "Read the newest posts of the board, or of one thread, oldest first, plus who is on the board.",
+  parameters: object(
+    {
+      thread: { type: "string", description: "Thread slug or id. Omit for every thread." },
+      limit: { type: "integer", description: "How many posts, newest last. Default 20, at most 100." },
+    },
+    [],
+  ),
+};
+
+const SPAWN_SCHEMA = {
+  name: "member_spawn",
+  description:
+    "Start a worker and brief it. The brief is posted by you in #general and wakes the new worker. Returns its handle.",
+  parameters: object(
+    {
+      handle: { type: "string", description: "Its handle: lowercase, e.g. tests-1." },
+      brief: { type: "string", description: "The complete task: goal, files, constraints, and when to report back." },
+      model: { type: "string", description: "Model id; omit for the default model. A worker may only pick a lower tier than its own." },
+      effort: { type: "string", enum: ["minimal", "low", "medium", "high", "xhigh", "max"], description: "Reasoning effort; omit for the model's default." },
+    },
+    ["handle", "brief"],
+  ),
+};
+
+const SKILL_SCHEMA = {
+  name: "skill",
+  description: "Load a skill by name: its full instructions. The skills you have are listed in your context.",
+  parameters: object({ name: { type: "string", description: "The skill's name." } }, ["name"]),
+};
+
+const RETIRE_SCHEMA = {
+  name: "member_retire",
+  description: "Retire a worker you started (and any worker it started). A working one is stopped first.",
+  parameters: object({ handle: { type: "string", description: "The worker's handle." } }, ["handle"]),
+};
+
+const PostArgs = z.object({
+  thread: z.string(),
+  body: z.string(),
+  wake: z.array(z.string()),
+  kind: z.enum(["chat", "finding", "decision", "artifact"]).optional(),
+});
+const ReadArgs = z.object({ thread: z.string().optional(), limit: z.number().int().positive().optional() });
+const SpawnArgs = z.object({
+  handle: z.string(),
+  brief: z.string(),
+  model: z.string().optional(),
+  effort: z.string().optional(),
+});
+const RetireArgs = z.object({ handle: z.string() });
+const SkillArgs = z.object({ name: z.string() });
+
+function parse<T>(schema: z.ZodType<T>, args: unknown): T {
+  const r = schema.safeParse(args);
+  if (!r.success) throw new BoardError("EINVALID", r.error.message);
+  return r.data;
+}
+
+/** The tools of one member's runs: the board tools for its permission, then the native tools. */
+export function memberTools(board: BoardRuntime, handle: Handle): ToolSet {
+  // Everyone may spawn (a worker only a lower tier, checked by the board) and retire what it started.
+  const schemas = [POST_SCHEMA, READ_SCHEMA, SPAWN_SCHEMA, RETIRE_SCHEMA, SKILL_SCHEMA];
+
+  const boardCall = async (name: string, args: unknown): Promise<ToolOutcome | null> => {
+    switch (name) {
+      case "board_post": {
+        const a = parse(PostArgs, args);
+        const r = board.post({ author: handle, thread: a.thread, body: a.body, wake: a.wake, ...(a.kind ? { kind: a.kind } : {}) });
+        const woke = r.woke.length > 0 ? r.woke.map((h) => `@${h}`).join(" ") : "nobody";
+        const added = r.added.length > 0 ? `; added to the thread: ${r.added.map((h) => `@${h}`).join(" ")}` : "";
+        return { text: `posted #${r.seq} in t${r.thread}; woke ${woke}${added}`, isError: false };
+      }
+      case "board_read": {
+        const a = parse(ReadArgs, args);
+        const thread = a.thread === undefined ? undefined : board.resolveThread(a.thread).id;
+        const posts = board.posts({ ...(thread !== undefined ? { thread } : {}), limit: Math.min(a.limit ?? 20, 100) });
+        const members = board
+          .members()
+          .filter((m) => m.status.state !== "retired")
+          .map((m) => `@${m.handle} (${m.permission}, ${m.status.state})`)
+          .join(", ");
+        const body = posts.length === 0 ? "(no posts)" : posts.map((p) => renderPost(p, board.fold)).join("\n\n");
+        return { text: `members: ${members}\n\n${body}`, isError: false };
+      }
+      case "member_spawn": {
+        const a = parse(SpawnArgs, args);
+        if (!isMemberHandle(a.handle)) throw new BoardError("EINVALID", `"${a.handle}" is not a valid handle`);
+        board.addMember({
+          handle: a.handle,
+          permission: "worker",
+          owner: handle,
+          ...(a.model ? { model: a.model } : {}),
+          ...(a.effort ? { effort: a.effort } : {}),
+        });
+        const r = board.post({ author: handle, thread: "general", body: a.brief, wake: [a.handle] });
+        return { text: `spawned @${a.handle}; brief posted #${r.seq} in #general`, isError: false };
+      }
+      case "skill": {
+        const a = parse(SkillArgs, args);
+        const m = board.fold.members.get(handle);
+        if (m === undefined) throw new BoardError("ENOTFOUND", `no member @${handle}`);
+        const r = loadSkill(board.place(m), a.name);
+        return { text: r.text, isError: !r.found };
+      }
+      case "member_retire": {
+        const a = parse(RetireArgs, args);
+        const gone = await board.retire(a.handle.replace(/^@/, ""), handle);
+        return { text: gone.length > 0 ? `retired ${gone.map((h) => `@${h}`).join(", ")}` : "already retired", isError: false };
+      }
+      default:
+        return null;
+    }
+  };
+
+  return {
+    schemas: [...schemas, ...TOOL_SCHEMAS],
+    run: async (ctx, name, args) => {
+      try {
+        const out = await boardCall(name, args);
+        if (out !== null) return out;
+      } catch (err) {
+        if (err instanceof BoardError) return { text: `${err.code}: ${err.message}`, isError: true };
+        return { text: `EINTERNAL: ${err instanceof Error ? err.message : String(err)}`, isError: true };
+      }
+      return runTool(ctx, name, args);
+    },
+  };
+}

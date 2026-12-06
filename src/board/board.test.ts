@@ -1,0 +1,213 @@
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { startFakeModel, type FakeModel } from "../../test/helpers/fake-model.js";
+import type { ResolvedModel } from "../config.js";
+import { statePaths, type StatePaths } from "../paths.js";
+import { BoardError, type BoardRuntime } from "./board.js";
+import { BoardHub } from "./hub.js";
+import { BoardStore } from "./store.js";
+
+let root: string;
+let work: string;
+let paths: StatePaths;
+let fake: FakeModel;
+let store: BoardStore;
+let hub: BoardHub;
+let logs: string[];
+
+function model(): ResolvedModel {
+  return { id: "fake/fake-model", provider: { id: "fake", url: fake.url }, upstream: "fake-model" };
+}
+
+function openHub(): BoardHub {
+  store = BoardStore.open(join(paths.stateDir, "daemon.db"));
+  return new BoardHub({
+    store,
+    paths,
+    logMessage: (m) => logs.push(m),
+    resolveModel: (id) => {
+      if (id !== undefined && id !== "fake/fake-model") throw new Error(`unknown model "${id}"`);
+      return model();
+    },
+  });
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+async function until(cond: () => boolean, what: string, ms = 8000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!cond()) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await sleep(10);
+  }
+}
+
+const idle = (b: BoardRuntime): boolean => b.working === 0;
+
+function call(id: string, name: string, args: unknown): { id: string; name: string; arguments: unknown } {
+  return { id, name, arguments: args };
+}
+
+beforeEach(async () => {
+  root = await mkdtemp(join(tmpdir(), "board-"));
+  work = join(root, "work");
+  await mkdir(work);
+  paths = statePaths(join(root, "home"));
+  await mkdir(paths.stateDir, { recursive: true });
+  fake = await startFakeModel();
+  logs = [];
+  hub = openHub();
+});
+
+afterEach(async () => {
+  await hub.interruptAll();
+  hub.closeAll();
+  store.close();
+  await fake.close();
+  await rm(root, { recursive: true, force: true });
+});
+
+describe("board posting rules", () => {
+  it("refuses what the rules forbid", () => {
+    const b = hub.create({ cwd: work });
+    b.addMember({ handle: "w1", permission: "worker", owner: "lead" });
+    const refused = (f: () => unknown): string => {
+      try {
+        f();
+      } catch (err) {
+        if (err instanceof BoardError) return err.code;
+        throw err;
+      }
+      return "accepted";
+    };
+    expect(refused(() => b.post({ author: "w1", thread: "general", body: "x", wake: ["human"] }))).toBe("EPERM");
+    expect(refused(() => b.post({ author: "w1", thread: "main", body: "x", wake: [] }))).toBe("EPERM");
+    expect(refused(() => b.post({ author: "human", thread: "general", body: "x", wake: ["nobody"] }))).toBe("ENOTFOUND");
+    expect(refused(() => b.post({ author: "human", thread: "nope", body: "x" }))).toBe("ENOTFOUND");
+    expect(refused(() => b.post({ author: "human", thread: "general", body: "  " }))).toBe("EINVALID");
+    expect(refused(() => b.addMember({ handle: "Lead", permission: "worker" }))).toBe("EINVALID");
+    expect(refused(() => b.addMember({ handle: "lead", permission: "worker" }))).toBe("EINVALID");
+    expect(refused(() => b.addMember({ handle: "x", permission: "worker", model: "other/m" }))).toBe("EINVALID");
+    // a post that only wakes nobody starts no run
+    b.post({ author: "human", thread: "general", body: "fyi", wake: [] });
+    expect(b.working).toBe(0);
+  });
+
+  it("puts the lead in #main and wakes it with the first message", async () => {
+    fake.enqueueFor("You are @lead", { text: "noted" });
+    const b = hub.create({ cwd: work, text: "hello lead" });
+    expect(b.threads().find((t) => t.slug === "main")?.participants).toEqual(["human", "lead"]);
+    await until(() => fake.requests.length === 1 && idle(b), "the lead's run");
+    const sent = JSON.stringify(fake.requests[0]!.body.messages);
+    expect(sent).toContain("You are @lead, the lead");
+    expect(sent).toContain("hello lead");
+    // The run consumed the post: the cursor moved to it, and nothing is pending.
+    const lead = b.members().find((m) => m.handle === "lead")!;
+    expect(lead.board_cursor).toBe(b.info().head_seq);
+    // The final text is private: no post was made.
+    expect(b.posts().map((p) => p.author)).toEqual(["human"]);
+  });
+});
+
+describe("lead, worker and back", () => {
+  it("spawns a worker, which reports to the lead, which answers the human", async () => {
+    fake.enqueueFor(
+      "You are @lead",
+      { toolCalls: [call("l1", "member_spawn", { handle: "w1", brief: "write hello.txt containing hi, then tell me" })] },
+      { text: "waiting for w1" },
+      { toolCalls: [call("l2", "board_post", { thread: "main", body: "done: hello.txt written", wake: ["human"] })] },
+      { toolCalls: [call("l3", "member_retire", { handle: "w1" })] },
+      { text: "all done" },
+    );
+    fake.enqueueFor(
+      "You are @w1",
+      { toolCalls: [call("w1a", "write", { path: "hello.txt", content: "hi\n" })] },
+      { toolCalls: [call("w1b", "board_post", { thread: "general", body: "hello.txt written", wake: ["lead"] })] },
+      { text: "reported" },
+    );
+
+    const b = hub.create({ cwd: work, text: "please make hello.txt" });
+    await until(() => b.posts().some((p) => p.author === "lead" && p.wake.includes("human")), "the lead's answer");
+    await until(() => idle(b) && b.members().find((m) => m.handle === "w1")?.status.state === "retired", "w1 retired");
+
+    expect(await readFile(join(work, "hello.txt"), "utf8")).toBe("hi\n");
+    expect(b.posts().map((p) => `${p.author}:${p.thread}:${p.wake.join(",")}`)).toEqual([
+      "human:1:lead",
+      "lead:2:w1", // the brief, in #general
+      "w1:2:lead", // the report
+      "lead:1:human", // the answer
+    ]);
+    const w1 = b.members().find((m) => m.handle === "w1")!;
+    expect(w1.owner).toBe("lead");
+    expect(w1.status).toMatchObject({ state: "retired", by: "lead", reason: "done" });
+
+    // The worker saw its brief, not the human's private message in #main.
+    const workerReq = fake.requests.find((r) => JSON.stringify(r.body.messages[0]).includes("You are @w1"))!;
+    const workerSaw = JSON.stringify(workerReq.body.messages);
+    expect(workerSaw).toContain("write hello.txt containing hi");
+    expect(workerSaw).not.toContain("please make hello.txt");
+
+    // Every run settled and recorded its cursor.
+    const settles = store.traceEnvelopes(b.id, "lead").filter((t) => t.event.type === "run_settled");
+    expect(settles.length).toBe(2);
+    expect(settles.every((t) => t.event.type === "run_settled" && t.event.reason === "done")).toBe(true);
+  });
+
+  it("tells the owner when a worker's run fails", async () => {
+    fake.enqueueFor("You are @lead", { text: "ok" });
+    fake.enqueueFor("You are @w1", { status: 500 });
+    const b = hub.create({ cwd: work, lead: true });
+    b.addMember({ handle: "w1", permission: "worker", owner: "lead" });
+    b.post({ author: "human", thread: "general", body: "w1, go", wake: ["w1"] });
+    await until(() => b.posts().some((p) => p.author === "system") && idle(b), "the health post");
+    const health = b.posts().find((p) => p.author === "system")!;
+    expect(health.body).toMatch(/^\[health\] @w1 run 1 failed/);
+    expect(health.wake).toEqual(["lead"]);
+    expect(health.thread).toBe(2);
+  });
+});
+
+describe("recovery", () => {
+  it("closes a run a crash left open and wakes the member again with the same posts", async () => {
+    fake.enqueueFor("You are @lead", { toolCalls: [call("c1", "shell", { command: "sleep 60" })] });
+    const b = hub.create({ cwd: work, text: "start the long job" });
+    await until(
+      () => store.traceEnvelopes(b.id, "lead").some((t) => t.event.type === "assistant_message"),
+      "the lead's shell call",
+    );
+
+    // "Crash": a fresh hub on the same database while the old one is abandoned mid-call, so the
+    // shell call has no result and the run never settled.
+    const oldHub = hub;
+    hub = openHub();
+    expect(hub.loadAll()).toEqual({ boards: 1, interrupted: 1 });
+    const trace = store.traceEnvelopes(b.id, "lead").map((t) => t.event);
+    expect(trace.map((e) => e.type)).toEqual(["run_started", "context", "context", "assistant_message", "tool_result", "run_settled"]);
+    expect(trace[1]).toMatchObject({ kind: "environment" });
+    expect(trace[2]).toMatchObject({ kind: "wake" });
+    expect(trace[4]).toMatchObject({ call_id: "c1", is_error: true });
+    expect(trace[5]).toEqual({ type: "run_settled", run: 1, reason: "interrupted" });
+    // The cursor did not move: the post is still pending.
+    expect(store.cursor(b.id, "lead")).toBeLessThan(store.board(b.id)!.head_seq);
+
+    fake.enqueueFor("You are @lead", { text: "picked up again" });
+    hub.startAll();
+    const b2 = hub.get(b.id);
+    await until(() => fake.requests.length === 2 && idle(b2), "the resumed run");
+    const resumed = JSON.stringify(fake.requests[1]!.body.messages);
+    expect(resumed).toContain("Your previous run was interrupted");
+    expect(resumed).toContain("start the long job");
+    expect(resumed).toContain("cell was interrupted by a daemon restart");
+    expect(store.cursor(b.id, "lead")).toBe(store.board(b.id)!.head_seq);
+    const runs = store.traceEnvelopes(b.id, "lead").filter((t) => t.event.type === "run_started");
+    expect(runs.map((t) => t.event.type === "run_started" && t.event.trigger.kind)).toEqual(["notified", "resumed"]);
+
+    // Recovery is idempotent: running it again changes nothing.
+    expect(b2.recover()).toEqual({ interrupted: [] });
+
+    await oldHub.interruptAll(); // ends the abandoned sleep
+    oldHub.closeAll();
+  });
+});

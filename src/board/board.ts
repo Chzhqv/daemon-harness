@@ -1,0 +1,737 @@
+/**
+ * One loaded board: its fold, its members' runs, and the rules for posting, spawning and retiring.
+ *
+ * Delivery is log-driven. A member is woken when a post after its durable `board_cursor` is
+ * deliverable to it. The cursor moves only when a run settles, in the same transaction as the
+ * `run_settled` trace event. A run cut short by a crash or a stop settles `interrupted` without moving
+ * it, so the member is woken again with the same posts and nothing is lost.
+ *
+ * A run holds no reference to any client connection: closing a client never stops a run.
+ */
+import { EFFORTS, type ResolvedModel } from "../config.js";
+import { runLoop, type RunLog, type RunResult } from "../agent/loop.js";
+import { COMPACTED_PREFIX, INTERRUPTED_TEXT } from "../agent/context.js";
+import { refsText, standingContext, STANDING_KINDS, type ProjectPlace } from "../agent/project.js";
+import type { StatePaths } from "../paths.js";
+import type { Event } from "../proto/events.js";
+import {
+  ALL,
+  GENERAL_THREAD,
+  HUMAN,
+  MAIN_THREAD,
+  SYSTEM,
+  formatBoardId,
+  isMemberHandle,
+  parseMentions,
+  type BoardEnvelope,
+  type BoardEvent,
+  type BoardId,
+  type BoardInfo,
+  type BoardSeq,
+  type Handle,
+  type MemberInfo,
+  type MemberState,
+  type Permission,
+  type PostKind,
+  type PostView,
+  type RetireReason,
+  type ThreadInfo,
+  type TraceEnvelope,
+  type WakeReason,
+} from "../proto/board.js";
+import { BoardFold, deliverable, type Deliverable, type FoldMember, type FoldThread } from "./fold.js";
+import { memberPrompt, memberTools, renderPost } from "./member.js";
+import type { BoardStore } from "./store.js";
+
+export type BoardErrorCode = "ENOTFOUND" | "EPERM" | "EINVALID";
+
+/** A refused board operation. The message is written for the agent or human who asked. */
+export class BoardError extends Error {
+  constructor(
+    readonly code: BoardErrorCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = "BoardError";
+  }
+}
+
+export interface BoardDeps {
+  store: BoardStore;
+  paths: StatePaths;
+  logMessage: (message: string) => void;
+  /** Resolves a model id (undefined: the default). Throws when it cannot. */
+  resolveModel: (id?: string) => ResolvedModel;
+  /** The tier of a model id (higher is stronger); null when no tier pattern matches. */
+  modelTier: (id: string) => number | null;
+  /** For tests: how long a retire waits for a working run. Default RETIRE_GRACE_MS. */
+  retireGraceMs?: number;
+}
+
+/** Worker posts in a row in one thread, waking someone, before the lead is told. */
+export const WAKE_GUARD_STREAK = 10;
+/** Most posts rendered into one wake prompt; older ones are summarised by count. */
+const WAKE_POSTS_MAX = 50;
+
+interface Working {
+  run: number;
+  since: number;
+  controller: AbortController;
+  settled: Promise<void>;
+  /** The last board seq this run has delivered; posts after it reach the run through its inbox. */
+  to: BoardSeq;
+}
+
+/** How long a retire waits for a working member's run to finish before stopping it. */
+export const RETIRE_GRACE_MS = 30_000;
+
+function describe(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+export interface PostParams {
+  author: Handle;
+  /** A thread id, or a slug such as "main". */
+  thread: number | string;
+  body: string;
+  wake?: readonly string[];
+  kind?: PostKind;
+  replyTo?: BoardSeq | null;
+}
+
+export interface PostReply {
+  seq: BoardSeq;
+  thread: number;
+  woke: Handle[];
+  added: Handle[];
+}
+
+export class BoardRuntime {
+  readonly id: BoardId;
+  readonly fold: BoardFold;
+  readonly #deps: BoardDeps;
+  readonly #log: BoardEnvelope[] = [];
+  readonly #working = new Map<Handle, Working>();
+  /** Members being retired: never woken again, even while their stopped run settles. */
+  readonly #retiring = new Set<Handle>();
+  readonly #offAppend: () => void;
+  #scheduled = false;
+  #stopping = false;
+
+  constructor(id: BoardId, deps: BoardDeps) {
+    this.id = id;
+    this.#deps = deps;
+    this.fold = new BoardFold(id);
+    for (const env of deps.store.boardEnvelopes(id)) this.#apply(env);
+    this.#offAppend = deps.store.onBoardAppend((env) => {
+      if (env.board === id) this.#apply(env);
+    });
+  }
+
+  #apply(env: BoardEnvelope): void {
+    this.#log.push(env);
+    this.fold.apply(env);
+  }
+
+  get #store(): BoardStore {
+    return this.#deps.store;
+  }
+
+  // ------------------------------------------------------------ views
+
+  get working(): number {
+    return this.#working.size;
+  }
+
+  info(): BoardInfo {
+    return {
+      id: this.id,
+      cwd: this.fold.cwd,
+      project_root: this.fold.projectRoot,
+      title: this.fold.title,
+      head_seq: this.fold.head,
+      created_ms: this.fold.createdMs,
+      updated_ms: this.fold.updatedMs,
+      working: this.#working.size,
+    };
+  }
+
+  memberStatus(m: FoldMember): MemberState {
+    if (m.retired !== null) return { state: "retired", ...m.retired };
+    const w = this.#working.get(m.handle);
+    return w !== undefined ? { state: "working", run: w.run, since: w.since } : { state: "waiting" };
+  }
+
+  members(): MemberInfo[] {
+    return [...this.fold.members.values()].map((m) => ({
+      handle: m.handle,
+      permission: m.permission,
+      owner: m.owner,
+      driver: m.driver,
+      cwd: m.cwd,
+      options: { ...m.options },
+      joined_seq: m.joined_seq,
+      joined_ms: m.joined_ms,
+      board_cursor: this.#store.cursor(this.id, m.handle),
+      status: this.memberStatus(m),
+    }));
+  }
+
+  threads(): ThreadInfo[] {
+    return [...this.fold.threads.values()].map((t) => ({
+      id: t.id,
+      slug: t.slug,
+      title: t.title,
+      created_by: t.created_by,
+      participants: t.participants === ALL ? ALL : [...t.participants],
+    }));
+  }
+
+  /** The newest `limit` posts, of one thread or of all, oldest first. */
+  posts(options: { thread?: number; limit?: number } = {}): PostView[] {
+    const all = options.thread === undefined ? this.fold.posts : this.fold.posts.filter((p) => p.thread === options.thread);
+    const limit = options.limit ?? 50;
+    return all.slice(Math.max(0, all.length - limit)).map((p) => ({ ...p, wake: [...p.wake], refs: [...p.refs] }));
+  }
+
+  /** The thread an id ("3", "t3") or a slug ("main", "#main") names. */
+  resolveThread(ref: number | string): FoldThread {
+    let thread: FoldThread | undefined;
+    if (typeof ref === "number") thread = this.fold.threads.get(ref);
+    else {
+      const text = ref.trim().replace(/^#/, "");
+      const m = /^t?(\d+)$/.exec(text);
+      thread = m !== null ? this.fold.threads.get(Number(m[1])) : this.fold.threadBySlug(text);
+    }
+    if (thread === undefined) {
+      const known = [...this.fold.threads.values()].map((t) => `#${t.slug}`).join(", ");
+      throw new BoardError("ENOTFOUND", `no thread ${String(ref)} on ${formatBoardId(this.id)}; threads: ${known}`);
+    }
+    return thread;
+  }
+
+  #activeMember(handle: Handle): FoldMember {
+    const m = this.fold.members.get(handle);
+    if (m === undefined) throw new BoardError("ENOTFOUND", `no member @${handle} on ${formatBoardId(this.id)}`);
+    if (m.retired !== null) {
+      throw new BoardError("EINVALID", `@${handle} is retired; spawn a fresh worker instead`);
+    }
+    return m;
+  }
+
+  // ------------------------------------------------------------ commands
+
+  #commit(events: readonly BoardEvent[]): BoardEnvelope[] {
+    const envs = this.#store.appendBoard(this.id, events);
+    this.schedule();
+    return envs;
+  }
+
+  addMember(params: {
+    handle: Handle;
+    permission: Exclude<Permission, "client">;
+    model?: string;
+    effort?: string;
+    owner?: Handle | null;
+  }): MemberInfo {
+    const { handle, permission } = params;
+    if (!isMemberHandle(handle)) {
+      throw new BoardError(
+        "EINVALID",
+        `handle "${handle}" is not allowed: use lowercase letters, digits, - and _, start with a letter, at most 32 characters, and not human, system or all`,
+      );
+    }
+    if (this.fold.members.has(handle)) {
+      throw new BoardError("EINVALID", `@${handle} already exists on ${formatBoardId(this.id)} (handles are never reused)`);
+    }
+    const owner = params.owner ?? null;
+    const ownerMember = owner !== null ? this.#activeMember(owner) : null;
+    let model: ResolvedModel;
+    try {
+      model = this.#deps.resolveModel(params.model);
+    } catch (err) {
+      throw new BoardError("EINVALID", describe(err));
+    }
+    if (params.effort !== undefined && !(EFFORTS as readonly string[]).includes(params.effort)) {
+      throw new BoardError("EINVALID", `effort "${params.effort}" is not one of ${EFFORTS.join(", ")}`);
+    }
+    if (ownerMember !== null && ownerMember.permission === "worker") this.#checkTier(ownerMember, model.id);
+    const events: BoardEvent[] = [
+      {
+        type: "member_added",
+        handle,
+        driver: "daemon",
+        permission,
+        owner,
+        cwd: this.fold.cwd,
+        options: { model: model.id, ...(params.effort !== undefined ? { effort: params.effort } : {}) },
+      },
+    ];
+    if (permission === "orchestrator") events.push({ type: "thread_participants_added", thread: MAIN_THREAD, handles: [handle] });
+    this.#commit(events);
+    return this.members().find((m) => m.handle === handle)!;
+  }
+
+  /** A worker may start only workers on a strictly lower tier than its own model. */
+  #checkTier(owner: FoldMember, childModel: string): void {
+    const ownerModel = typeof owner.options["model"] === "string" ? owner.options["model"] : null;
+    const mine = ownerModel === null ? null : this.#deps.modelTier(ownerModel);
+    const theirs = this.#deps.modelTier(childModel);
+    if (mine === null || theirs === null) {
+      const unknown = theirs === null ? childModel : (ownerModel ?? "your model");
+      throw new BoardError(
+        "EPERM",
+        `a worker may spawn only a lower-tier model, and ${unknown} has no known tier; ask your lead to spawn it instead`,
+      );
+    }
+    if (theirs >= mine) {
+      throw new BoardError(
+        "EPERM",
+        `a worker may spawn only a lower-tier model: ${childModel} is tier ${theirs} and yours (${ownerModel}) is tier ${mine}; pick a cheaper model or ask your lead`,
+      );
+    }
+  }
+
+  post(params: PostParams): PostReply {
+    const { author } = params;
+    const authorMember = author === HUMAN || author === SYSTEM ? null : this.#activeMember(author);
+    const thread = this.resolveThread(params.thread);
+    const body = params.body;
+    if (body.trim() === "") throw new BoardError("EINVALID", "the post body is empty");
+    if (authorMember !== null && !this.fold.participates(thread.id, author)) {
+      throw new BoardError(
+        "EPERM",
+        `@${author} is not a participant of #${thread.slug}; post where you participate, or ask a participant to wake you there`,
+      );
+    }
+
+    const wake: Handle[] = [];
+    for (const raw of params.wake ?? []) {
+      const h = raw.trim().replace(/^@/, "");
+      if (h === "" || wake.includes(h) || h === author) continue;
+      if (h === HUMAN) {
+        if (authorMember !== null && authorMember.permission === "worker") {
+          throw new BoardError("EPERM", "a worker cannot wake human; wake your lead instead");
+        }
+      } else if (h !== ALL) {
+        this.#activeMember(h);
+      }
+      wake.push(h);
+    }
+    if (params.replyTo !== undefined && params.replyTo !== null && !this.fold.posts.some((p) => p.seq === params.replyTo)) {
+      throw new BoardError("EINVALID", `reply_to #${params.replyTo} is not a post on this board`);
+    }
+
+    const added = wake.filter((h) => h !== ALL && h !== HUMAN && !this.fold.participates(thread.id, h));
+    const [env] = this.#commit([
+      {
+        type: "posted",
+        thread: thread.id,
+        author,
+        kind: params.kind ?? (author === SYSTEM ? "system" : "chat"),
+        body,
+        wake,
+        refs: parseMentions(body),
+        reply_to: params.replyTo ?? null,
+        origin: author === SYSTEM ? "system" : "explicit",
+      },
+    ]);
+    if (authorMember?.permission === "worker" && wake.length > 0) this.#wakeGuard(thread.id, author);
+    return { seq: env!.seq, thread: thread.id, woke: wake, added };
+  }
+
+  /** Two workers waking each other forever: after a streak, tell the author's lead. */
+  #wakeGuard(thread: number, author: Handle): void {
+    let streak = 0;
+    for (let i = this.fold.posts.length - 1; i >= 0; i--) {
+      const p = this.fold.posts[i]!;
+      if (p.thread !== thread) continue;
+      const m = this.fold.members.get(p.author);
+      if (m === undefined || m.permission !== "worker") break; // human, system or a lead breaks the run
+      if (p.wake.length === 0) continue;
+      streak += 1;
+    }
+    if (streak === 0 || streak % WAKE_GUARD_STREAK !== 0) return;
+    const lead = this.fold.ownerChain(author).find((h) => this.fold.members.get(h)?.permission === "orchestrator");
+    if (lead === undefined || this.fold.members.get(lead)?.retired !== null) return;
+    this.post({
+      author: SYSTEM,
+      thread,
+      body: `[wake-guard] ${streak} worker posts in a row in this thread have woken each other with no word from a lead or the human. @${lead}, check that this is going somewhere.`,
+      wake: [lead],
+    });
+  }
+
+  /**
+   * Retires `handle` and every worker below it, deepest first. A working member is stopped first.
+   * `by` must be the human or a member up the target's owner chain.
+   */
+  async retire(handle: Handle, by: Handle): Promise<Handle[]> {
+    const target = this.fold.members.get(handle);
+    if (target === undefined) throw new BoardError("ENOTFOUND", `no member @${handle} on ${formatBoardId(this.id)}`);
+    if (target.retired !== null) return [];
+    if (by !== HUMAN && by !== SYSTEM && !this.fold.ownerChain(handle).includes(by)) {
+      throw new BoardError("EPERM", `@${by} does not own @${handle} and cannot retire it`);
+    }
+    const order = [...this.fold.subtree(handle), handle];
+    for (const h of order) this.#retiring.add(h);
+    // A working member gets the grace period to finish its run (its report may still be on the way);
+    // only one that runs past it is stopped, and that retire says "killed". Never wait for our own run.
+    const grace = this.#deps.retireGraceMs ?? RETIRE_GRACE_MS;
+    const reasons = new Map<Handle, RetireReason>();
+    try {
+      await Promise.all(
+        order.map(async (h) => {
+          const working = this.#working.get(h);
+          if (working === undefined || h === by) {
+            reasons.set(h, "done");
+            return;
+          }
+          let timer: NodeJS.Timeout | undefined;
+          const finished = await Promise.race([
+            working.settled.then(() => true),
+            new Promise<boolean>((resolve) => {
+              timer = setTimeout(() => resolve(false), grace);
+            }),
+          ]);
+          clearTimeout(timer);
+          if (!finished) {
+            working.controller.abort();
+            await working.settled; // its trace is complete before the retire is written
+          }
+          reasons.set(h, finished ? "done" : "killed");
+        }),
+      );
+      const events: BoardEvent[] = order.map((h) => ({ type: "member_retired", handle: h, by, reason: reasons.get(h) ?? "done" }));
+      this.#commit(events);
+    } finally {
+      for (const h of order) this.#retiring.delete(h);
+    }
+    return order;
+  }
+
+  // ------------------------------------------------------------ recovery
+
+  /**
+   * Closes every run a crash left open: unanswered calls get an error result and the run settles
+   * `interrupted` without moving the cursor. Safe to run again: it only adds what is missing.
+   */
+  recover(): { interrupted: Handle[] } {
+    const interrupted: Handle[] = [];
+    for (const m of this.fold.members.values()) {
+      const trace = this.#store.traceEnvelopes(this.id, m.handle);
+      const open = openRun(trace);
+      if (open === null) continue;
+      for (const callId of open.unanswered) {
+        this.#store.appendTrace(this.id, m.handle, {
+          type: "tool_result",
+          call_id: callId,
+          cell: 0,
+          content: [{ type: "text", text: INTERRUPTED_TEXT }],
+          is_error: true,
+          ms: 0,
+        });
+      }
+      this.#store.appendTrace(this.id, m.handle, { type: "run_settled", run: open.run, reason: "interrupted" });
+      interrupted.push(m.handle);
+    }
+    return { interrupted };
+  }
+
+  // ------------------------------------------------------------ scheduling and runs
+
+  /** Wakes every idle member with something pending. Coalesced: runs once per tick. */
+  schedule(): void {
+    if (this.#scheduled || this.#stopping) return;
+    this.#scheduled = true;
+    queueMicrotask(() => {
+      this.#scheduled = false;
+      if (this.#stopping) return;
+      for (const m of this.fold.activeMembers()) {
+        if (m.permission === "client" || this.#working.has(m.handle) || this.#retiring.has(m.handle)) continue;
+        const pending = this.#firstPending(m.handle);
+        if (pending !== null) this.#start(m, pending);
+      }
+    });
+  }
+
+  #firstPending(handle: Handle): Deliverable | null {
+    const cursor = this.#store.cursor(this.id, handle);
+    for (const env of this.#log) {
+      if (env.seq <= cursor) continue;
+      const d = deliverable(handle, env, this.fold);
+      if (d !== null) return d;
+    }
+    return null;
+  }
+
+  #start(m: FoldMember, first: Deliverable): void {
+    const handle = m.handle;
+    const from = this.#store.cursor(this.id, handle);
+    const to = this.fold.head;
+    const trace = this.#store.traceEnvelopes(this.id, handle);
+    let lastRun = 0;
+    let lastReason: string | null = null;
+    for (const t of trace) {
+      if (t.event.type === "run_started") lastRun = Math.max(lastRun, t.event.run);
+      if (t.event.type === "run_settled") lastReason = t.event.reason;
+    }
+    const run = lastRun + 1;
+    const resumed = lastReason === "interrupted";
+    const trigger: WakeReason = { kind: resumed ? "resumed" : "notified", seq: first.seq, from: first.from };
+
+    const controller = new AbortController();
+    const working: Working = { run, since: Date.now(), controller, settled: Promise.resolve(), to };
+    this.#working.set(handle, working);
+    try {
+      this.#store.appendTrace(this.id, handle, {
+        type: "run_started",
+        run,
+        from_board_seq: from,
+        to_board_seq: to,
+        trigger,
+      });
+      // Standing context (environment, instructions, skills, memory) is recorded when it first
+      // appears or changes, so the trace holds exactly what the model read.
+      for (const c of this.#changedContext(m, trace)) this.#store.appendTrace(this.id, handle, { type: "context", kind: c.kind, text: c.text });
+      this.#store.appendTrace(this.id, handle, { type: "context", kind: "wake", text: this.#wakeText(m, from, to, resumed) });
+    } catch (err) {
+      this.#working.delete(handle);
+      this.#deps.logMessage(`${formatBoardId(this.id)} @${handle}: could not start run ${run}: ${describe(err)}`);
+      return;
+    }
+    working.settled = this.#drive(m, run, working, first);
+  }
+
+  /** Where a member works, for reading its project context. */
+  place(m: FoldMember): ProjectPlace {
+    return { cwd: m.cwd, projectRoot: this.fold.projectRoot || m.cwd, home: this.#deps.paths.home };
+  }
+
+  /** The standing contexts whose text differs from the last one of their kind in the trace. */
+  #changedContext(m: FoldMember, trace: readonly TraceEnvelope[]): { kind: string; text: string }[] {
+    const last = new Map<string, string>();
+    for (const t of trace) if (t.event.type === "context") last.set(t.event.kind, t.event.text);
+    try {
+      return standingContext(this.place(m)).filter((c) => last.get(c.kind) !== c.text);
+    } catch (err) {
+      this.#deps.logMessage(`${formatBoardId(this.id)} @${m.handle}: could not read project context: ${describe(err)}`);
+      return [];
+    }
+  }
+
+  #wakeText(m: FoldMember, from: BoardSeq, to: BoardSeq, resumed: boolean): string {
+    const lines: string[] = [];
+    if (resumed) {
+      lines.push(
+        "Your previous run was interrupted (the daemon stopped or crashed). Calls it was running lost their results. Check the current state before redoing work. The posts below are delivered again.",
+        "",
+      );
+    }
+    lines.push(`New posts on ${formatBoardId(this.id)} since you last ran:`, ...this.#postLines(m, from, to));
+    return lines.join("\n");
+  }
+
+  /** The posts in (from, to] that `m` should read, rendered, plus the files a human attached with `@`. */
+  #postLines(m: FoldMember, from: BoardSeq, to: BoardSeq): string[] {
+    const visible = this.fold.posts.filter(
+      (p) =>
+        p.seq > from &&
+        p.seq <= to &&
+        p.author !== m.handle &&
+        (p.wake.includes(m.handle) || this.fold.wasParticipant(p.thread, m.handle, p.seq)),
+    );
+    const shown = visible.slice(Math.max(0, visible.length - WAKE_POSTS_MAX));
+    const lines: string[] = [];
+    if (shown.length < visible.length) lines.push(`(${visible.length - shown.length} older posts left out; use board_read to see them)`);
+    for (const p of shown) lines.push("", renderPost(p, this.fold));
+    // A human's `@path` brings the file's text along, read now and kept in the trace.
+    const refs = refsText(shown.filter((p) => p.author === HUMAN).map((p) => p.body), this.place(m));
+    if (refs !== "") lines.push(refs);
+    return lines;
+  }
+
+  /**
+   * Delivers posts that arrived during a run: when one after the run's `to` is deliverable to the
+   * member, records an `inbox` trace event with every post since `to` and moves the run's `to` to the
+   * head. The cursor itself moves only when the run settles, so a crash delivers them again.
+   */
+  #inbox(m: FoldMember, working: Working): boolean {
+    if (this.#stopping || this.#retiring.has(m.handle)) return false;
+    let found = false;
+    for (const env of this.#log) {
+      if (env.seq <= working.to) continue;
+      if (deliverable(m.handle, env, this.fold) !== null) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) return false;
+    const from = working.to;
+    const to = this.fold.head;
+    const text = [`New posts arrived on ${formatBoardId(this.id)} while you were working:`, ...this.#postLines(m, from, to)].join("\n");
+    this.#store.appendTrace(this.id, m.handle, { type: "inbox", run: working.run, from_board_seq: from, to_board_seq: to, text });
+    working.to = to;
+    return true;
+  }
+
+  async #drive(m: FoldMember, run: number, working: Working, first: Deliverable): Promise<void> {
+    const controller = working.controller;
+    const handle = m.handle;
+    let result: RunResult;
+    try {
+      const resolved = this.#deps.resolveModel(typeof m.options["model"] === "string" ? m.options["model"] : undefined);
+      // A member's own effort wins over the model's configured one; a fallback keeps its own.
+      const model: ResolvedModel =
+        typeof m.options["effort"] === "string" ? { ...resolved, effort: m.options["effort"] } : resolved;
+      result = await runLoop({
+        run,
+        log: this.#runLog(handle),
+        tools: memberTools(this, handle),
+        systemPrompt: memberPrompt(this.fold, handle),
+        model,
+        cwd: m.cwd,
+        home: this.#deps.paths.home,
+        processGroupsDir: this.#deps.paths.processGroupsDir,
+        signal: controller.signal,
+        inbox: () => this.#inbox(m, working),
+        onDelta: () => {},
+      });
+    } catch (err) {
+      result = { reason: "error", error: describe(err) };
+    }
+
+    this.#working.delete(handle);
+    const to = working.to;
+    try {
+      if (result.reason === "interrupted") {
+        // The cursor stays: the posts of this run are delivered again on the next wake.
+        this.#store.appendTrace(this.id, handle, { type: "run_settled", run, reason: "interrupted" });
+      } else {
+        this.#store.appendTrace(
+          this.id,
+          handle,
+          result.error !== undefined
+            ? { type: "run_settled", run, reason: result.reason, error: result.error, cursor: to }
+            : { type: "run_settled", run, reason: result.reason, cursor: to },
+          { cursor: to },
+        );
+      }
+    } catch (err) {
+      this.#deps.logMessage(`${formatBoardId(this.id)} @${handle}: could not record how run ${run} settled: ${describe(err)}`);
+    }
+
+    if (
+      result.reason === "error" &&
+      !this.#stopping &&
+      !this.#retiring.has(handle) &&
+      this.fold.members.get(handle)?.retired === null
+    ) {
+      this.#health(m, run, result.error ?? "unknown error", first);
+    }
+    this.schedule();
+  }
+
+  /** A failed run: one system post waking only the member's owner (the human for a lead). */
+  #health(m: FoldMember, run: number, error: string, first: Deliverable): void {
+    const owner = m.owner !== null && this.fold.members.get(m.owner)?.retired === null ? m.owner : HUMAN;
+    const thread = owner === HUMAN ? (m.permission === "orchestrator" ? MAIN_THREAD : first.thread) : GENERAL_THREAD;
+    try {
+      this.post({
+        author: SYSTEM,
+        thread,
+        body: `[health] @${m.handle} run ${run} failed: ${error}`,
+        wake: [owner],
+      });
+    } catch (err) {
+      this.#deps.logMessage(`${formatBoardId(this.id)}: health post for @${m.handle} failed: ${describe(err)}`);
+    }
+  }
+
+  /** The agent loop's view of a member's trace: the wake prompts read as user messages. */
+  #runLog(handle: Handle): RunLog {
+    const store = this.#store;
+    const board = this.id;
+    return {
+      append: (event) => store.appendTrace(board, handle, event),
+      modelSwitched: (s) => {
+        store.appendTrace(board, handle, { type: "model_switched", run: s.run, from: s.from, to: s.to, error: s.error });
+      },
+      compact: (c) => {
+        store.appendTrace(board, handle, { type: "compacted", ...c });
+      },
+      envelopes: () => {
+        const say = (text: string): { event: Event } => ({
+          event: { type: "user_message", from: { kind: "daemon" }, delivery: "auto", hops: 0, content: [{ type: "text", text }] },
+        });
+        const trace = store.traceEnvelopes(board, handle);
+        // After a compaction the model sees: the standing context it had, the summary, then what came after.
+        let cut = -1;
+        trace.forEach((t, i) => {
+          if (t.event.type === "compacted") cut = i;
+        });
+        const out: { event: Event }[] = [];
+        if (cut >= 0) {
+          const standing = new Map<string, string>();
+          for (const t of trace.slice(0, cut)) {
+            if (t.event.type === "context" && (STANDING_KINDS as readonly string[]).includes(t.event.kind)) standing.set(t.event.kind, t.event.text);
+          }
+          for (const kind of STANDING_KINDS) {
+            const text = standing.get(kind);
+            if (text !== undefined) out.push(say(text));
+          }
+          const c = trace[cut]!.event;
+          if (c.type === "compacted") out.push(say(`${COMPACTED_PREFIX}\n\n${c.summary}`));
+        }
+        for (const t of trace.slice(cut + 1)) {
+          const e = t.event;
+          if (e.type === "context" || e.type === "inbox") out.push(say(e.text));
+          else if (e.type === "assistant_message" || e.type === "tool_result") out.push({ event: e as Event });
+        }
+        return out;
+      },
+    };
+  }
+
+  /** Stops every run and resolves once they have settled. No new run starts afterwards. */
+  async interruptAll(): Promise<void> {
+    this.#stopping = true;
+    const runs = [...this.#working.values()];
+    for (const w of runs) w.controller.abort();
+    await Promise.all(runs.map((w) => w.settled));
+  }
+
+  close(): void {
+    this.#stopping = true;
+    this.#offAppend();
+  }
+}
+
+/** The open run of a trace and its unanswered calls, or null when every run has settled. */
+export function openRun(trace: readonly TraceEnvelope[]): { run: number; unanswered: string[] } | null {
+  let open: number | null = null;
+  let calls: string[] = [];
+  const answered = new Set<string>();
+  for (const { event } of trace) {
+    switch (event.type) {
+      case "run_started":
+        open = event.run;
+        calls = [];
+        answered.clear();
+        break;
+      case "run_settled":
+        if (open === event.run) open = null;
+        break;
+      case "assistant_message":
+        calls = event.content.filter((c) => c.type === "tool_call").map((c) => (c as { id: string }).id);
+        answered.clear();
+        break;
+      case "tool_result":
+        answered.add(event.call_id);
+        break;
+      default:
+        break;
+    }
+  }
+  return open === null ? null : { run: open, unanswered: calls.filter((id) => !answered.has(id)) };
+}
