@@ -39,7 +39,8 @@ new code.
 5. **Secrets.** `~/.daemon/config.toml` holds API keys: never print it, copy it or commit it.
 6. **Git.**
    - Commit only when the user asks.
-   - Never add AI attribution: no `Co-Authored-By` for an AI and no "Generated with" lines.
+   - Author commits as `chzhqv <nikitachzhkv@gmail.com>`. A coding agent that wrote the change may add
+     itself as co-author with a `Co-Authored-By:` trailer.
 7. **Dependencies.** Add one only when it removes real work, and pin its exact version.
 
 ## Layout

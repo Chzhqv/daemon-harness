@@ -41,6 +41,7 @@ import {
 } from "../proto/board.js";
 import { BoardFold, deliverable, type Deliverable, type FoldMember, type FoldThread } from "./fold.js";
 import { memberPrompt, memberTools, renderPost } from "./member.js";
+import { boardSql, type SqlOutcome } from "./sql.js";
 import type { BoardStore } from "./store.js";
 
 export type BoardErrorCode = "ENOTFOUND" | "EPERM" | "EINVALID";
@@ -501,6 +502,13 @@ export class BoardRuntime {
       return;
     }
     working.settled = this.#drive(m, run, working, first);
+  }
+
+  /** Runs a read-only query over this board for `handle` (the `board_sql` tool). */
+  sql(handle: Handle, query: string, signal?: AbortSignal): Promise<SqlOutcome> {
+    const file = this.#store.file;
+    if (file === ":memory:") return Promise.resolve({ text: "EINVALID: board_sql needs an on-disk database", isError: true });
+    return boardSql({ file, board: this.id, handle, query, ...(signal ? { signal } : {}) });
   }
 
   /** Where a member works, for reading its project context. */

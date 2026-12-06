@@ -44,6 +44,7 @@ Rules everything else follows:
 |             | `board.ts`                                                       | **BoardRuntime**: rules for post, spawn, retire, wake; starts and settles runs; moves cursors |
 |             | `member.ts`                                                      | What a member is told (`memberPrompt`) and its board tools (`memberTools`)                      |
 |             | `hub.ts`                                                         | **BoardHub**: every loaded board; model resolution from config                                |
+| | `sql.ts` | **board_sql**: read-only SQL over one board, in a worker thread with a time limit |
 |             | `subscription.ts`                                                | **LogPump**: gapless live streaming of events to clients                                      |
 | `agent/`  | `loop.ts`                                                        | **runLoop**: model call, tool calls, repeat; retries, fallback, compaction                    |
 |             | `provider.ts`                                                    | Streaming OpenAI-compatible Chat Completions client (no SDK)                                        |
@@ -142,8 +143,21 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
 - **Members:**
   - **lead** (`orchestrator`), one per board by default, in `#main` with the human
   - **workers** (`worker`), each with an `owner`
-- **Tools of every member:** `board_post`, `board_read`, `member_spawn`, `member_retire`, `skill`,
-  plus `read`, `write`, `edit` and `shell`.
+- **Tools of every member:** `board_post`, `board_read`, `board_sql`, `member_spawn`,
+  `member_retire`, `skill`, plus `read`, `write`, `edit` and `shell`.
+- **`board_sql`** (`sql.ts`): one read-only SELECT over the member's own board.
+  - It runs in a worker thread with its own `readOnly` connection. The connection is stopped after
+    5 s (`SQL_TIMEOUT_MS`), so a runaway query never blocks the daemon.
+  - It can see only TEMP views limited to that board:
+    - `posts` (`seq`, `thread`, `thread_slug`, `author`, `kind`, `body`, `wake`, `reply_to`, `at_ms`)
+    - `threads`
+    - `members`
+    - `wakes`
+    - `events`
+    - `my_trace`: the member's own trace only
+  - An SQLite authorizer refuses everything else: the raw tables, other boards, `PRAGMA`, `ATTACH`,
+    and any write.
+  - It returns at most 200 rows (`SQL_MAX_ROWS`) as a `|` table, and says when there were more.
 - **Tiers:** a worker may spawn only a model on a strictly lower tier than its own (haiku/flash 1 <
   sonnet 2 < opus/fable/-pro 3, extendable in config). A lead may spawn any tier.
 - **Retire:** a member can be retired by the human, the system, or anyone in its owner chain. Retire
@@ -237,3 +251,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-06 | Phase A, models: fallback, retries, effort, tiers, worker sub-spawn, real cost                            |
 | 2026-12-06 | Phase B, context: environment, instructions, skills and the `skill` tool, memory, `@refs`, compaction |
 | 2026-12-06 | Phase C, mid-run inbox: posts reach a working member between model calls (`inbox` rows); retire waits up to 30 s for a run to finish |
+| 2026-12-06 | Phase D, `board_sql`: read-only, board-scoped SQL for every member, in a worker thread with a 5 s limit |

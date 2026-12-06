@@ -11,6 +11,7 @@ import { loadSkill } from "../agent/project.js";
 import { runTool, TOOL_SCHEMAS, type ToolOutcome } from "../agent/tools/registry.js";
 import { formatBoardId, isMemberHandle, type Handle, type PostView } from "../proto/board.js";
 import { BoardError, type BoardRuntime } from "./board.js";
+import { SQL_MAX_ROWS, SQL_VIEWS } from "./sql.js";
 import type { BoardFold } from "./fold.js";
 
 /** One post as a member reads it. */
@@ -105,6 +106,16 @@ const SPAWN_SCHEMA = {
   ),
 };
 
+const SQL_SCHEMA = {
+  name: "board_sql",
+  description: [
+    `Run one read-only SQLite SELECT over this board, for questions board_read answers slowly: "did I already reply to post 12?", "what did @w1 report about tests?", "who is still working?". At most ${SQL_MAX_ROWS} rows; a query is stopped after 5 s. Only these views exist:`,
+    ...Object.entries(SQL_VIEWS).map(([v, cols]) => `- ${v}(${cols})`),
+    "Example: SELECT seq, author, substr(body, 1, 80) FROM posts WHERE body LIKE '%test%' ORDER BY seq DESC LIMIT 10",
+  ].join("\n"),
+  parameters: object({ query: { type: "string", description: "One SELECT (or WITH ... SELECT) statement." } }, ["query"]),
+};
+
 const SKILL_SCHEMA = {
   name: "skill",
   description: "Load a skill by name: its full instructions. The skills you have are listed in your context.",
@@ -132,6 +143,7 @@ const SpawnArgs = z.object({
 });
 const RetireArgs = z.object({ handle: z.string() });
 const SkillArgs = z.object({ name: z.string() });
+const SqlArgs = z.object({ query: z.string() });
 
 function parse<T>(schema: z.ZodType<T>, args: unknown): T {
   const r = schema.safeParse(args);
@@ -142,9 +154,9 @@ function parse<T>(schema: z.ZodType<T>, args: unknown): T {
 /** The tools of one member's runs: the board tools for its permission, then the native tools. */
 export function memberTools(board: BoardRuntime, handle: Handle): ToolSet {
   // Everyone may spawn (a worker only a lower tier, checked by the board) and retire what it started.
-  const schemas = [POST_SCHEMA, READ_SCHEMA, SPAWN_SCHEMA, RETIRE_SCHEMA, SKILL_SCHEMA];
+  const schemas = [POST_SCHEMA, READ_SCHEMA, SQL_SCHEMA, SPAWN_SCHEMA, RETIRE_SCHEMA, SKILL_SCHEMA];
 
-  const boardCall = async (name: string, args: unknown): Promise<ToolOutcome | null> => {
+  const boardCall = async (name: string, args: unknown, signal: AbortSignal): Promise<ToolOutcome | null> => {
     switch (name) {
       case "board_post": {
         const a = parse(PostArgs, args);
@@ -178,6 +190,10 @@ export function memberTools(board: BoardRuntime, handle: Handle): ToolSet {
         const r = board.post({ author: handle, thread: "general", body: a.brief, wake: [a.handle] });
         return { text: `spawned @${a.handle}; brief posted #${r.seq} in #general`, isError: false };
       }
+      case "board_sql": {
+        const a = parse(SqlArgs, args);
+        return board.sql(handle, a.query, signal);
+      }
       case "skill": {
         const a = parse(SkillArgs, args);
         const m = board.fold.members.get(handle);
@@ -199,7 +215,7 @@ export function memberTools(board: BoardRuntime, handle: Handle): ToolSet {
     schemas: [...schemas, ...TOOL_SCHEMAS],
     run: async (ctx, name, args) => {
       try {
-        const out = await boardCall(name, args);
+        const out = await boardCall(name, args, ctx.signal);
         if (out !== null) return out;
       } catch (err) {
         if (err instanceof BoardError) return { text: `${err.code}: ${err.message}`, isError: true };
