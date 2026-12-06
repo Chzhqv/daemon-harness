@@ -1,0 +1,308 @@
+/**
+ * The board commands of the CLI. Each returns its exit code and prints only through `Output`.
+ * Exit codes: 0 fine, 1 refused or failed, 2 usage or the daemon cannot be reached.
+ */
+import type { StatePaths } from "../paths.js";
+import { formatBoardId, type BoardId } from "../proto/board.js";
+import { nativeParts } from "../proto/events.js";
+import { notify } from "../proto/rpc.js";
+import { NO_DAEMON_MESSAGE, NoDaemon, connectDaemon } from "./connect.js";
+import { describeError, withDaemon, type Output } from "./commands.js";
+
+const delay = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+function oneLine(text: string, max = 160): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}
+
+function indent(text: string): string {
+  return text
+    .split("\n")
+    .map((l) => `    ${l}`)
+    .join("\n");
+}
+
+type Raw = Record<string, unknown>;
+
+/** One board event as a readable line (or a few, for a post body). */
+export function renderBoardEvent(raw: Raw, slugs: Map<number, string>): string {
+  const seq = raw["seq"] as number;
+  const e = (raw["event"] ?? {}) as Raw;
+  const at = `#${seq}`;
+  switch (e["type"]) {
+    case "created":
+      return `${at} board created in ${String(e["cwd"])}`;
+    case "thread_created":
+      slugs.set(e["thread"] as number, String(e["slug"]));
+      return `${at} thread #${String(e["slug"])} created by @${String(e["created_by"])}`;
+    case "thread_participants_added":
+      return `${at} ${(e["handles"] as string[]).map((h) => `@${h}`).join(" ")} joined #${slugs.get(e["thread"] as number) ?? e["thread"]}`;
+    case "member_added": {
+      const opts = (e["options"] ?? {}) as Raw;
+      const owner = e["owner"] ? `, owner @${String(e["owner"])}` : "";
+      const model = typeof opts["model"] === "string" ? `, ${opts["model"]}` : "";
+      return `${at} + @${String(e["handle"])} (${String(e["permission"])}${owner}${model})`;
+    }
+    case "member_retired":
+      return `${at} - @${String(e["handle"])} retired by @${String(e["by"])} (${String(e["reason"])})`;
+    case "posted": {
+      const wake = (e["wake"] as string[] | undefined) ?? [];
+      const to = wake.length > 0 ? ` -> ${wake.map((h) => `@${h}`).join(" ")}` : "";
+      const kind = e["kind"] && e["kind"] !== "chat" ? ` (${String(e["kind"])})` : "";
+      const slug = slugs.get(e["thread"] as number) ?? `t${String(e["thread"])}`;
+      return `${at} [#${slug}] @${String(e["author"])}${kind}${to}\n${indent(String(e["body"] ?? ""))}`;
+    }
+    default:
+      return `${at} ${String(e["type"])}`;
+  }
+}
+
+/** One trace event as a readable line. */
+export function renderTraceEvent(raw: Raw): string {
+  const e = (raw["event"] ?? {}) as Raw;
+  switch (e["type"]) {
+    case "run_started": {
+      const t = (e["trigger"] ?? {}) as Raw;
+      return `run ${String(e["run"])} started: ${String(t["kind"])} by @${String(t["from"])} (post #${String(t["seq"])}), posts ${String(e["from_board_seq"])}..${String(e["to_board_seq"])}`;
+    }
+    case "context":
+      return `  < ${String(e["kind"])}: ${oneLine(String(e["text"] ?? ""))}`;
+    case "assistant_message": {
+      const parts: string[] = [];
+      for (const c of (e["content"] as Raw[] | undefined) ?? []) {
+        if (c["type"] === "text" && String(c["text"]).trim() !== "") parts.push(`  model: ${oneLine(String(c["text"]))}`);
+        if (c["type"] === "tool_call") {
+          const native = nativeParts(String(c["code"]));
+          parts.push(`  -> ${native?.name ?? "?"} ${oneLine(JSON.stringify(native?.args ?? {}), 120)}`);
+        }
+      }
+      return parts.length > 0 ? parts.join("\n") : "  model: (empty)";
+    }
+    case "tool_result": {
+      const text = ((e["content"] as Raw[] | undefined) ?? []).map((c) => String(c["text"] ?? "")).join("");
+      return `  <- ${e["is_error"] ? "error" : "ok"} (${String(e["ms"])} ms): ${oneLine(text, 120)}`;
+    }
+    case "inbox":
+      return `  >> new posts ${String(e["from_board_seq"])}..${String(e["to_board_seq"])} delivered mid-run: ${oneLine(String(e["text"]), 100)}`;
+    case "compacted":
+      return `  == compacted ~${String(e["tokens_before"])} tokens into a ${String(e["summary"]).length}-char summary: ${oneLine(String(e["summary"]), 100)}`;
+    case "model_switched":
+      return `  !! ${String(e["from"])} failed; the rest of run ${String(e["run"])} uses ${String(e["to"])} (${oneLine(String(e["error"]), 100)})`;
+    case "run_settled":
+      return `run ${String(e["run"])} settled: ${String(e["reason"])}${e["error"] ? ` (${String(e["error"])})` : ""}`;
+    default:
+      return `  ${String(e["type"])}`;
+  }
+}
+
+// ------------------------------------------------------------ commands
+
+export async function boardNew(
+  paths: StatePaths,
+  opts: { cwd: string; model?: string; title?: string; lead: boolean; text?: string },
+  output: Output,
+): Promise<number> {
+  return withDaemon(paths, output, 2, async ({ client }) => {
+    const { board } = await client.call("board.create", {
+      cwd: opts.cwd,
+      lead: opts.lead,
+      ...(opts.model !== undefined ? { model: opts.model } : {}),
+      ...(opts.title !== undefined ? { title: opts.title } : {}),
+      ...(opts.text !== undefined ? { text: opts.text } : {}),
+    });
+    output.out(formatBoardId(board.id));
+    return 0;
+  });
+}
+
+export async function boardList(paths: StatePaths, opts: { json: boolean }, output: Output): Promise<number> {
+  return withDaemon(paths, output, 2, async ({ client }) => {
+    const { boards } = await client.call("board.list", {});
+    if (opts.json) {
+      output.out(JSON.stringify(boards));
+      return 0;
+    }
+    for (const b of boards) {
+      output.out(`${formatBoardId(b.id)}  ${b.working > 0 ? `${b.working} working` : "idle"}  ${b.title ?? ""}  ${b.cwd}`);
+    }
+    return 0;
+  });
+}
+
+export async function boardShow(
+  paths: StatePaths,
+  opts: { board: BoardId; json: boolean; posts: number },
+  output: Output,
+): Promise<number> {
+  return withDaemon(paths, output, 2, async ({ client }) => {
+    const r = await client.call("board.get", { board: opts.board, posts: opts.posts });
+    if (opts.json) {
+      output.out(JSON.stringify(r));
+      return 0;
+    }
+    output.out(`${formatBoardId(r.board.id)} ${r.board.title ?? ""}`.trim());
+    output.out(`cwd: ${r.board.cwd}`);
+    output.out(`head seq: ${r.board.head_seq}`);
+    output.out("threads:");
+    for (const t of r.threads) {
+      const who = t.participants === "all" ? "everyone" : t.participants.map((h) => `@${h}`).join(" ");
+      output.out(`  #${t.slug} (t${t.id}): ${who}`);
+    }
+    output.out("members:");
+    for (const m of r.members) {
+      const model = typeof m.options["model"] === "string" ? ` ${m.options["model"]}` : "";
+      const owner = m.owner !== null ? ` owner @${m.owner}` : "";
+      output.out(`  @${m.handle} ${m.permission} ${String(m.status.state)}${model}${owner} cursor ${m.board_cursor}`);
+    }
+    const slugs = new Map(r.threads.map((t) => [t.id, t.slug]));
+    output.out(`posts (newest ${r.posts.length}):`);
+    for (const p of r.posts) {
+      output.out(renderBoardEvent({ seq: p.seq, event: { type: "posted", ...p } }, slugs));
+    }
+    return 0;
+  });
+}
+
+export async function boardPost(
+  paths: StatePaths,
+  opts: { board: BoardId; thread: string; wake?: string[]; text: string },
+  output: Output,
+): Promise<number> {
+  return withDaemon(paths, output, 2, async ({ client }) => {
+    const r = await client.call("board.post", {
+      board: opts.board,
+      thread: opts.thread,
+      body: opts.text,
+      ...(opts.wake !== undefined ? { wake: opts.wake } : {}),
+    });
+    const woke = r.woke.length > 0 ? r.woke.map((h) => `@${h}`).join(" ") : "nobody";
+    output.out(`#${r.seq} posted in t${r.thread}; woke ${woke}`);
+    return 0;
+  });
+}
+
+export async function memberAdd(
+  paths: StatePaths,
+  opts: { board: BoardId; handle: string; lead: boolean; model?: string; owner?: string },
+  output: Output,
+): Promise<number> {
+  return withDaemon(paths, output, 2, async ({ client }) => {
+    const { member } = await client.call("member.add", {
+      board: opts.board,
+      handle: opts.handle,
+      permission: opts.lead ? "orchestrator" : "worker",
+      ...(opts.model !== undefined ? { model: opts.model } : {}),
+      ...(opts.owner !== undefined ? { owner: opts.owner } : {}),
+    });
+    output.out(`@${member.handle} added (${member.permission})`);
+    return 0;
+  });
+}
+
+export async function memberRetire(
+  paths: StatePaths,
+  opts: { board: BoardId; handle: string },
+  output: Output,
+): Promise<number> {
+  return withDaemon(paths, output, 2, async ({ client }) => {
+    const { retired } = await client.call("member.retire", { board: opts.board, handle: opts.handle });
+    output.out(retired.length > 0 ? `retired ${retired.map((h) => `@${h}`).join(", ")}` : "already retired");
+    return 0;
+  });
+}
+
+/**
+ * `daemon board wait`: returns once no member of the board is working, checked twice in a row so a
+ * wake that is about to start is not missed. Exit 1 on timeout.
+ */
+export async function boardWait(
+  paths: StatePaths,
+  opts: { board: BoardId; timeoutMs: number },
+  output: Output,
+): Promise<number> {
+  return withDaemon(paths, output, 2, async ({ client }) => {
+    const end = Date.now() + opts.timeoutMs;
+    let quiet = 0;
+    for (;;) {
+      const { board } = await client.call("board.get", { board: opts.board, posts: 0 });
+      quiet = board.working === 0 ? quiet + 1 : 0;
+      if (quiet >= 3) return 0;
+      if (Date.now() > end) {
+        output.err(`${formatBoardId(opts.board)}: still working after ${Math.round(opts.timeoutMs / 1000)} s`);
+        return 1;
+      }
+      await delay(200);
+    }
+  });
+}
+
+/**
+ * Follows a board's events (`watch`) or one member's trace (`trace --follow`) until interrupted.
+ * Without follow, prints what is stored and exits.
+ */
+export async function followLog(
+  paths: StatePaths,
+  opts: { board: BoardId; handle?: string; after: number; json: boolean; follow: boolean },
+  output: Output,
+): Promise<number> {
+  const slugs = new Map<number, string>([
+    [1, "main"],
+    [2, "general"],
+  ]);
+  const print = (raw: Raw): void => {
+    if (opts.json) {
+      const { subscription: _s, ...env } = raw;
+      output.out(JSON.stringify(env));
+    } else {
+      output.out(opts.handle === undefined ? renderBoardEvent(raw, slugs) : renderTraceEvent(raw));
+    }
+  };
+
+  if (!opts.follow) {
+    return withDaemon(paths, output, 2, async ({ client }) => {
+      let after = opts.after;
+      for (;;) {
+        const { events } =
+          opts.handle === undefined
+            ? await client.call("board.events", { board: opts.board, after_seq: after, limit: 500 })
+            : await client.call("trace.events", { board: opts.board, handle: opts.handle, after_seq: after, limit: 500 });
+        if (events.length === 0) return 0;
+        for (const e of events) {
+          print(e as Raw);
+          after = e.seq;
+        }
+      }
+    });
+  }
+
+  const method = opts.handle === undefined ? notify.BOARD_EVENT : notify.TRACE_EVENT;
+  let session;
+  try {
+    session = await connectDaemon(paths, (m, params) => {
+      if (m === method) print(params as Raw);
+    });
+  } catch (err) {
+    if (err instanceof NoDaemon) {
+      output.err(NO_DAEMON_MESSAGE);
+      return 2;
+    }
+    output.err(`daemon: cannot reach the daemon: ${describeError(err)}`);
+    return 2;
+  }
+  const { client } = session;
+  try {
+    if (opts.handle === undefined) await client.call("board.subscribe", { board: opts.board, after_seq: opts.after });
+    else await client.call("trace.subscribe", { board: opts.board, handle: opts.handle, after_seq: opts.after });
+  } catch (err) {
+    output.err(describeError(err));
+    client.close();
+    return 1;
+  }
+  return new Promise<number>((resolve) => {
+    client.onClose(() => {
+      output.err("daemon: the daemon closed the connection");
+      resolve(2);
+    });
+  });
+}

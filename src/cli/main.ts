@@ -1,0 +1,523 @@
+#!/usr/bin/env node
+/**
+ * The `daemon` command-line client (SPEC section 11). Arguments are parsed by hand. The client talks to
+ * the daemon over its Unix socket and never starts one, except that `daemon daemon run` is the daemon.
+ */
+import { realpathSync } from "node:fs";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { runDaemon } from "../daemon/main.js";
+import { statePaths } from "../paths.js";
+import { parseThreadId, type ThreadId } from "../proto/ids.js";
+import { createThread, daemonStatus, daemonStop, describeError, threadShow, type Output } from "./commands.js";
+import { monitor } from "./monitor.js";
+import { parseBoardId, type BoardId } from "../proto/board.js";
+import { boardList, boardNew, boardPost, boardShow, boardWait, followLog, memberAdd, memberRetire } from "./board.js";
+
+const USAGE = `usage:
+  daemon daemon run
+  daemon daemon status [--json]
+  daemon daemon stop [--force]
+  daemon new [--cwd <dir>] [--model <id>] [--follow [--json]] [--] "<prompt>"
+  daemon monitor <id> [--after <seq>] [--json]
+  daemon thread <id> show [--json]
+
+boards (a lead and workers that talk through posts):
+  daemon board new [--cwd <dir>] [--model <id>] [--title <t>] [--no-lead] [--] ["<first message>"]
+  daemon board list [--json]
+  daemon board show <board> [--posts <n>] [--json]
+  daemon board watch <board> [--after <seq>] [--json] [--no-follow]
+  daemon board wait <board> [--timeout <seconds>]
+  daemon post <board> [--thread <slug>] [--wake <h,h|none>] [--] "<text>"
+  daemon member add <board> <handle> [--model <id>] [--lead] [--owner <handle>]
+  daemon member retire <board> <handle>
+  daemon trace <board> <handle> [--after <seq>] [--json] [--follow]`;
+
+/** Set by the commands that stay attached: when their reader goes away (`| head`) they stop quietly. */
+let exitOnClosedStdout = false;
+
+/** A command line the parser rejects. Exit code 2. */
+class UsageError extends Error {}
+
+type Parsed =
+  | { kind: "daemon-run" }
+  | { kind: "daemon-status"; json: boolean }
+  | { kind: "daemon-stop"; force: boolean }
+  | { kind: "new"; cwd: string; model: string | undefined; follow: boolean; json: boolean; prompt: string }
+  | { kind: "monitor"; id: ThreadId; after: number; json: boolean }
+  | { kind: "thread-show"; id: ThreadId; json: boolean }
+  | { kind: "board-new"; cwd: string; model?: string; title?: string; lead: boolean; text?: string }
+  | { kind: "board-list"; json: boolean }
+  | { kind: "board-show"; board: BoardId; posts: number; json: boolean }
+  | { kind: "board-watch"; board: BoardId; after: number; json: boolean; follow: boolean }
+  | { kind: "board-wait"; board: BoardId; timeoutMs: number }
+  | { kind: "post"; board: BoardId; thread: string; wake?: string[]; text: string }
+  | { kind: "member-add"; board: BoardId; handle: string; lead: boolean; model?: string; owner?: string }
+  | { kind: "member-retire"; board: BoardId; handle: string }
+  | { kind: "trace"; board: BoardId; handle: string; after: number; json: boolean; follow: boolean };
+
+type FlagKind = "bool" | "value";
+
+/**
+ * Splits `args` into flags (per `kinds`) and positionals. `--` ends the flags, so what follows is
+ * positional even when it starts with "-". A value flag takes the next argument, or the part after
+ * `=`; a missing value is a usage error.
+ */
+function scanArgs(
+  args: readonly string[],
+  kinds: ReadonlyMap<string, FlagKind>,
+): { flags: Map<string, string | true>; positionals: string[] } {
+  const flags = new Map<string, string | true>();
+  const positionals: string[] = [];
+  let flagsOver = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] ?? "";
+    if (flagsOver || !arg.startsWith("-") || arg === "-") {
+      positionals.push(arg);
+      continue;
+    }
+    if (arg === "--") {
+      flagsOver = true;
+      continue;
+    }
+    const eq = arg.startsWith("--") ? arg.indexOf("=") : -1;
+    const name = eq > 0 ? arg.slice(0, eq) : arg;
+    const kind = kinds.get(name);
+    if (kind === undefined) throw new UsageError(`unknown flag ${name}`);
+    if (kind === "bool") {
+      if (eq > 0) throw new UsageError(`${name} takes no value`);
+      flags.set(name, true);
+      continue;
+    }
+    let value: string;
+    if (eq > 0) {
+      value = arg.slice(eq + 1);
+    } else {
+      const next = args[i + 1];
+      if (next === undefined || next.startsWith("-")) throw new UsageError(`${name} needs a value`);
+      value = next;
+      i++;
+    }
+    if (value === "") throw new UsageError(`${name} needs a value`);
+    flags.set(name, value);
+  }
+  return { flags, positionals };
+}
+
+function stringFlag(flags: ReadonlyMap<string, string | true>, name: string): string | undefined {
+  const value = flags.get(name);
+  return typeof value === "string" ? value : undefined;
+}
+
+function expectNoArgs(positionals: readonly string[]): void {
+  const extra = positionals[0];
+  if (extra !== undefined) throw new UsageError(`unexpected argument ${extra}`);
+}
+
+function parseDaemon(rest: readonly string[]): Parsed {
+  const [sub, ...tail] = rest;
+  switch (sub) {
+    case "run": {
+      expectNoArgs(scanArgs(tail, new Map()).positionals);
+      return { kind: "daemon-run" };
+    }
+    case "status": {
+      const { flags, positionals } = scanArgs(tail, new Map([["--json", "bool"]]));
+      expectNoArgs(positionals);
+      return { kind: "daemon-status", json: flags.has("--json") };
+    }
+    case "stop": {
+      const { flags, positionals } = scanArgs(tail, new Map([["--force", "bool"]]));
+      expectNoArgs(positionals);
+      return { kind: "daemon-stop", force: flags.has("--force") };
+    }
+    case undefined:
+      throw new UsageError("daemon needs a command: run, status or stop");
+    default:
+      throw new UsageError(`unknown daemon command ${sub}`);
+  }
+}
+
+function parseNew(rest: readonly string[]): Parsed {
+  const { flags, positionals } = scanArgs(
+    rest,
+    new Map<string, FlagKind>([
+      ["--cwd", "value"],
+      ["--model", "value"],
+      ["--follow", "bool"],
+      ["--json", "bool"],
+    ]),
+  );
+  const prompt = positionals[0];
+  if (positionals.length !== 1 || prompt === undefined) {
+    throw new UsageError("new needs exactly one prompt (put it after -- if it starts with -)");
+  }
+  if (prompt.trim() === "") throw new UsageError("the prompt is empty");
+  if (flags.has("--json") && !flags.has("--follow")) throw new UsageError("new takes --json only with --follow");
+  return {
+    kind: "new",
+    cwd: resolve(stringFlag(flags, "--cwd") ?? process.cwd()),
+    model: stringFlag(flags, "--model"),
+    follow: flags.has("--follow"),
+    json: flags.has("--json"),
+    prompt,
+  };
+}
+
+function parseMonitor(rest: readonly string[]): Parsed {
+  const { flags, positionals } = scanArgs(
+    rest,
+    new Map<string, FlagKind>([
+      ["--after", "value"],
+      ["--json", "bool"],
+    ]),
+  );
+  const idText = positionals[0];
+  if (idText === undefined) throw new UsageError("monitor needs a thread id");
+  if (positionals.length > 1) throw new UsageError(`unexpected argument ${positionals[1] ?? ""}`);
+  const id = parseThreadId(idText);
+  if (id === null) throw new UsageError(`not a thread id: ${idText}`);
+  const afterText = stringFlag(flags, "--after");
+  let after = 0;
+  if (afterText !== undefined) {
+    after = /^\d+$/.test(afterText) ? Number(afterText) : Number.NaN;
+    if (!Number.isSafeInteger(after)) throw new UsageError(`--after must be a non-negative integer, not ${afterText}`);
+  }
+  return { kind: "monitor", id, after, json: flags.has("--json") };
+}
+
+function parseThread(rest: readonly string[]): Parsed {
+  const [idText, verb, ...tail] = rest;
+  if (idText === undefined) throw new UsageError("thread needs an id, then show");
+  const id = parseThreadId(idText);
+  if (id === null) throw new UsageError(`not a thread id: ${idText}`);
+  if (verb !== "show") throw new UsageError(`thread ${idText} needs the command show`);
+  const { flags, positionals } = scanArgs(tail, new Map([["--json", "bool"]]));
+  expectNoArgs(positionals);
+  return { kind: "thread-show", id, json: flags.has("--json") };
+}
+
+function boardArg(text: string | undefined, what: string): BoardId {
+  if (text === undefined) throw new UsageError(`${what} needs a board id, such as b1`);
+  const id = parseBoardId(text);
+  if (id === null) throw new UsageError(`not a board id: ${text}`);
+  return id;
+}
+
+function countFlag(flags: ReadonlyMap<string, string | true>, name: string, fallback: number): number {
+  const text = stringFlag(flags, name);
+  if (text === undefined) return fallback;
+  const n = /^\d+$/.test(text) ? Number(text) : Number.NaN;
+  if (!Number.isSafeInteger(n)) throw new UsageError(`${name} must be a non-negative integer, not ${text}`);
+  return n;
+}
+
+function parseBoard(rest: readonly string[]): Parsed {
+  const [sub, ...tail] = rest;
+  switch (sub) {
+    case "new": {
+      const { flags, positionals } = scanArgs(
+        tail,
+        new Map<string, FlagKind>([
+          ["--cwd", "value"],
+          ["--model", "value"],
+          ["--title", "value"],
+          ["--no-lead", "bool"],
+        ]),
+      );
+      if (positionals.length > 1) throw new UsageError("board new takes at most one first message");
+      const text = positionals[0];
+      const lead = !flags.has("--no-lead");
+      if (!lead && text !== undefined) throw new UsageError("a first message needs a lead; drop --no-lead");
+      const model = stringFlag(flags, "--model");
+      const title = stringFlag(flags, "--title");
+      return {
+        kind: "board-new",
+        cwd: resolve(stringFlag(flags, "--cwd") ?? process.cwd()),
+        lead,
+        ...(model !== undefined ? { model } : {}),
+        ...(title !== undefined ? { title } : {}),
+        ...(text !== undefined ? { text } : {}),
+      };
+    }
+    case "list": {
+      const { flags, positionals } = scanArgs(tail, new Map([["--json", "bool"]]));
+      expectNoArgs(positionals);
+      return { kind: "board-list", json: flags.has("--json") };
+    }
+    case "show": {
+      const { flags, positionals } = scanArgs(
+        tail,
+        new Map<string, FlagKind>([
+          ["--json", "bool"],
+          ["--posts", "value"],
+        ]),
+      );
+      const board = boardArg(positionals[0], "board show");
+      expectNoArgs(positionals.slice(1));
+      return { kind: "board-show", board, posts: Math.min(countFlag(flags, "--posts", 20), 500), json: flags.has("--json") };
+    }
+    case "watch": {
+      const { flags, positionals } = scanArgs(
+        tail,
+        new Map<string, FlagKind>([
+          ["--after", "value"],
+          ["--json", "bool"],
+          ["--no-follow", "bool"],
+        ]),
+      );
+      const board = boardArg(positionals[0], "board watch");
+      expectNoArgs(positionals.slice(1));
+      return {
+        kind: "board-watch",
+        board,
+        after: countFlag(flags, "--after", 0),
+        json: flags.has("--json"),
+        follow: !flags.has("--no-follow"),
+      };
+    }
+    case "wait": {
+      const { flags, positionals } = scanArgs(tail, new Map<string, FlagKind>([["--timeout", "value"]]));
+      const board = boardArg(positionals[0], "board wait");
+      expectNoArgs(positionals.slice(1));
+      return { kind: "board-wait", board, timeoutMs: countFlag(flags, "--timeout", 600) * 1000 };
+    }
+    case undefined:
+      throw new UsageError("board needs a command: new, list, show, watch or wait");
+    default:
+      throw new UsageError(`unknown board command ${sub}`);
+  }
+}
+
+function parsePost(rest: readonly string[]): Parsed {
+  const { flags, positionals } = scanArgs(
+    rest,
+    new Map<string, FlagKind>([
+      ["--thread", "value"],
+      ["--wake", "value"],
+    ]),
+  );
+  const board = boardArg(positionals[0], "post");
+  const text = positionals[1];
+  if (positionals.length !== 2 || text === undefined || text.trim() === "") {
+    throw new UsageError("post needs a board and exactly one message (put it after -- if it starts with -)");
+  }
+  const wakeText = stringFlag(flags, "--wake");
+  const wake =
+    wakeText === undefined
+      ? undefined
+      : wakeText === "none"
+        ? []
+        : wakeText
+            .split(",")
+            .map((h) => h.trim())
+            .filter((h) => h !== "");
+  return { kind: "post", board, thread: stringFlag(flags, "--thread") ?? "main", text, ...(wake !== undefined ? { wake } : {}) };
+}
+
+function parseMember(rest: readonly string[]): Parsed {
+  const [sub, ...tail] = rest;
+  if (sub === "add") {
+    const { flags, positionals } = scanArgs(
+      tail,
+      new Map<string, FlagKind>([
+        ["--model", "value"],
+        ["--lead", "bool"],
+        ["--owner", "value"],
+      ]),
+    );
+    const board = boardArg(positionals[0], "member add");
+    const handle = positionals[1];
+    if (handle === undefined) throw new UsageError("member add needs a handle");
+    expectNoArgs(positionals.slice(2));
+    const model = stringFlag(flags, "--model");
+    const owner = stringFlag(flags, "--owner");
+    return {
+      kind: "member-add",
+      board,
+      handle,
+      lead: flags.has("--lead"),
+      ...(model !== undefined ? { model } : {}),
+      ...(owner !== undefined ? { owner } : {}),
+    };
+  }
+  if (sub === "retire") {
+    const { positionals } = scanArgs(tail, new Map());
+    const board = boardArg(positionals[0], "member retire");
+    const handle = positionals[1];
+    if (handle === undefined) throw new UsageError("member retire needs a handle");
+    expectNoArgs(positionals.slice(2));
+    return { kind: "member-retire", board, handle };
+  }
+  throw new UsageError(sub === undefined ? "member needs a command: add or retire" : `unknown member command ${sub}`);
+}
+
+function parseTrace(rest: readonly string[]): Parsed {
+  const { flags, positionals } = scanArgs(
+    rest,
+    new Map<string, FlagKind>([
+      ["--after", "value"],
+      ["--json", "bool"],
+      ["--follow", "bool"],
+    ]),
+  );
+  const board = boardArg(positionals[0], "trace");
+  const handle = positionals[1];
+  if (handle === undefined) throw new UsageError("trace needs a board and a member handle");
+  expectNoArgs(positionals.slice(2));
+  return {
+    kind: "trace",
+    board,
+    handle: handle.replace(/^@/, ""),
+    after: countFlag(flags, "--after", 0),
+    json: flags.has("--json"),
+    follow: flags.has("--follow"),
+  };
+}
+
+function parse(argv: readonly string[]): Parsed {
+  const [command, ...rest] = argv;
+  switch (command) {
+    case "daemon":
+      return parseDaemon(rest);
+    case "new":
+      return parseNew(rest);
+    case "monitor":
+      return parseMonitor(rest);
+    case "thread":
+      return parseThread(rest);
+    case "board":
+      return parseBoard(rest);
+    case "post":
+      return parsePost(rest);
+    case "member":
+      return parseMember(rest);
+    case "trace":
+      return parseTrace(rest);
+    case undefined:
+      throw new UsageError("no command given");
+    default:
+      throw new UsageError(`unknown command ${command}`);
+  }
+}
+
+/** `daemon daemon run`: the daemon itself. The process ends with the daemon's exit code. */
+async function daemonRun(output: Output): Promise<never> {
+  let code: number;
+  try {
+    code = await runDaemon();
+  } catch (err) {
+    output.err(`daemon daemon run: ${describeError(err)}`);
+    process.exit(1);
+  }
+  process.exit(code);
+}
+
+/** Parses `argv` (without the program name) and runs the command. Resolves with the exit code. */
+export async function main(argv: string[], output: Output): Promise<number> {
+  const dashDash = argv.indexOf("--");
+  const beforeDashDash = dashDash < 0 ? argv : argv.slice(0, dashDash);
+  if (beforeDashDash.includes("--help")) {
+    output.out(USAGE);
+    return 0;
+  }
+
+  let parsed: Parsed;
+  try {
+    parsed = parse(argv);
+  } catch (err) {
+    if (!(err instanceof UsageError)) throw err;
+    output.err(`daemon: ${err.message}`);
+    output.err(`run "daemon --help" for usage`);
+    return 2;
+  }
+
+  const paths = statePaths();
+  switch (parsed.kind) {
+    case "daemon-run":
+      return daemonRun(output);
+    case "daemon-status":
+      return daemonStatus({ paths, json: parsed.json }, output);
+    case "daemon-stop":
+      return daemonStop({ paths, force: parsed.force }, output);
+    case "new": {
+      const created = await createThread(
+        { paths, cwd: parsed.cwd, model: parsed.model, prompt: parsed.prompt },
+        output,
+      );
+      if (!parsed.follow || created.id === null) return created.code;
+      exitOnClosedStdout = true;
+      return monitor(paths, { thread: created.id, after: 0, json: parsed.json }, output);
+    }
+    case "monitor":
+      exitOnClosedStdout = true;
+      return monitor(paths, { thread: parsed.id, after: parsed.after, json: parsed.json }, output);
+    case "thread-show":
+      return threadShow({ paths, id: parsed.id, json: parsed.json }, output);
+    case "board-new": {
+      const { kind: _k, ...opts } = parsed;
+      return boardNew(paths, opts, output);
+    }
+    case "board-list":
+      return boardList(paths, { json: parsed.json }, output);
+    case "board-show":
+      return boardShow(paths, { board: parsed.board, posts: parsed.posts, json: parsed.json }, output);
+    case "board-watch":
+      exitOnClosedStdout = true;
+      return followLog(paths, { board: parsed.board, after: parsed.after, json: parsed.json, follow: parsed.follow }, output);
+    case "board-wait":
+      return boardWait(paths, { board: parsed.board, timeoutMs: parsed.timeoutMs }, output);
+    case "post": {
+      const { kind: _k, ...opts } = parsed;
+      return boardPost(paths, opts, output);
+    }
+    case "member-add": {
+      const { kind: _k, ...opts } = parsed;
+      return memberAdd(paths, opts, output);
+    }
+    case "member-retire":
+      return memberRetire(paths, { board: parsed.board, handle: parsed.handle }, output);
+    case "trace":
+      exitOnClosedStdout = true;
+      return followLog(
+        paths,
+        { board: parsed.board, handle: parsed.handle, after: parsed.after, json: parsed.json, follow: parsed.follow },
+        output,
+      );
+  }
+}
+
+function isEntryPoint(): boolean {
+  const script = process.argv[1];
+  if (script === undefined) return false;
+  try {
+    return realpathSync(script) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isEntryPoint()) {
+  // A reader that goes away (`daemon ... | head`) is not an error worth a message.
+  process.stdout.on("error", (err: NodeJS.ErrnoException) => {
+    if (err.code !== "EPIPE") process.stderr.write(`daemon: stdout: ${err.message}\n`);
+    else if (exitOnClosedStdout) process.exit(0);
+  });
+  const output: Output = {
+    out: (line) => {
+      process.stdout.write(`${line}\n`);
+    },
+    err: (line) => {
+      process.stderr.write(`${line}\n`);
+    },
+  };
+  main(process.argv.slice(2), output).then(
+    (code) => {
+      process.exitCode = code;
+    },
+    (err: unknown) => {
+      process.stderr.write(`daemon: ${describeError(err)}\n`);
+      process.exitCode = 1;
+    },
+  );
+}
