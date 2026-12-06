@@ -1,0 +1,108 @@
+# daemon-harness
+
+A TypeScript agent harness: a long-lived daemon owns every run, and short-lived clients only talk to it.
+Closing a client never stops a run.
+
+Docs: [docs/architecture.md](docs/architecture.md) (how it works),
+[docs/desktop-ui.md](docs/desktop-ui.md) (the planned app), [AGENTS.md](AGENTS.md) (rules for coding agents).
+
+## How it works
+
+- **Threads (milestone 1).** `daemon new "<prompt>"` runs one agent on one prompt. Each thread is an
+  append-only JSONL log in `threads/t<id>/events.jsonl`, fdatasynced before anyone is told.
+- **Boards (milestone 2).** A board is a workspace bound to one directory,
+  with a lead (`@lead`, orchestrator), workers it spawns, and the human. They talk through posts in
+  threads: `#main` (human and lead), `#general` (everyone), and topic threads. A post wakes exactly the
+  handles in its `wake` list; `@name` in prose never wakes. A run's final text stays private: agents
+  reach the board only through `board_post`.
+- **One store.** Boards live in one SQLite database (`daemon.db`, WAL, `synchronous=FULL`). Every board fact
+  is a row of `board_events`, every private agent fact a row of `trace_events`; posts, members and
+  threads are projections written in the same transaction. Listeners hear of an event only after its
+  commit.
+- **Delivery is log-driven.** Each member has a durable `board_cursor`. A member is woken when a post
+  after its cursor is deliverable to it. The cursor moves only when a run settles, in the same
+  transaction as `run_settled`. A run cut short by a crash settles `interrupted` without moving it, so
+  after a restart the member is woken again with the same posts and is told its last run was
+  interrupted.
+
+| Module                        | Owns                                                                    |
+| ----------------------------- | ----------------------------------------------------------------------- |
+| `src/proto/board.ts`        | board and trace event schemas, handles, views                           |
+| `src/board/store.ts`        | the SQLite store: logs, projections, cursors                            |
+| `src/board/fold.ts`         | the pure board fold and `deliverable`                                 |
+| `src/board/board.ts`        | one board: posting rules, spawn/retire, wake scheduling, runs, recovery |
+| `src/board/member.ts`       | a member's system prompt and board tools                                |
+| `src/board/hub.ts`          | every board of the daemon; load and recover at startup                  |
+| `src/board/subscription.ts` | gapless board and trace streams to clients                              |
+
+## What an agent reads
+
+At the start of each run, the daemon records these as `context` rows in the member's trace. A kind is
+recorded again only when its text changes.
+
+| Kind             | From                                                                                                                                  |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `environment`  | working directory, project root, git branch, platform, today's date                                                                   |
+| `instructions` | `AGENTS.md` and `CLAUDE.md`, from the project root down to the member's cwd                                                       |
+| `skills`       | names and descriptions from `<project>/.agents/skills/*/SKILL.md` and `~/.daemon/skills/*/SKILL.md`; the `skill` tool loads one |
+| `memory`       | `~/.daemon/memory/MEMORY.md` and `<project>/.agents/memory/MEMORY.md`                                                             |
+
+A human post can attach a file with `@path` (for example `@src/app.ts`); the file's text goes into the wake.
+
+**Compaction.** When the history passes 70% of the model's window (`context` in the provider config,
+default 128k tokens), the model writes a summary, and the trace gets a `compacted` row. From then on
+the model sees the standing context, the summary, and what came after. The older rows stay in the
+database: nothing is deleted.
+
+## Using boards
+
+```sh
+daemon daemon run &                                  # or start it in its own terminal
+daemon board new --cwd ~/proj -- "add a /health endpoint and a test"   # prints b1; the lead starts
+daemon board watch b1                                # follow posts live (Ctrl-C to stop)
+daemon post b1 -- "use port 8080"                     # to the lead in #main
+daemon post b1 --thread general --wake w1 -- "w1, also check the README"
+daemon board show b1                                 # threads, members, latest posts
+daemon trace b1 lead                                 # what the lead did, call by call
+daemon member retire b1 w1
+```
+
+## Commands
+
+Always put the pinned Node first: `export PATH=$PWD/.tools/node/bin:$PATH` (Node 26, see `.nvmrc`).
+
+| Command                     | Does                                                 |
+| --------------------------- | ---------------------------------------------------- |
+| `npm run typecheck`       | `tsc --noEmit`                                     |
+| `npm test`                | unit tests                                           |
+| `npm run test:acceptance` | builds, then runs the acceptance tests               |
+| `npm run build`           | builds `dist/`; the binary is `dist/cli/main.js` |
+
+## Local install
+
+- `~/.local/bin/daemon` is a small launcher that runs `dist/cli/main.js` with `.tools/node`. Rebuild with
+  `npm run build` after any source change, then restart the daemon.
+- `~/.daemon/config.toml` (mode 0600) holds the provider endpoint and key. The default model is
+  `openrouter/anthropic/claude-haiku-5.5`.
+- Optional model keys in the same file:
+
+  ```toml
+  fallback_model = "openrouter/anthropic/claude-haiku-5.5"  # used when a provider names no fallback
+
+  [model_effort]                     # the effort a model starts at (minimal|low|medium|high|xhigh|max)
+  "openrouter/anthropic/claude-sonnet-5.5" = "medium"
+
+  [tiers]                            # extends the built-ins: haiku/flash 1, sonnet 2, opus/fable/-pro 3
+  "my-model" = 2
+
+  [providers.openrouter]
+  fallback_model = "anthropic/claude-haiku-5.5"   # this provider's own fallback
+  max_output = 8000                                # sent as max_tokens
+  context = 200000                                 # caps the context window (used by compaction)
+  ```
+  A failing call is retried twice when the error may pass (rate limit, 5xx, network, timeout). After
+  that, or at once on a quota error, the rest of the run uses the fallback, and the trace gets a
+  `model_switched` row. A worker may spawn helpers only on a lower tier than its own model. Leads may
+  spawn any tier. OpenRouter calls ask for the real cost, so `usage.cost_usd_micros` is filled in.
+- The daemon is started by hand (`daemon daemon run`) and does not come back after a reboot.
+- State lives in `~/.local/state/daemon-harness/`.

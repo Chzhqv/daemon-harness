@@ -1,0 +1,49 @@
+# AGENTS.md: daemon-harness
+
+Instructions for any coding agent working in this repository (Claude Code, Codex, and
+daemon-harness's own agents, which read this file into their context).
+
+## What this is
+
+A TypeScript agent harness. A long-lived daemon runs AI agents on boards, and every fact is kept in an
+append-only SQLite log, so nothing is lost on a crash. Read `docs/architecture.md` first. It
+describes how everything works today.
+
+## Commands
+
+Always put the pinned Node first: `export PATH=$PWD/.tools/node/bin:$PATH` (Node 26).
+
+| Command | Does |
+|---|---|
+| `npm run typecheck` | `tsc --noEmit` |
+| `npm test` | Unit and integration tests (vitest), against a fake model server |
+| `npm run test:acceptance` | Builds, then checks that a real daemon survives `kill -9` |
+| `npm run build` | Builds `dist/`; the `daemon` command runs `dist/cli/main.js` |
+
+After a change, run typecheck, `npm test` and acceptance. All must pass. Restart the daemon to use
+new code.
+
+## Rules
+
+1. **Keep the docs true.** When you build or change a feature, update in the same change:
+   - `docs/architecture.md`: the sections it affects, plus a line in its feature log
+   - `docs/desktop-ui.md` when it touches the app or anything the app shows
+   - `README.md` when commands or config change
+2. **The log is the only memory.**
+   - New behaviour is new event types, added to the Zod unions in `src/proto/board.ts`.
+   - Events are written through `BoardStore`, in a transaction.
+   - Never update or delete log rows. Never keep run state only in memory.
+3. **Crash safety must hold.** An interrupted run never moves `board_cursor`. A feature that touches
+   runs gets a test that crashes mid-run and checks recovery.
+4. **Test with the fake model** (`test/helpers/fake-model.ts`, `enqueueFor`), never a real provider.
+5. **Secrets.** `~/.daemon/config.toml` holds API keys: never print it, copy it or commit it.
+6. **Git.**
+   - Commit only when the user asks.
+   - Never add AI attribution: no `Co-Authored-By` for an AI and no "Generated with" lines.
+7. **Dependencies.** Add one only when it removes real work, and pin its exact version.
+
+## Layout
+
+`src/cli` (the `daemon` command), `src/daemon` (start-up, RPC handler, recovery), `src/board`
+(store, fold, runtime, members, hub), `src/agent` (run loop, provider, context, tools), `src/proto`
+(schemas), `src/rpc` (JSON-RPC), `test/` (fake model, acceptance), `docs/`, `research/`.

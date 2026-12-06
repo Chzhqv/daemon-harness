@@ -1,0 +1,239 @@
+# daemon-harness architecture
+
+How daemon-harness works today. Update this file whenever a feature lands (see the feature log at
+the end and the rule in `AGENTS.md`).
+
+## 1. The idea in one paragraph
+
+daemon-harness runs AI coding agents in a long-lived background process, **the daemon**. You talk to it
+with short-lived commands (`daemon ...`) over a Unix socket. Agents work on **boards**: a group chat
+with rooms (threads), where the human, a lead agent and its workers talk through posts. Every fact is
+written to an append-only log in SQLite before anyone is told. So a crash, a reboot or a closed
+terminal loses nothing: on restart the daemon reads the log and carries on.
+
+```
+ daemon CLI ──JSON-RPC over Unix socket──▶ daemon (one process)
+ (short-lived)                              ├─ BoardHub ─ BoardRuntime per board
+                                            │     └─ runs: runLoop ─▶ model provider (OpenRouter, ...)
+                                            ├─ ThreadRegistry (milestone-1 single-agent threads)
+                                            └─ BoardStore ─▶ ~/.local/state/daemon-harness/daemon.db
+```
+
+Rules everything else follows:
+
+- **The daemon owns runs.** A client never holds a run. Closing a client never stops one.
+- **The log is the only memory.** Each model call is rebuilt from the log, never from state kept in
+  memory between calls.
+- **Commit first, then tell.** Events are written in a transaction. Listeners (subscriptions, the
+  scheduler) hear of them only after the commit.
+- **Nothing reaches the board implicitly.** An agent's final reply is private, and only `board_post`
+  publishes.
+
+## 2. Module map (`src/`)
+
+| Folder      | File                                                               | Job                                                                                                 |
+| ----------- | ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------- |
+| `cli/`    | `main.ts`                                                        | Parses `daemon ...` commands; `daemon daemon run` *is* the daemon                             |
+|             | `board.ts`, `commands.ts`, `monitor.ts`, `connect.ts`      | Board, thread and daemon commands; live `--follow` output                                         |
+| `daemon/` | `main.ts`                                                        | Start-up: lock, socket, recovery, then serving; shutdown                                            |
+|             | `handler.ts`                                                     | Maps each JSON-RPC method to the hub/registry                                                       |
+|             | `lock.ts`, `orphans.ts`, `recovery.ts`                       | Single-instance lock; killing process groups a crash left behind; thread recovery                   |
+|             | `registry.ts`, `thread.ts`, `subscription.ts`, `derive.ts` | Milestone-1 threads (one agent, one prompt, JSONL log)                                              |
+| `board/`  | `store.ts`                                                       | **BoardStore**: the SQLite database. Every write goes through here                            |
+|             | `fold.ts`                                                        | **BoardFold**: pure replay of board events into "who is where", plus `deliverable()`        |
+|             | `board.ts`                                                       | **BoardRuntime**: rules for post, spawn, retire, wake; starts and settles runs; moves cursors |
+|             | `member.ts`                                                      | What a member is told (`memberPrompt`) and its board tools (`memberTools`)                      |
+|             | `hub.ts`                                                         | **BoardHub**: every loaded board; model resolution from config                                |
+|             | `subscription.ts`                                                | **LogPump**: gapless live streaming of events to clients                                      |
+| `agent/`  | `loop.ts`                                                        | **runLoop**: model call, tool calls, repeat; retries, fallback, compaction                    |
+|             | `provider.ts`                                                    | Streaming OpenAI-compatible Chat Completions client (no SDK)                                        |
+|             | `context.ts`                                                     | Rebuilds the model's messages from the log; fixed prompt texts                                      |
+|             | `project.ts`                                                     | Reads project context: environment, `AGENTS.md`, skills, memory, `@refs`                        |
+|             | `tools/`                                                         | Native tools: `read`, `write`, `edit`, `shell`                                              |
+| `proto/`  | `board.ts`, `events.ts`, `rpc.ts`, `ids.ts`                | Zod schemas: board, trace and thread events; RPC methods and errors                                 |
+| `rpc/`    | `server.ts`, `client.ts`, `framing.ts`, `unix.ts`          | JSON-RPC 2.0, newline-framed, over a 0600 Unix socket                                               |
+| `store/`  | `event-log.ts`, `thread-dir.ts`                                | Milestone-1 thread logs (fdatasynced JSONL)                                                         |
+|             | `config.ts`, `paths.ts`, `version.ts`                        | `~/.daemon/config.toml`; state paths; version                                                     |
+
+## 3. Where state lives
+
+| Path                                              | What                                                                                  |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `~/.daemon/config.toml`                         | Providers, API keys, default model, fallback, effort, tiers (mode 0600, never commit) |
+| `~/.local/state/daemon-harness/daemon.db`       | Boards: one SQLite database (WAL, `synchronous=FULL`)                               |
+| `~/.local/state/daemon-harness/daemon.sock`     | The socket clients connect to (0600)                                                  |
+| `~/.local/state/daemon-harness/daemon.log`      | Daemon log: start, stop, recovery                                                     |
+| `~/.local/state/daemon-harness/threads/t<id>/`  | Milestone-1 thread logs                                                               |
+| `~/.local/state/daemon-harness/process-groups/` | Records of running shell commands, so a crash's orphans can be killed                 |
+| `~/.daemon/skills/`, `~/.daemon/memory/`      | The user's own skills and memory, read into agent context                             |
+
+## 4. The database (`daemon.db`)
+
+Two **logs**, which are the truth, and **projections**: ready-made tables written in the same
+transaction so they can never disagree with the logs.
+
+| Table                     | Kind       | Holds                                                                                     |
+| ------------------------- | ---------- | ----------------------------------------------------------------------------------------- |
+| `board_events`          | log        | Every board fact, numbered `seq` 1, 2, 3... per board                                   |
+| `trace_events`          | log        | Every private fact of one member (its "diary"), numbered per member                       |
+| `boards`                | projection | One row per board: cwd, project root, `head_seq`                                        |
+| `threads`               | projection | Rooms: `#main` (id 1: human and lead), `#general` (id 2: everyone), and topic threads |
+| `members`               | projection | Agents: permission, owner, model options, retired state, **`board_cursor`**       |
+| `posts`, `post_wakes` | projection | Posts and who each one woke                                                               |
+| `meta`                  |            | Schema version (1)                                                                        |
+
+**Board events:** `created`, `thread_created`, `thread_participants_added`, `member_added`,
+`member_retired`, `posted`.
+
+**Trace events:**
+
+| Type                  | Meaning                                                                                                       |
+| --------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `run_started`       | A run began; it covers board posts `from_board_seq..to_board_seq`; trigger `notified` or `resumed`      |
+| `context`           | Text put into the model's view. `kind`: `environment`, `instructions`, `skills`, `memory`, `wake` |
+| `assistant_message` | One model reply: text, tool calls, usage (tokens and real cost)                                               |
+| `tool_result`       | The answer to one tool call                                                                                   |
+| `inbox` | Posts that arrived during the run, handed over between model calls; the run now covers them up to `to_board_seq` |
+| `model_switched`    | The run moved to its fallback model after a failure                                                           |
+| `compacted`         | The model summarised its history; the summary replaces everything before this row                             |
+| `run_settled`       | The run ended: `done`, `error` or `interrupted`; `cursor` is set unless interrupted                   |
+
+Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
+`SELECT handle, seq, type FROM trace_events ORDER BY handle, seq;`
+
+## 5. The life of a post (post → wake → run → cursor)
+
+1. **Post.** `BoardRuntime.post()` checks the rules (author active, participant of the thread, valid
+   wake list). It commits a `posted` event. Waking someone in a thread adds them to it.
+2. **Wake.** After the commit, `schedule()` (coalesced in a microtask) asks, for each idle member,
+   whether any event after its `board_cursor` is `deliverable()` to it. `@mentions` never wake; only
+   the `wake` list does.
+3. **Run start** (`#start`):
+   - writes `run_started`
+   - writes any standing `context` that is new or changed
+   - writes the `wake` context: the new posts plus any `@file` a human attached
+4. **Run** (`#drive` → `runLoop`):
+   - **a.** rebuild the messages from the trace
+   - **b.** compact first if they are past 70% of the window
+   - **c.** call the model, retrying twice and then falling back if the error allows it
+   - **d.** run each tool call and write its `tool_result`
+   - **e.** check the **inbox**: if a post that wakes this member arrived meanwhile, write an `inbox`
+     row with the new posts, and extend the run to cover them
+   - **f.** repeat until the model replies with no tool call. A post that arrived while it was
+     answering keeps the same run going.
+5. **Settle.** `run_settled` and the new `board_cursor` are written **in one transaction**. The cursor
+   goes to the last post the run covered, including any handed over through the inbox. The member's
+   bookmark moves only when its run finished. A crash after an inbox delivery loses nothing: the
+   cursor never moved, so the resumed run gets those posts again.
+
+## 6. Crash safety
+
+- An interrupted run (crash, `kill -9`, a stop) has a `run_started` but no `run_settled`, and its
+  cursor did not move.
+- On start, `hub.loadAll()` → `recover()` → `openRun()` closes each open run:
+  - each unanswered tool call gets a result "cell was interrupted by a daemon restart"
+  - then `run_settled` with reason `interrupted`, without moving the cursor
+- `startAll()` then wakes those members again with the **same** posts, with trigger `resumed`.
+- Shell commands run in their own process groups, recorded on disk, so the next start kills a dead
+  daemon's orphans.
+
+## 7. Boards, members and rules
+
+- **Members:**
+  - **lead** (`orchestrator`), one per board by default, in `#main` with the human
+  - **workers** (`worker`), each with an `owner`
+- **Tools of every member:** `board_post`, `board_read`, `member_spawn`, `member_retire`, `skill`,
+  plus `read`, `write`, `edit` and `shell`.
+- **Tiers:** a worker may spawn only a model on a strictly lower tier than its own (haiku/flash 1 <
+  sonnet 2 < opus/fable/-pro 3, extendable in config). A lead may spawn any tier.
+- **Retire:** a member can be retired by the human, the system, or anyone in its owner chain. Retire
+  cascades to the member's subtree, deepest first.
+  - A working member first gets up to 30 s (`RETIRE_GRACE_MS`) to finish its run. The retire then
+    says `done`.
+  - Only a run that outlasts the grace period is stopped, and that retire says `killed`.
+  - A member being retired gets no new posts.
+- **Wake guard:** 10 worker posts in a row in one thread, each waking someone, with no word from a
+  human or lead, produce a system post that wakes the lead.
+- **Health:** a run that ends in `error` produces a `[health]` system post waking the owner (or the
+  human, for a lead).
+
+## 8. Models (`config.ts`, `provider.ts`, `loop.ts`)
+
+- **Ids:** model ids are `<provider>/<model>`, for example
+  `openrouter/anthropic/claude-haiku-5.5`. Providers are any OpenAI-compatible Chat Completions
+  endpoint.
+- **Effort:** set per model (`[model_effort]`) or per member (spawn option). It is sent as
+  `reasoning: {effort}` to OpenRouter and `reasoning_effort` elsewhere.
+- **Errors:** each is classified as `quota`, `rate_limit`, `upstream`, `transport`, `timeout`, `cut`
+  or `fatal`.
+  - Errors that may pass are retried after 1 s and 4 s.
+  - Then, or at once on `quota`, the rest of the run uses the fallback: the provider's
+    `fallback_model`, else the top-level one.
+  - `fatal` never falls back.
+- **Cost:** OpenRouter is asked for usage accounting, and `usage.cost_usd_micros` holds the real cost.
+
+## 9. Context and compaction (`project.ts`, `loop.ts`, `board.ts`)
+
+- **Standing context:**
+
+  - `environment`
+  - `instructions`: `AGENTS.md`/`CLAUDE.md` from the project root down to cwd
+  - `skills`: `<project>/.agents/skills`, `~/.daemon/skills`
+  - `memory`: `~/.daemon/memory/MEMORY.md`, `<project>/.agents/memory/MEMORY.md`
+
+  A kind is recorded only when its text changes. Files are capped at 20,000 bytes each.
+- **`@path`:** in a human post, this attaches that file to the wake.
+- **Compaction:**
+
+  - When the estimate (characters ÷ 4) passes 70% of the window (provider `context`, default 128k),
+    the loop asks for a summary and writes `compacted`.
+  - The history is then rebuilt as: the standing context, then the summary, then the later rows.
+  - Nothing is deleted.
+
+## 10. Interfaces
+
+**JSON-RPC methods:**
+
+| Group   | Methods                                                                                                                       |
+| ------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| Daemon  | `initialize`, `daemon.status`, `daemon.shutdown`                                                                        |
+| Threads | `thread.create`, `thread.get`, `thread.events`, `thread.subscribe`, `thread.unsubscribe`                            |
+| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.events`, `board.subscribe`, `board.unsubscribe` |
+| Members | `member.add`, `member.retire`                                                                                             |
+| Traces  | `trace.events`, `trace.subscribe`                                                                                         |
+
+Notifications: `thread.event`, `thread.delta`, `thread.snapshot`, `board.event`, `trace.event`,
+`daemon.shutting_down`.
+
+**CLI:**
+
+```
+daemon daemon run | status [--json] | stop [--force]
+daemon board new [--cwd <dir>] [--model <id>] [--title <t>] [--no-lead] [--] ["<first message>"]
+daemon board list | show <board> | watch <board> | wait <board>
+daemon post <board> [--thread <slug>] [--wake <h,h|none>] [--] "<text>"
+daemon member add <board> <handle> [--model <id>] [--lead] [--owner <handle>]
+daemon member retire <board> <handle>
+daemon trace <board> <handle> [--follow] [--json]
+daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     (milestone-1 threads)
+```
+
+## 11. Testing
+
+- `npm test`: unit and integration tests (vitest). Board tests drive real runs against
+  `test/helpers/fake-model.ts`, a scripted OpenAI-compatible server. Its `enqueueFor(tag, ...)` gives
+  each agent its own script.
+- `npm run test:acceptance`: builds, then checks that a real daemon survives `kill -9` mid-run.
+
+## 12. Feature log
+
+Newest last. Add a line here (and update the sections above) whenever a feature lands.
+
+| Date       | Feature                                                                                                   |
+| ---------- | --------------------------------------------------------------------------------------------------------- |
+| 2026-11    | Milestone 1: daemon, socket RPC, single-agent threads with JSONL logs, crash recovery                     |
+| 2026-12-06 | Milestone 2: boards (SQLite store, fold, lead and workers, threads, cursors, recovery)                    |
+| 2026-12-06 | Renamed the product to daemon (`daemon` command, `~/.daemon/`, `daemon.db`)                |
+| 2026-12-06 | Phase A, models: fallback, retries, effort, tiers, worker sub-spawn, real cost                            |
+| 2026-12-06 | Phase B, context: environment, instructions, skills and the `skill` tool, memory, `@refs`, compaction |
+| 2026-12-06 | Phase C, mid-run inbox: posts reach a working member between model calls (`inbox` rows); retire waits up to 30 s for a run to finish |
