@@ -1,0 +1,226 @@
+/**
+ * The pure fold of a board's log, and `deliverable`: what a member must
+ * be told is a function of the log alone. Nothing here does I/O or knows about runs; the runtime
+ * state (who is working) and the durable cursors live in `BoardRuntime`.
+ */
+import {
+  ALL,
+  GENERAL_THREAD,
+  HUMAN,
+  MAIN_THREAD,
+  type BoardEnvelope,
+  type BoardId,
+  type BoardSeq,
+  type Handle,
+  type Participants,
+  type Permission,
+  type PostView,
+  type RetireReason,
+} from "../proto/board.js";
+
+export interface FoldMember {
+  handle: Handle;
+  permission: Permission;
+  owner: Handle | null;
+  driver: string | null;
+  cwd: string;
+  options: Record<string, unknown>;
+  joined_seq: BoardSeq;
+  joined_ms: number;
+  retired: { at_ms: number; by: Handle; reason: RetireReason } | null;
+}
+
+export interface FoldThread {
+  id: number;
+  slug: string;
+  title: string | null;
+  created_by: Handle;
+  participants: Participants;
+  /** For an explicit list: the seq at which each handle joined. */
+  joinedAt: Map<Handle, BoardSeq>;
+}
+
+export type Deliverable = { kind: "notified"; seq: BoardSeq; from: Handle; thread: number };
+
+export class BoardFold {
+  readonly id: BoardId;
+  cwd = "";
+  projectRoot = "";
+  title: string | null = null;
+  head: BoardSeq = 0;
+  createdMs = 0;
+  updatedMs = 0;
+  readonly threads = new Map<number, FoldThread>();
+  readonly members = new Map<Handle, FoldMember>();
+  readonly posts: PostView[] = [];
+
+  constructor(id: BoardId) {
+    this.id = id;
+  }
+
+  apply(env: BoardEnvelope): void {
+    this.head = env.seq;
+    this.updatedMs = env.at_ms;
+    const event = env.event;
+    switch (event.type) {
+      case "created":
+        this.cwd = event.cwd;
+        this.projectRoot = event.project_root;
+        this.title = event.title ?? null;
+        this.createdMs = env.at_ms;
+        // The two built-in threads are seeded by `created`.
+        this.threads.set(MAIN_THREAD, {
+          id: MAIN_THREAD,
+          slug: "main",
+          title: null,
+          created_by: HUMAN,
+          participants: [HUMAN],
+          joinedAt: new Map([[HUMAN, env.seq]]),
+        });
+        this.threads.set(GENERAL_THREAD, {
+          id: GENERAL_THREAD,
+          slug: "general",
+          title: null,
+          created_by: HUMAN,
+          participants: ALL,
+          joinedAt: new Map(),
+        });
+        break;
+      case "thread_created": {
+        const joinedAt = new Map<Handle, BoardSeq>();
+        if (event.participants !== ALL) for (const h of event.participants) joinedAt.set(h, env.seq);
+        this.threads.set(event.thread, {
+          id: event.thread,
+          slug: event.slug,
+          title: event.title ?? null,
+          created_by: event.created_by,
+          participants: event.participants === ALL ? ALL : [...event.participants],
+          joinedAt,
+        });
+        break;
+      }
+      case "thread_participants_added": {
+        const thread = this.threads.get(event.thread);
+        if (thread !== undefined) this.#addParticipants(thread, event.handles, env.seq);
+        break;
+      }
+      case "member_added":
+        this.members.set(event.handle, {
+          handle: event.handle,
+          permission: event.permission,
+          owner: event.owner ?? null,
+          driver: event.driver ?? null,
+          cwd: event.cwd,
+          options: { ...event.options },
+          joined_seq: env.seq,
+          joined_ms: env.at_ms,
+          retired: null,
+        });
+        break;
+      case "member_retired": {
+        const member = this.members.get(event.handle);
+        if (member !== undefined && member.retired === null) {
+          member.retired = { at_ms: env.at_ms, by: event.by, reason: event.reason };
+        }
+        break;
+      }
+      case "posted": {
+        this.posts.push({
+          seq: env.seq,
+          thread: event.thread,
+          at_ms: env.at_ms,
+          author: event.author,
+          kind: event.kind,
+          body: event.body,
+          wake: [...event.wake],
+          refs: [...event.refs],
+          reply_to: event.reply_to ?? null,
+          origin: event.origin,
+        });
+        // Waking someone in a thread invites them into it (a fold rule).
+        const thread = this.threads.get(event.thread);
+        if (thread !== undefined) {
+          this.#addParticipants(
+            thread,
+            event.wake.filter((h) => h !== ALL),
+            env.seq,
+          );
+        }
+        break;
+      }
+    }
+  }
+
+  #addParticipants(thread: FoldThread, handles: readonly Handle[], seq: BoardSeq): void {
+    if (thread.participants === ALL) return;
+    for (const h of handles) {
+      if (!thread.participants.includes(h)) {
+        thread.participants.push(h);
+        thread.joinedAt.set(h, seq);
+      }
+    }
+  }
+
+  threadBySlug(slug: string): FoldThread | undefined {
+    for (const thread of this.threads.values()) if (thread.slug === slug) return thread;
+    return undefined;
+  }
+
+  /** True when `handle` was a participant of `thread` at `seq`. `human` is in every thread. */
+  wasParticipant(threadId: number, handle: Handle, seq: BoardSeq): boolean {
+    if (handle === HUMAN) return true;
+    const thread = this.threads.get(threadId);
+    if (thread === undefined) return false;
+    if (thread.participants === ALL) {
+      const member = this.members.get(handle);
+      return member !== undefined && member.joined_seq <= seq;
+    }
+    const joined = thread.joinedAt.get(handle);
+    return joined !== undefined && joined <= seq;
+  }
+
+  /** True when `handle` participates in `thread` now. */
+  participates(threadId: number, handle: Handle): boolean {
+    return this.wasParticipant(threadId, handle, this.head);
+  }
+
+  activeMembers(): FoldMember[] {
+    return [...this.members.values()].filter((m) => m.retired === null);
+  }
+
+  /** The member's owner chain, nearest first. */
+  ownerChain(handle: Handle): Handle[] {
+    const out: Handle[] = [];
+    let current = this.members.get(handle)?.owner ?? null;
+    while (current !== null && !out.includes(current)) {
+      out.push(current);
+      current = this.members.get(current)?.owner ?? null;
+    }
+    return out;
+  }
+
+  /** Active members whose owner chain contains `handle`, deepest first. */
+  subtree(handle: Handle): Handle[] {
+    const out: Handle[] = [];
+    const visit = (owner: Handle): void => {
+      for (const m of this.members.values()) {
+        if (m.owner === owner && m.retired === null && !out.includes(m.handle)) {
+          visit(m.handle);
+          out.push(m.handle);
+        }
+      }
+    };
+    visit(handle);
+    return out;
+  }
+}
+
+/** What `env` must tell `handle`, if anything. */
+export function deliverable(handle: Handle, env: BoardEnvelope, fold: BoardFold): Deliverable | null {
+  const event = env.event;
+  if (event.type !== "posted") return null;
+  if (event.author === handle) return null;
+  const direct = event.wake.includes(handle);
+  const broadcast = handle !== HUMAN && event.wake.includes(ALL) && fold.wasParticipant(event.thread, handle, env.seq);
+  return direct || broadcast ? { kind: "notified", seq: env.seq, from: event.author, thread: event.thread } : null;
+}

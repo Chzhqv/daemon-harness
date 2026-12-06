@@ -1,0 +1,475 @@
+/**
+ * The board store: one SQLite database (`node:sqlite`, WAL).
+ *
+ * Every durable board fact is a row of `board_events`, every private member fact a row of
+ * `trace_events`. The relational tables (`boards`, `threads`, `members`, `posts`, `post_wakes`) are
+ * projections, written in the same transaction as the event that changes them. Listeners hear of an
+ * event only after its transaction has committed, so nobody ever sees a fact that is not on disk.
+ *
+ * Everything is synchronous: no other code runs between the commit and the listeners.
+ */
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
+import {
+  ALL,
+  BoardEventSchema,
+  GENERAL_THREAD,
+  HUMAN,
+  MAIN_THREAD,
+  TraceEventSchema,
+  type BoardEnvelope,
+  type BoardEvent,
+  type BoardId,
+  type BoardSeq,
+  type Handle,
+  type Participants,
+  type TraceEnvelope,
+  type TraceEvent,
+} from "../proto/board.js";
+
+export const SCHEMA_VERSION = 1;
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS boards(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  cwd TEXT NOT NULL,
+  project_root TEXT NOT NULL,
+  title TEXT,
+  head_seq INTEGER NOT NULL,
+  created_ms INTEGER NOT NULL,
+  updated_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS board_events(
+  board INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL,
+  thread_id INTEGER,
+  at_ms INTEGER NOT NULL,
+  type TEXT NOT NULL,
+  json TEXT NOT NULL,
+  PRIMARY KEY(board, seq)
+);
+CREATE TABLE IF NOT EXISTS threads(
+  board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+  id INTEGER NOT NULL,
+  slug TEXT NOT NULL,
+  title TEXT,
+  created_by TEXT NOT NULL,
+  participants_json TEXT NOT NULL,
+  created_ms INTEGER NOT NULL,
+  PRIMARY KEY(board_id, id)
+);
+CREATE TABLE IF NOT EXISTS members(
+  board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+  handle TEXT NOT NULL,
+  driver TEXT,
+  permission TEXT NOT NULL,
+  owner TEXT,
+  cwd TEXT NOT NULL,
+  options_json TEXT NOT NULL,
+  joined_seq INTEGER NOT NULL,
+  joined_ms INTEGER NOT NULL,
+  board_cursor INTEGER NOT NULL,
+  retired_at_ms INTEGER,
+  retired_by TEXT,
+  retired_reason TEXT,
+  PRIMARY KEY(board_id, handle)
+);
+CREATE TABLE IF NOT EXISTS posts(
+  board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL,
+  thread_id INTEGER NOT NULL,
+  at_ms INTEGER NOT NULL,
+  author TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  body TEXT NOT NULL,
+  wake_json TEXT NOT NULL,
+  refs_json TEXT NOT NULL,
+  reply_to INTEGER,
+  origin TEXT NOT NULL,
+  PRIMARY KEY(board_id, seq)
+);
+CREATE TABLE IF NOT EXISTS post_wakes(
+  board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL,
+  handle TEXT NOT NULL,
+  PRIMARY KEY(board_id, seq, handle)
+);
+CREATE TABLE IF NOT EXISTS trace_events(
+  board INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+  handle TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  at_ms INTEGER NOT NULL,
+  type TEXT NOT NULL,
+  json TEXT NOT NULL,
+  PRIMARY KEY(board, handle, seq)
+);
+`;
+
+export class StoreError extends Error {}
+
+export interface BoardStoreOptions {
+  /** SQLite `synchronous` in WAL mode. FULL (default) syncs every commit; NORMAL can lose the last commits on power loss, never on a process crash. */
+  synchronous?: "FULL" | "NORMAL";
+  now?: () => number;
+}
+
+export interface BoardRow {
+  id: BoardId;
+  cwd: string;
+  project_root: string;
+  title: string | null;
+  head_seq: BoardSeq;
+  created_ms: number;
+  updated_ms: number;
+}
+
+type BoardListener = (env: BoardEnvelope) => void;
+type TraceListener = (env: TraceEnvelope) => void;
+
+function threadOf(event: BoardEvent): number | null {
+  switch (event.type) {
+    case "posted":
+    case "thread_created":
+    case "thread_participants_added":
+      return event.thread;
+    default:
+      return null;
+  }
+}
+
+function safeCall<T>(listeners: Set<(x: T) => void>, value: T): void {
+  for (const listener of Array.from(listeners)) {
+    try {
+      listener(value);
+    } catch {
+      // the fact is durable; a bad listener must not undo that or starve the others
+    }
+  }
+}
+
+export class BoardStore {
+  readonly file: string;
+  readonly #db: DatabaseSync;
+  readonly #now: () => number;
+  readonly #boardListeners = new Set<BoardListener>();
+  readonly #traceListeners = new Set<TraceListener>();
+  readonly #stmt: Record<string, StatementSync>;
+  #closed = false;
+
+  private constructor(file: string, db: DatabaseSync, now: () => number) {
+    this.file = file;
+    this.#db = db;
+    this.#now = now;
+    const p = (sql: string): StatementSync => db.prepare(sql);
+    this.#stmt = {
+      board: p("SELECT id, cwd, project_root, title, head_seq, created_ms, updated_ms FROM boards WHERE id = ?"),
+      boards: p("SELECT id, cwd, project_root, title, head_seq, created_ms, updated_ms FROM boards ORDER BY id"),
+      insertBoard: p("INSERT INTO boards(cwd, project_root, title, head_seq, created_ms, updated_ms) VALUES (?, ?, ?, 0, ?, ?)"),
+      setHead: p("UPDATE boards SET head_seq = ?, updated_ms = ? WHERE id = ?"),
+      insertEvent: p("INSERT INTO board_events(board, seq, thread_id, at_ms, type, json) VALUES (?, ?, ?, ?, ?, ?)"),
+      readEvents: p("SELECT seq, at_ms, json FROM board_events WHERE board = ? AND seq > ? ORDER BY seq LIMIT ?"),
+      insertThread: p(
+        "INSERT INTO threads(board_id, id, slug, title, created_by, participants_json, created_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      ),
+      threadParticipants: p("SELECT participants_json FROM threads WHERE board_id = ? AND id = ?"),
+      setParticipants: p("UPDATE threads SET participants_json = ? WHERE board_id = ? AND id = ?"),
+      insertMember: p(
+        "INSERT INTO members(board_id, handle, driver, permission, owner, cwd, options_json, joined_seq, joined_ms, board_cursor) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      ),
+      retireMember: p(
+        "UPDATE members SET retired_at_ms = ?, retired_by = ?, retired_reason = ? WHERE board_id = ? AND handle = ? AND retired_at_ms IS NULL",
+      ),
+      cursor: p("SELECT board_cursor FROM members WHERE board_id = ? AND handle = ?"),
+      setCursor: p("UPDATE members SET board_cursor = ? WHERE board_id = ? AND handle = ?"),
+      insertPost: p(
+        "INSERT INTO posts(board_id, seq, thread_id, at_ms, author, kind, body, wake_json, refs_json, reply_to, origin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      ),
+      insertWake: p("INSERT OR IGNORE INTO post_wakes(board_id, seq, handle) VALUES (?, ?, ?)"),
+      traceHead: p("SELECT COALESCE(MAX(seq), 0) AS head FROM trace_events WHERE board = ? AND handle = ?"),
+      insertTrace: p("INSERT INTO trace_events(board, handle, seq, at_ms, type, json) VALUES (?, ?, ?, ?, ?, ?)"),
+      readTrace: p("SELECT seq, at_ms, json FROM trace_events WHERE board = ? AND handle = ? AND seq > ? ORDER BY seq LIMIT ?"),
+    };
+  }
+
+  static open(file: string, options: BoardStoreOptions = {}): BoardStore {
+    if (file !== ":memory:") mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    const db = new DatabaseSync(file);
+    try {
+      db.exec("PRAGMA journal_mode = WAL");
+      db.exec(`PRAGMA synchronous = ${options.synchronous ?? "FULL"}`);
+      db.exec("PRAGMA foreign_keys = ON");
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        db.exec(SCHEMA);
+        const row = db.prepare("SELECT value FROM meta WHERE key = 'schema'").get() as { value: string } | undefined;
+        if (row === undefined) {
+          db.prepare("INSERT INTO meta(key, value) VALUES ('schema', ?)").run(String(SCHEMA_VERSION));
+        } else if (row.value !== String(SCHEMA_VERSION)) {
+          throw new StoreError(
+            `${file} has schema ${row.value}, this build needs ${SCHEMA_VERSION}; move the file aside to start fresh`,
+          );
+        }
+        db.exec("COMMIT");
+      } catch (err) {
+        db.exec("ROLLBACK");
+        throw err;
+      }
+    } catch (err) {
+      db.close();
+      throw err;
+    }
+    return new BoardStore(file, db, options.now ?? Date.now);
+  }
+
+  close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#boardListeners.clear();
+    this.#traceListeners.clear();
+    this.#db.close();
+  }
+
+  // ------------------------------------------------------------ transactions
+
+  #tx<T>(body: () => T): T {
+    if (this.#closed) throw new StoreError("the board store is closed");
+    this.#db.exec("BEGIN IMMEDIATE");
+    let result: T;
+    try {
+      result = body();
+      this.#db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.#db.exec("ROLLBACK");
+      } catch {
+        // the transaction is already gone
+      }
+      throw err;
+    }
+    return result;
+  }
+
+  // ------------------------------------------------------------ boards
+
+  /** Creates a board and appends its `created` event. */
+  createBoard(params: { cwd: string; project_root: string; title?: string | null }): BoardEnvelope {
+    const at = this.#now();
+    let id = 0;
+    const [env] = this.#tx(() => {
+      const info = this.#stmt["insertBoard"]!.run(params.cwd, params.project_root, params.title ?? null, at, at);
+      id = Number(info.lastInsertRowid);
+      return this.#appendIn(id, [
+        { type: "created", cwd: params.cwd, project_root: params.project_root, title: params.title ?? null },
+      ]);
+    });
+    safeCall(this.#boardListeners, env!);
+    return env!;
+  }
+
+  board(id: BoardId): BoardRow | null {
+    const row = this.#stmt["board"]!.get(id) as BoardRow | undefined;
+    return row === undefined ? null : { ...row };
+  }
+
+  boards(): BoardRow[] {
+    return (this.#stmt["boards"]!.all() as unknown as BoardRow[]).map((r) => ({ ...r }));
+  }
+
+  /** Appends `events` to the board's log in one transaction, with their projections. */
+  appendBoard(board: BoardId, events: readonly BoardEvent[]): BoardEnvelope[] {
+    if (events.length === 0) return [];
+    const envs = this.#tx(() => this.#appendIn(board, events));
+    for (const env of envs) safeCall(this.#boardListeners, env);
+    return envs;
+  }
+
+  #appendIn(board: BoardId, events: readonly BoardEvent[]): BoardEnvelope[] {
+    const row = this.board(board);
+    if (row === null) throw new StoreError(`board ${board} not found`);
+    let seq = row.head_seq;
+    const at = this.#now();
+    const out: BoardEnvelope[] = [];
+    for (const event of events) {
+      seq += 1;
+      this.#stmt["insertEvent"]!.run(board, seq, threadOf(event), at, event.type, JSON.stringify(event));
+      this.#project(board, seq, at, event);
+      out.push({ board, seq, at_ms: at, event });
+    }
+    this.#stmt["setHead"]!.run(seq, at, board);
+    return out;
+  }
+
+  #project(board: BoardId, seq: BoardSeq, at: number, event: BoardEvent): void {
+    const s = this.#stmt;
+    switch (event.type) {
+      case "created":
+        s["insertThread"]!.run(board, MAIN_THREAD, "main", null, HUMAN, JSON.stringify([HUMAN]), at);
+        s["insertThread"]!.run(board, GENERAL_THREAD, "general", null, HUMAN, JSON.stringify(ALL), at);
+        break;
+      case "thread_created":
+        s["insertThread"]!.run(
+          board,
+          event.thread,
+          event.slug,
+          event.title ?? null,
+          event.created_by,
+          JSON.stringify(event.participants),
+          at,
+        );
+        break;
+      case "thread_participants_added":
+        this.#addParticipants(board, event.thread, event.handles);
+        break;
+      case "member_added":
+        s["insertMember"]!.run(
+          board,
+          event.handle,
+          event.driver ?? null,
+          event.permission,
+          event.owner ?? null,
+          event.cwd,
+          JSON.stringify(event.options ?? {}),
+          seq,
+          at,
+          seq,
+        );
+        break;
+      case "member_retired":
+        s["retireMember"]!.run(at, event.by, event.reason, board, event.handle);
+        break;
+      case "posted":
+        s["insertPost"]!.run(
+          board,
+          seq,
+          event.thread,
+          at,
+          event.author,
+          event.kind,
+          event.body,
+          JSON.stringify(event.wake),
+          JSON.stringify(event.refs),
+          event.reply_to ?? null,
+          event.origin,
+        );
+        for (const h of event.wake) s["insertWake"]!.run(board, seq, h);
+        this.#addParticipants(
+          board,
+          event.thread,
+          event.wake.filter((h) => h !== ALL),
+        );
+        break;
+    }
+  }
+
+  #addParticipants(board: BoardId, thread: number, handles: readonly Handle[]): void {
+    if (handles.length === 0) return;
+    const row = this.#stmt["threadParticipants"]!.get(board, thread) as { participants_json: string } | undefined;
+    if (row === undefined) return;
+    const current = JSON.parse(row.participants_json) as Participants;
+    if (current === ALL) return;
+    let changed = false;
+    for (const h of handles) {
+      if (!current.includes(h)) {
+        current.push(h);
+        changed = true;
+      }
+    }
+    if (changed) this.#stmt["setParticipants"]!.run(JSON.stringify(current), board, thread);
+  }
+
+  /** Stored envelopes with `seq > after`, ascending, as raw objects (unknown fields kept). */
+  readBoard(board: BoardId, after: BoardSeq, limit = 500): Record<string, unknown>[] {
+    const rows = this.#stmt["readEvents"]!.all(board, Math.max(0, after), Math.max(0, limit)) as {
+      seq: number;
+      at_ms: number;
+      json: string;
+    }[];
+    return rows.map((r) => ({ board, seq: r.seq, at_ms: r.at_ms, event: JSON.parse(r.json) as unknown }));
+  }
+
+  /** Every known event of the board, in order. An event of a type this build does not know is skipped. */
+  boardEnvelopes(board: BoardId): BoardEnvelope[] {
+    const out: BoardEnvelope[] = [];
+    let after = 0;
+    for (;;) {
+      const page = this.readBoard(board, after, 1000);
+      if (page.length === 0) return out;
+      for (const raw of page) {
+        after = raw["seq"] as number;
+        const parsed = BoardEventSchema.safeParse(raw["event"]);
+        if (parsed.success) out.push({ board, seq: after, at_ms: raw["at_ms"] as number, event: parsed.data });
+      }
+    }
+  }
+
+  onBoardAppend(listener: BoardListener): () => void {
+    const entry: BoardListener = (env) => listener(env);
+    this.#boardListeners.add(entry);
+    return () => {
+      this.#boardListeners.delete(entry);
+    };
+  }
+
+  // ------------------------------------------------------------ members' cursors
+
+  cursor(board: BoardId, handle: Handle): BoardSeq {
+    const row = this.#stmt["cursor"]!.get(board, handle) as { board_cursor: number } | undefined;
+    return row?.board_cursor ?? 0;
+  }
+
+  // ------------------------------------------------------------ traces
+
+  /**
+   * Appends one event to a member's trace. With `cursor`, the member's board cursor moves to it in the
+   * same transaction, so a settled run and the cursor it consumed can never disagree after a crash.
+   */
+  appendTrace(board: BoardId, handle: Handle, event: TraceEvent, options: { cursor?: BoardSeq } = {}): TraceEnvelope {
+    const at = this.#now();
+    const env = this.#tx(() => {
+      const head = (this.#stmt["traceHead"]!.get(board, handle) as { head: number }).head;
+      const seq = head + 1;
+      this.#stmt["insertTrace"]!.run(board, handle, seq, at, event.type, JSON.stringify(event));
+      if (options.cursor !== undefined) this.#stmt["setCursor"]!.run(options.cursor, board, handle);
+      return { board, handle, seq, at_ms: at, event } satisfies TraceEnvelope;
+    });
+    safeCall(this.#traceListeners, env);
+    return env;
+  }
+
+  readTrace(board: BoardId, handle: Handle, after: number, limit = 500): Record<string, unknown>[] {
+    const rows = this.#stmt["readTrace"]!.all(board, handle, Math.max(0, after), Math.max(0, limit)) as {
+      seq: number;
+      at_ms: number;
+      json: string;
+    }[];
+    return rows.map((r) => ({ board, handle, seq: r.seq, at_ms: r.at_ms, event: JSON.parse(r.json) as unknown }));
+  }
+
+  traceEnvelopes(board: BoardId, handle: Handle): TraceEnvelope[] {
+    const out: TraceEnvelope[] = [];
+    let after = 0;
+    for (;;) {
+      const page = this.readTrace(board, handle, after, 1000);
+      if (page.length === 0) return out;
+      for (const raw of page) {
+        after = raw["seq"] as number;
+        const parsed = TraceEventSchema.safeParse(raw["event"]);
+        if (parsed.success) out.push({ board, handle, seq: after, at_ms: raw["at_ms"] as number, event: parsed.data });
+      }
+    }
+  }
+
+  traceHead(board: BoardId, handle: Handle): number {
+    return (this.#stmt["traceHead"]!.get(board, handle) as { head: number }).head;
+  }
+
+  onTraceAppend(listener: TraceListener): () => void {
+    const entry: TraceListener = (env) => listener(env);
+    this.#traceListeners.add(entry);
+    return () => {
+      this.#traceListeners.delete(entry);
+    };
+  }
+}
