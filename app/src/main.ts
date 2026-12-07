@@ -345,7 +345,7 @@ function retireButton(handle: string): HTMLElement {
 
 function addMemberForm(): HTMLElement {
   const handle = h("input", { name: "handle", placeholder: "handle, e.g. tests-1", required: true, pattern: "[a-z][a-z0-9_-]{0,31}" });
-  const driver = h("select", { name: "driver" }, h("option", { value: "daemon" }, "daemon"), h("option", { value: "claude" }, "Claude Code"));
+  const driver = h("select", { name: "driver" }, h("option", { value: "" }, "Default driver"), h("option", { value: "daemon" }, "daemon (OpenRouter)"), h("option", { value: "claude" }, "Claude Code"));
   const model = h("input", { name: "model", placeholder: "model (blank: default)" });
   const worktree = h("input", { type: "checkbox", name: "worktree" });
   return h(
@@ -359,7 +359,7 @@ function addMemberForm(): HTMLElement {
           daemon.call("member.add", {
             board: state.boardId,
             handle: handle.value.trim(),
-            driver: driver.value,
+            ...(driver.value !== "" ? { driver: driver.value } : {}),
             ...(model.value.trim() !== "" ? { model: model.value.trim() } : {}),
             ...(worktree.checked ? { workspace: "worktree" } : {}),
           }),
@@ -430,7 +430,7 @@ function openNewBoard(): void {
   const dlg = $<HTMLDialogElement>("#new-board");
   const cwd = h("input", { name: "cwd", placeholder: "/path/to/your/project, or Browse…", required: true });
   const title = h("input", { name: "title", placeholder: "title (optional)" });
-  const lead = h("select", { name: "lead" }, h("option", { value: "daemon" }, "daemon"), h("option", { value: "claude" }, "Claude Code"), h("option", { value: "none" }, "no lead"));
+  const lead = h("select", { name: "lead" }, h("option", { value: "" }, "Default driver"), h("option", { value: "daemon" }, "daemon (OpenRouter)"), h("option", { value: "claude" }, "Claude Code"), h("option", { value: "none" }, "no lead"));
   const model = h("input", { name: "model", placeholder: "lead's model (blank: default)" });
   const text = h("textarea", { name: "text", rows: 3, placeholder: "First message to the lead (optional)" });
   dlg.replaceChildren(
@@ -446,7 +446,7 @@ function openNewBoard(): void {
             daemon.call<{ board: BoardInfo }>("board.create", {
               cwd: cwd.value.trim(),
               lead: withLead,
-              ...(withLead ? { driver: lead.value } : {}),
+              ...(withLead && lead.value !== "" ? { driver: lead.value } : {}),
               ...(title.value.trim() !== "" ? { title: title.value.trim() } : {}),
               ...(withLead && model.value.trim() !== "" ? { model: model.value.trim() } : {}),
               ...(withLead && text.value.trim() !== "" ? { text: text.value.trim() } : {}),
