@@ -163,10 +163,12 @@ function readMember(member: LedgerMember): { runs: LedgerRun[]; shell: ShellUse[
             open.shell_calls += 1;
             if (onlyReads(call.command)) open.shell_reads += 1;
             if (startsWithCd(call.command)) open.shell_cd += 1;
-            // The tool's own time where it is measured. A Claude Code member's calls made from a
-            // script are recorded together when the script ends, with no time of their own: then
-            // the time since the row before the call, which is the script's.
-            const took = Math.max(e.ms, at_ms - call.at_ms, e.ms === 0 && call.before > 0 ? call.at_ms - call.before : 0);
+            // The tool's own time where it is measured, or the time between the call and its
+            // result. A Claude Code member's calls made from a script are recorded together when
+            // the script ends, with no time of their own: then the time since the row before the
+            // call, which for the script's first call is the script's.
+            const together = e.ms === 0 && at_ms - call.at_ms <= 1 && call.before > 0;
+            const took = Math.max(e.ms, at_ms - call.at_ms, together ? call.at_ms - call.before : 0);
             if (took > LONG_COMMAND_MS) open.shell_long += 1;
             shell.push({ at_ms, run: open, command: call.command });
           }

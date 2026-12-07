@@ -433,8 +433,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     commands that ran longer than 60 s; `shell_repeats`, commands identical to an earlier one on
     the same board, by any member. A Claude Code member's calls made from one Code Mode script are
     recorded together when the script ends, with no time of their own: for those, `shell_long`
-    uses the time since the row before the call, which is the whole script's, so it can count a
-    quick command that shared a script with a slow one.
+    gives the whole script's time to its first shell command, so a script over 60 s counts once,
+    whichever of its commands was the slow one.
   - A model call is a row with input tokens. A Claude Code row written before rows carried
     `message_id` may repeat the call before it (same input, cache-read and cache-write tokens in
     the same run): its tokens are left out and its cost kept, so old boards read right too.
