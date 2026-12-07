@@ -30,6 +30,7 @@ import {
   type BoardEvent,
   type BoardId,
   type BoardInfo,
+  type BoardLedger,
   type BoardSeq,
   type Handle,
   type MemberInfo,
@@ -44,6 +45,7 @@ import {
 } from "../proto/board.js";
 import { BoardError } from "./errors.js";
 import { BoardFold, deliverable, type Deliverable, type FoldMember, type FoldThread } from "./fold.js";
+import { boardLedger } from "./ledger.js";
 import { memberPrompt, memberTools, renderPost } from "./member.js";
 import { boardSql, type SqlOutcome } from "./sql.js";
 import { cleanupWorktree, createWorktree, worktreeOf, WorktreeError, type WorktreeInfo } from "./worktree.js";
@@ -224,6 +226,14 @@ export class BoardRuntime {
     const all = options.thread === undefined ? this.fold.posts : this.fold.posts.filter((p) => p.thread === options.thread);
     const limit = options.limit ?? 50;
     return all.slice(Math.max(0, all.length - limit)).map((p) => ({ ...p, wake: [...p.wake], refs: [...p.refs] }));
+  }
+
+  /** Where the board's tokens, money and time went: every run of every member, read from the traces. */
+  ledger(): BoardLedger {
+    return boardLedger(
+      this.id,
+      [...this.fold.members.values()].map((m) => ({ handle: m.handle, driver: m.driver, trace: this.#store.traceEnvelopes(this.id, m.handle) })),
+    );
   }
 
   /** The thread an id ("3", "t3") or a slug ("main", "#main") names. */

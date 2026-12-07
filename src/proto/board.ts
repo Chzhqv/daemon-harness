@@ -298,6 +298,62 @@ export interface BoardInfo {
   archived: boolean;
 }
 
+// ---------------------------------------------------------------- ledger
+
+const Count = z.number().int().nonnegative();
+
+const LedgerTotalsShape = {
+  runs: Count,
+  /** Model calls. */
+  calls: Count,
+  /** Input tokens that were neither read from nor written to the cache. */
+  input: Count,
+  cache_read: Count,
+  cache_write: Count,
+  output: Count,
+  cost_usd_micros: Count,
+  /** Time spent in runs; a run still going counts up to now. */
+  duration_ms: Count,
+};
+export const LedgerTotalsSchema = z.looseObject(LedgerTotalsShape);
+export type LedgerTotals = z.infer<typeof LedgerTotalsSchema>;
+
+/** One run of one member, as the ledger shows it. */
+export const LedgerRunSchema = z.looseObject({
+  handle: HandleSchema,
+  run: z.number().int().positive(),
+  driver: z.string().nullable(),
+  /** The model of the run's last call; null before its first. */
+  model: z.string().nullable(),
+  started_ms: Count,
+  /** Null while the run is going. */
+  duration_ms: Count.nullable(),
+  calls: Count,
+  input: Count,
+  cache_read: Count,
+  cache_write: Count,
+  output: Count,
+  cost_usd_micros: Count,
+  /** `held`: stopped at a usage limit, waiting for a new wake. `running`: not settled. */
+  outcome: z.enum(["done", "aborted", "error", "interrupted", "held", "running"]),
+  /** It redid posts of a run that was interrupted. */
+  resumed: z.boolean(),
+  model_switches: Count,
+  compactions: Count,
+  error: z.string().nullable(),
+});
+export type LedgerRun = z.infer<typeof LedgerRunSchema>;
+
+export const BoardLedgerSchema = z.looseObject({
+  board: z.number().int().positive(),
+  /** Every run, in the order they started. */
+  runs: z.array(LedgerRunSchema),
+  /** Each member that has run, with the sum of its runs. */
+  members: z.array(z.looseObject({ handle: HandleSchema, driver: z.string().nullable(), model: z.string().nullable(), ...LedgerTotalsShape })),
+  total: z.looseObject({ ...LedgerTotalsShape, errors: Count, interrupted: Count, held: Count, running: Count, resumed: Count }),
+});
+export type BoardLedger = z.infer<typeof BoardLedgerSchema>;
+
 /** `@handle` and `@all` in prose, deduplicated, in order of first use. Never a wake. */
 export function parseMentions(body: string): Handle[] {
   const out: Handle[] = [];

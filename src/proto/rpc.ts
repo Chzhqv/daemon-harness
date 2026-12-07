@@ -5,6 +5,7 @@
  * this build does not know is accepted too, so a client can receive what a newer daemon wrote.
  */
 import { z } from "zod";
+import { BoardLedgerSchema } from "./board.js";
 import { SnapshotSchema, ThreadInfoSchema } from "./events.js";
 
 export const PROTOCOL = 1;
@@ -156,6 +157,11 @@ function boardMethods() {
     "board.restore": {
       params: z.looseObject({ board: BoardIdSchema }),
       result: z.looseObject({ board: BoardInfoSchema }),
+    },
+    /** The board's ledger: tokens, cost and time of every run, per member and in all. */
+    "board.cost": {
+      params: z.looseObject({ board: BoardIdSchema }),
+      result: z.looseObject({ ledger: BoardLedgerSchema }),
     },
     "board.list": {
       params: z.looseObject({}).prefault({}),

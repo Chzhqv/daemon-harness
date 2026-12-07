@@ -18,6 +18,7 @@ import { MemberTokens, ownerToken } from "../../daemon/tokens.js";
 import { processStartTime } from "../../agent/tools/shell.js";
 import { sweepOrphans } from "../../daemon/orphans.js";
 import { statePaths, type StatePaths } from "../../paths.js";
+import type { BoardLedger } from "../../proto/board.js";
 import type { BoardRuntime } from "../board.js";
 import { BoardHub } from "../hub.js";
 import { BoardStore } from "../store.js";
@@ -356,6 +357,16 @@ describe("a Claude Code member", () => {
     // The lines saw 5 + 5 output tokens; the result says 300, so the last row gets the other 290.
     expect(rows.map((u) => u.output)).toEqual([5, 0, 295]);
 
+    // The ledger, asked for over the door like `daemon board cost` does: the same sums, two calls.
+    const res = await fetch(`${door.url}/rpc`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ownerToken(paths.stateDir)}`, "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "board.cost", params: { board: b.id } }),
+    });
+    const { result } = (await res.json()) as { result: { ledger: BoardLedger } };
+    expect(result.ledger.runs).toHaveLength(1);
+    expect(result.ledger.runs[0]).toMatchObject({ handle: "w1", run: 1, driver: "claude", model: "claude/claude-fake-1", calls: 2, input: 20, cache_read: 4, cache_write: 2, output: 300, cost_usd_micros: 12_300, outcome: "done" });
+    expect(result.ledger.total).toMatchObject({ runs: 1, calls: 2, output: 300, cost_usd_micros: 12_300 });
   });
 
   it("keeps a turn Claude Code starts after its result, and counts its cost once", async () => {
