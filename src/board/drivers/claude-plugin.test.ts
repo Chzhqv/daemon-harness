@@ -90,12 +90,14 @@ describe("a member's environment", () => {
 describe("the tool briefing", () => {
   it("lists each board tool with its arguments from the schema, optional ones marked", () => {
     const text = claudeBriefing([POST, SPAWN], { codeMode: true, checked: false });
-    expect(text).toContain("- board_post {thread, body, wake, kind?}: Post in a thread.");
-    expect(text).toContain("- member_spawn {brief, model?}: Start a worker and brief it.");
+    // Code Mode: the model reads no description and no schema, so the whole of both is here.
+    expect(text).toContain("- board_post {thread, body, wake, kind?}: Post in a thread. It wakes exactly the handles in wake.");
+    expect(text).toContain("- member_spawn {brief, model?}: Start a worker and brief it. Returns its handle.\n    model: one of haiku");
     expect(text).toMatch(/Code Mode: call every tool, the board tools included, from inside a REPL script/);
     expect(text).toMatch(/run without asking anyone/);
     const direct = claudeBriefing([POST], { codeMode: false, checked: true });
     expect(direct).toContain("Call them directly");
+    expect(direct).toContain("- board_post {thread, body, wake, kind?}: Post in a thread.\n"); // one sentence: it reads the schema itself
     expect(direct).not.toContain("member_spawn {");
     expect(direct).toMatch(/one simple command per call/);
     expect(direct).not.toMatch(/Desktop tools/);

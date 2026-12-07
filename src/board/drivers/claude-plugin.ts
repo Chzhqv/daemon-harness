@@ -327,9 +327,19 @@ export function claudeBriefing(tools: readonly PluginTool[], o: { codeMode: bool
   const board = tools.filter((t) => !t.name.startsWith("desktop_"));
   const desktop = tools.filter((t) => t.name.startsWith("desktop_"));
   const first = (text: string): string => /^[^.]*\./.exec(text)?.[0] ?? text;
+  // Under Code Mode the model reads neither a tool's description nor its schema, so all of both is
+  // here. Called directly it reads them itself, and one sentence each is enough.
+  const whole = (t: PluginTool): string[] => {
+    const props = (t.parameters["properties"] ?? {}) as Record<string, { description?: unknown; enum?: unknown }>;
+    const args = Object.entries(props).flatMap(([name, p]) => {
+      const says = [Array.isArray(p.enum) ? `one of ${p.enum.join(", ")}` : "", typeof p.description === "string" ? p.description : ""].filter((x) => x !== "").join(". ");
+      return says === "" ? [] : [`    ${name}: ${says}`];
+    });
+    return [`- ${signature(t)}: ${t.description.replace(/\n/g, "\n  ")}`, ...args];
+  };
   const lines = [
     "You run as Claude Code. Your board tools are ordinary tools of this session:",
-    ...board.map((t) => `- ${signature(t)}: ${first(t.description)}`),
+    ...board.flatMap((t) => (o.codeMode ? whole(t) : [`- ${signature(t)}: ${first(t.description)}`])),
     o.codeMode
       ? "This session runs in Code Mode: call every tool, the board tools included, from inside a REPL script, never directly (a direct call is refused). One script can make several calls. A long, multi-line body is fine."
       : "Call them directly; a long, multi-line body is fine.",
