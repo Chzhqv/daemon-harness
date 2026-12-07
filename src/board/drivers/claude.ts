@@ -31,7 +31,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdirSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { DEFAULT_SOURCE, descendants, processStartTime, processTable, RUN_TAG_VAR, recordText, stopTree, type TreeMember } from "../../agent/tools/processes.js";
 import { addUsage, emptyUsage, nativeToolCall, type Content, type SettleReason, type Stop, type Usage } from "../../proto/events.js";
@@ -79,8 +79,6 @@ export interface ClaudeRunOptions {
   sessionId?: string;
   /** What that session had cost before this run (micro-dollars): Claude Code reports a session's total. */
   sessionCostMicros?: number;
-  /** An MCP config file giving the board's tools; none: no MCP servers at all. */
-  mcpConfig?: string;
   systemPrompt: string;
   input: string;
   processGroupsDir: string;
@@ -110,7 +108,7 @@ export function isUsageLimit(text: string): boolean {
 }
 
 export function claudeArgs(
-  o: Pick<ClaudeRunOptions, "permissionMode" | "allowedTools" | "deniedTools" | "model" | "effort" | "sessionId" | "systemPrompt" | "mcpConfig" | "pluginDir" | "codeMode" | "leanSession">,
+  o: Pick<ClaudeRunOptions, "permissionMode" | "allowedTools" | "deniedTools" | "model" | "effort" | "sessionId" | "systemPrompt" | "pluginDir" | "codeMode" | "leanSession">,
 ): string[] {
   return [
     "-p",
@@ -135,10 +133,10 @@ export function claudeArgs(
     ...(o.leanSession === true ? ["--setting-sources", "project"] : []),
     "--append-system-prompt",
     o.systemPrompt,
-    // Only the board's MCP server (or none): never the user's own MCP servers.
+    // No MCP servers at all, the user's own included: the board tools come from the plugin.
     "--strict-mcp-config",
     "--mcp-config",
-    o.mcpConfig ?? '{"mcpServers":{}}',
+    '{"mcpServers":{}}',
   ];
 }
 
@@ -463,16 +461,6 @@ export function writeBoardCommand(dir: string, node: string, cli: string): strin
   const q = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
   writeFileSync(path, `#!/bin/sh\nexec ${q(node)} ${q(cli)} member-tool "$@"\n`, { mode: 0o755 });
   return path;
-}
-
-/**
- * Writes the MCP config for one run (0600: it holds the run's token) and returns its path. Claude Code
- * starts `daemon-mcp` from it, which offers the board tools as `mcp__daemon__<tool>`.
- */
-export function writeMcpConfig(file: string, bin: string, env: Readonly<Record<string, string>>): string {
-  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  writeFileSync(file, JSON.stringify({ mcpServers: { daemon: { type: "stdio", command: join(bin, "daemon-mcp"), args: [], env } } }), { mode: 0o600 });
-  return file;
 }
 
 /** The part of a Claude Code member's system prompt that explains its board command. */

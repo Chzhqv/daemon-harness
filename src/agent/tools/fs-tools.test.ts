@@ -59,13 +59,12 @@ describe("the daemon's own files", () => {
   it("are refused by read, write and edit, however the path is written", async () => {
     const state = join(ctx.home, ".local", "state", "daemon-harness");
     await mkdir(join(ctx.home, ".daemon"), { recursive: true });
-    await mkdir(join(state, "mcp"), { recursive: true });
+    await mkdir(state, { recursive: true });
     await writeFile(join(ctx.home, ".daemon", "config.toml"), 'api_key = "secret"\n');
     await writeFile(join(state, "token"), "owner-token\n");
     await writeFile(join(state, "daemon.db"), "db");
-    await writeFile(join(state, "mcp", "b1-w1.json"), "{}");
     const refused = /EPERM|not a member's to read or change/;
-    for (const path of ["~/.daemon/config.toml", join(ctx.home, ".daemon", "config.toml"), "../home/.daemon/config.toml", join(state, "token"), join(state, "daemon.db"), join(state, "daemon.db-wal"), join(state, "mcp", "b1-w1.json")]) {
+    for (const path of ["~/.daemon/config.toml", join(ctx.home, ".daemon", "config.toml"), "../home/.daemon/config.toml", join(state, "token"), join(state, "daemon.db"), join(state, "daemon.db-wal")]) {
       await expect(readTool(ctx, { path }), path).rejects.toThrow(refused);
     }
     await expect(writeTool(ctx, { path: "~/.daemon/config.toml", content: "x" })).rejects.toThrow(refused);

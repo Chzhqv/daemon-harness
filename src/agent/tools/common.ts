@@ -33,8 +33,7 @@ export function memberPath(ctx: ToolContext, path: string): string {
     file === config ||
     file.startsWith(`${config}/`) ||
     file === `${state}/token` ||
-    file.startsWith(`${state}/daemon.db`) ||
-    file.startsWith(`${state}/mcp/`);
+    file.startsWith(`${state}/daemon.db`);
   if (own) throw new ToolError("EPERM", "the daemon's own files (its config, token and database) are not a member's to read or change");
   return file;
 }
