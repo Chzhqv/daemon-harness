@@ -5,7 +5,7 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -360,6 +360,8 @@ describe("daemon with a daemon", () => {
     expect(r.stderr).toMatch(/^lead: fake\/\S+, effort default; workers by default: fake\/\S+, effort default\n$/);
     const bare = await runCli(c, ["board", "new", "--cwd", c.home, "--no-lead"]);
     expect([bare.stdout, bare.stderr]).toEqual(["b2\n", "lead: none; workers by default: none\n"]);
+    // The running daemon serves the member API on its own socket, which only its owner can open.
+    expect((await stat(join(c.home, ".local", "state", "daemon-harness", "member.sock"))).mode & 0o777).toBe(0o600);
   });
 
   it("new --model passes the model; an unknown model exits 1 with the reason", async () => {

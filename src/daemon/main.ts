@@ -14,6 +14,7 @@ import { buildString, VERSION } from "../version.js";
 import { join } from "node:path";
 import { loadConfig } from "../config.js";
 import { openHttpDoor, type HttpDoor } from "./http.js";
+import { openMemberApi, type MemberApi } from "./member-api.js";
 import { MemberTokens, OWNER_TOKEN_FILE, ownerToken } from "./tokens.js";
 import { DaemonHandler, type DaemonControl } from "./handler.js";
 import { acquireDaemonLock, type DaemonLock } from "./lock.js";
@@ -100,6 +101,9 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
   let boardStore: BoardStore | null = null;
   let hub: BoardHub | null = null;
   let door: HttpDoor | null = null;
+  let memberApi: MemberApi | null = null;
+  // One set of run tokens for both ways a member's process reaches the daemon.
+  const memberTokens = new MemberTokens();
   const live = new Map<Socket, Connection>();
   let onNoConnections: (() => void) | null = null;
 
@@ -121,6 +125,14 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
         await listener?.close();
       } catch (err) {
         log(`closing the listener failed: ${describe(err)}`);
+      }
+
+      if (memberApi !== null) {
+        try {
+          await memberApi.close();
+        } catch (err) {
+          log(`closing the member api failed: ${describe(err)}`);
+        }
       }
 
       if (door !== null) {
@@ -312,6 +324,17 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
         if (socket.closed) gone();
       });
       log(`listening on ${paths.socket}`);
+      // The member API, on its own socket: always on, since it needs no port. A failure is logged.
+      if (hub !== null && !stopping) {
+        const boards = hub;
+        try {
+          assertSocketPathFits(paths.memberSocket);
+          memberApi = await openMemberApi({ socket: paths.memberSocket, board: (id) => boards.get(id), tokens: memberTokens, log });
+          log(`member api on ${paths.memberSocket}`);
+        } catch (err) {
+          log(`member api on ${paths.memberSocket} failed: ${describe(err)}`);
+        }
+      }
       // The network door, when the config asks for one. A bad address is logged; the socket still works.
       let address: string | undefined;
       try {
@@ -321,7 +344,6 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
       }
       if (address !== undefined && !stopping) {
         try {
-          const memberTokens = new MemberTokens();
           door = await openHttpDoor({ address, handler, ownerToken: ownerToken(paths.stateDir), memberTokens, log });
           if (hub !== null) {
             const url = door.url;
