@@ -91,6 +91,9 @@ member, so no restart is needed.
   gets the board tools as its own tools (`mcp__daemon__board_post` and so on, from a small MCP server
   the daemon starts for each run, with a token for that run), so a long post needs no shell quoting.
   The shell command `daemon-board <tool> '<json>'` does the same, as a fallback.
+- A server or background command a member leaves running is stopped about 10 s after its run's
+  final reply, and at once when you stop the run. That includes one it detached with
+  `setsid nohup ... &`. Start servers you want to keep in your own terminal. Linux and macOS.
 - Each run is one `claude -p` in the member's folder; the next run resumes the same Claude Code
   session. Its steps and cost show up in `daemon trace` like any member's. Claude Code reports the
   whole session's cost; the daemon records each run's own share.
@@ -164,6 +167,7 @@ Always put the pinned Node first: `export PATH=$PWD/.tools/node/bin:$PATH` (Node
 | `npm run typecheck`       | `tsc --noEmit`                                     |
 | `npm test`                | unit tests                                           |
 | `npm run test:acceptance` | builds, then runs the acceptance tests               |
+| `DAEMON_REAL_CLAUDE=1 npx vitest run --config vitest.real.config.ts` | the Claude Code driver against the real `claude` (costs a few cents) |
 | `npm run build`           | builds `dist/`; the binary is `dist/cli/main.js` |
 
 ### Desktop app

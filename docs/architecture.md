@@ -82,7 +82,7 @@ methods as the CLI, over the network door.
 | `~/.local/state/daemon-harness/daemon.sock`     | The socket clients connect to (0600)                                                  |
 | `~/.local/state/daemon-harness/daemon.log`      | Daemon log: start, stop, recovery                                                     |
 | `~/.local/state/daemon-harness/threads/t<id>/`  | Milestone-1 thread logs                                                               |
-| `~/.local/state/daemon-harness/process-groups/` | Records of running shell commands, so a crash's orphans can be killed                 |
+| `~/.local/state/daemon-harness/process-groups/` | Records of running shell commands and Claude Code runs, so a crash's orphans can be killed |
 | `~/.local/state/daemon-harness/worktrees/`      | Git worktrees of members spawned with `workspace: "worktree"`: `b<board>/<handle>`   |
 | `~/.local/state/daemon-harness/token`           | The owner token for the HTTP/WebSocket door (mode 0600), made at first start          |
 | `~/.local/state/daemon-harness/screens/`        | Desktop screenshots, the last 10 per member: `b<board>-<handle>-<n>.png`              |
@@ -157,6 +157,16 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
 - `startAll()` then wakes those members again with the **same** posts, with trigger `resumed`.
 - Shell commands run in their own process groups, recorded on disk, so the next start kills a dead
   daemon's orphans.
+- Processes (`agent/tools/processes.ts`): a process is named by pid and start time, so a reused pid
+  is never signalled. Linux reads `/proc`; macOS (any other platform) reads one `ps -A` call, start
+  times as epoch seconds. `stopTree` stops a root's group, everything below it (each in its own
+  group too), and given processes that still run with their recorded start time: SIGTERM, then
+  SIGKILL after the grace. A record in `process-groups/` is named `<leader pid>-<start>`; line 1 is
+  the leader, an optional `tag <hex>` line, then `pid start` per process seen below it. The sweep
+  stops the leader's group, each recorded process whose start still matches, and every process
+  whose environment carries the tag (`DAEMON_RUN_TAG=<hex>`).
+- A shell command's timeout or stop ends its whole tree (a `setsid` child included); on success,
+  its group is killed as before.
 
 ## 7. Boards, members and rules
 
@@ -198,7 +208,11 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   - Each run is one `claude -p --output-format stream-json --input-format stream-json --verbose
     --permission-mode <mode> --allowedTools <list> [--model <m>] [--resume <session>]
     --append-system-prompt <member prompt + board help> --strict-mcp-config --mcp-config <file>`, in the member's cwd,
-    in its own process group (recorded in `process-groups/` like a shell command).
+    in its own process group (recorded in `process-groups/` like a shell command). Its environment
+    gets `DAEMON_RUN_TAG=<random hex>`, which everything it starts inherits; the record holds the tag.
+    The driver looks below Claude Code every second and on Claude Code's output lines (at most every
+    100 ms on Linux, 250 ms on macOS, with one more look at the end of that gap) and adds each
+    process it finds to the record.
   - Input: the `context` rows written at this run's start (the wake, plus project context that
     changed), as one user message. The session id is recorded as a `context` row of kind
     `claude_session`; the next run passes `--resume` with it. If Claude Code no longer has that
@@ -210,7 +224,19 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     last message gets `usage.cost_usd_micros` = that total less the total the run started from, and
     `usage.session_cost_usd_micros` = the total. The starting total is read from the trace: the last
     `session_cost_usd_micros` since the session's `claude_session` row, or for messages recorded
-    before that field, the last non-zero `cost_usd_micros` (which then was the session total).
+    before that field, the last non-zero `cost_usd_micros` (which then was the session total). A run
+    with several results adds only what each adds to the one before.
+  - End of a run: `claude -p` stays up while a background command of its runs. If no new turn starts
+    within 10 s of a `result`, the driver stops the tree, and settles by that result. A new turn
+    (Claude Code reacting to a background command that ended) cancels the timer and its result is
+    waited for. Every end (that timer, a stop, Claude Code exiting or failing) stops the tree:
+    `stopTree` on Claude Code, the processes seen below it, and the tagged ones, with SIGTERM and
+    then SIGKILL after 2 s. The run settles after that grace, then its record goes. So nothing a
+    member leaves running outlasts its run, even a `setsid nohup ... &` that left the tree before
+    anyone looked; the board help tells it so. Still missed: a process that clears its environment
+    (`env -i`) and was never seen below Claude Code.
+  - A `result` with no assistant message before it gets a message of its own with empty content
+    that carries the cost (and `session_cost_usd_micros`), so the next run does not count it again.
   - Usage limit: a `result` error such as "You've hit your 5-hour limit" marks the run `limited`.
     The board settles it `error` with `held_through: <the run's to>` and **without** moving the
     cursor, and posts a `[health]` note that wakes nobody. `#firstPending` skips posts up to
@@ -238,9 +264,10 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     it says commands run unasked, to stay in its cwd and to ask before deleting what it did not make. Claude Code's own settings and
     the mode's built-in approvals apply on top; this is not a sandbox. `bypassPermissions` lets it
     run anything, like a daemon member's `shell`.
-  - Stop: SIGTERM to the group, SIGKILL after 2 s; the run settles `interrupted` and the cursor stays.
-    A crash's leftover `claude` is killed by the orphan sweep at the next start, and the next run
-    resumes the session with the "previous run was interrupted" wake.
+  - Stop: the tree is stopped as above; the run settles `interrupted` and the cursor stays.
+    A crash's leftover `claude`, what it started and what carries its tag are killed by the orphan
+    sweep at the next start, and the next run resumes the session with the "previous run was
+    interrupted" wake.
   - Posts that arrive during a Claude Code run wait for its next run (no mid-run inbox).
 - **Desktop** (`desktop/desktop.ts`): a member with `member_added.options.desktop = true` gets the
   `desktop_*` tools (screenshot, windows, focus, click, scroll, type, key, open). They are board tools
@@ -380,6 +407,14 @@ daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     
   `test/helpers/fake-model.ts`, a scripted OpenAI-compatible server. Its `enqueueFor(tag, ...)` gives
   each agent its own script.
 - `npm run test:acceptance`: builds, then checks that a real daemon survives `kill -9` mid-run.
+- `test/setup/node-version.ts` stops a run on Node < 26 with one message. `test/setup/leak-guard.ts`
+  gives each test file its own TMPDIR and fails the file if any process still carries it (or runs
+  inside it) afterwards, then kills it (Linux).
+- `DAEMON_REAL_CLAUDE=1 npx vitest run --config vitest.real.config.ts`: the Claude Code driver
+  against the real `claude` CLI (haiku, a few cents): a background server, a long background
+  command, a stop, a `setsid nohup` escape, a later turn and a resume with the cost check. A failed
+  case keeps its directory with `stream-*.json`.
+- The `ps` code path for macOS runs on Linux too (`processTable("ps")`), checked against `/proc`.
 - `app/src/*.test.ts` run with `npm test` too. `cd app/src-tauri && cargo test` tests the Rust side.
 - `cd app && npm run e2e`: with a running daemon and a built app, the real window tests itself (create
   a board through the folder picker, post, see a CLI post arrive live, add a worker, wake it and watch its diary, retire it,
@@ -414,3 +449,5 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-07 | Claude Code members: board tools over MCP (`daemon member-mcp`), per-run cost from the session total, usage-limit hold without a cascade, curl and board tools always allowed |
 | 2026-12-07 | Claude Code members default to `permission_mode = "bypassPermissions"`; `acceptEdits` keeps the allow list |
 | 2026-12-07 | App members panel: built once per board, refresh swaps only the cards (scroll and form kept) |
+| 2026-12-07 | Claude Code members: a run ends after its result even when a background command keeps `claude` up (that command is stopped); several results in one run are not counted twice |
+| 2026-12-07 | Every end of a Claude Code run stops its whole tree, by tree, by record and by a `DAEMON_RUN_TAG` in the environment; records list the processes seen below; Linux and macOS; a cost-only message for a bare result; real-Claude tests, leak guard, Node check |

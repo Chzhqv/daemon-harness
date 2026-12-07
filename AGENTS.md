@@ -18,12 +18,14 @@ Always put the pinned Node first: `export PATH=$PWD/.tools/node/bin:$PATH` (Node
 | `npm run typecheck` | `tsc --noEmit` |
 | `npm test` | Unit and integration tests (vitest), against a fake model server |
 | `npm run test:acceptance` | Builds, then checks that a real daemon survives `kill -9` |
+| `DAEMON_REAL_CLAUDE=1 npx vitest run --config vitest.real.config.ts` | The Claude Code driver against the real `claude` CLI (costs a few cents); run it after changing `src/board/drivers/claude.ts` or `src/agent/tools/processes.ts` |
 | `npm run build` | Builds `dist/`; the `daemon` command runs `dist/cli/main.js` |
 | `cd app && npx tsc --noEmit` | Typechecks the desktop app (its tests run with `npm test`) |
 | `cd app/src-tauri && cargo test` | Tests the app's Rust side |
 | `cd app && npm run e2e` | The app's window tests itself against a running daemon (one model call) |
 
-After a change, run typecheck, `npm test` and acceptance. All must pass. Restart the daemon to use
+After a change, run typecheck, `npm test` and acceptance. All must pass. A test file that leaves a
+process running fails (`test/setup/leak-guard.ts`): stop what a test starts. Restart the daemon to use
 new code.
 
 ## Rules
