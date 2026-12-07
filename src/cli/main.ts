@@ -29,7 +29,7 @@ boards (a lead and workers that talk through posts):
   daemon board watch <board> [--after <seq>] [--json] [--no-follow]
   daemon board wait <board> [--timeout <seconds>]
   daemon post <board> [--thread <slug>] [--wake <h,h|none>] [--] "<text>"
-  daemon member add <board> <handle> [--model <id>] [--lead] [--owner <handle>]
+  daemon member add <board> <handle> [--model <id>] [--lead] [--owner <handle>] [--worktree [--repo <dir>]]
   daemon member retire <board> <handle>
   daemon trace <board> <handle> [--after <seq>] [--json] [--follow]`;
 
@@ -52,7 +52,7 @@ type Parsed =
   | { kind: "board-watch"; board: BoardId; after: number; json: boolean; follow: boolean }
   | { kind: "board-wait"; board: BoardId; timeoutMs: number }
   | { kind: "post"; board: BoardId; thread: string; wake?: string[]; text: string }
-  | { kind: "member-add"; board: BoardId; handle: string; lead: boolean; model?: string; owner?: string }
+  | { kind: "member-add"; board: BoardId; handle: string; lead: boolean; model?: string; owner?: string; worktree: boolean; repo?: string }
   | { kind: "member-retire"; board: BoardId; handle: string }
   | { kind: "trace"; board: BoardId; handle: string; after: number; json: boolean; follow: boolean };
 
@@ -324,6 +324,8 @@ function parseMember(rest: readonly string[]): Parsed {
         ["--model", "value"],
         ["--lead", "bool"],
         ["--owner", "value"],
+        ["--worktree", "bool"],
+        ["--repo", "value"],
       ]),
     );
     const board = boardArg(positionals[0], "member add");
@@ -332,13 +334,17 @@ function parseMember(rest: readonly string[]): Parsed {
     expectNoArgs(positionals.slice(2));
     const model = stringFlag(flags, "--model");
     const owner = stringFlag(flags, "--owner");
+    const repo = stringFlag(flags, "--repo");
+    if (repo !== undefined && !flags.has("--worktree")) throw new UsageError("--repo goes with --worktree");
     return {
       kind: "member-add",
       board,
       handle,
       lead: flags.has("--lead"),
+      worktree: flags.has("--worktree"),
       ...(model !== undefined ? { model } : {}),
       ...(owner !== undefined ? { owner } : {}),
+      ...(repo !== undefined ? { repo } : {}),
     };
   }
   if (sub === "retire") {

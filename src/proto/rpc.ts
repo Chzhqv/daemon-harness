@@ -194,6 +194,8 @@ function boardMethods() {
         permission: z.enum(["orchestrator", "worker"]).default("worker"),
         model: z.string().optional(),
         owner: z.string().optional(),
+        workspace: z.enum(["shared", "worktree"]).optional(),
+        repo: z.string().optional(),
       }),
       result: z.looseObject({ member: MemberInfoSchema }),
     },

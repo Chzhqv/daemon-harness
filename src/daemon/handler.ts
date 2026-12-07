@@ -252,11 +252,15 @@ export class DaemonHandler implements RpcHandler {
         const board = this.#hub.get(params["board"] as number);
         const model = params["model"] as string | undefined;
         const owner = params["owner"] as string | undefined;
-        const member = board.addMember({
+        const workspace = params["workspace"] as "shared" | "worktree" | undefined;
+        const repo = params["repo"] as string | undefined;
+        const member = await board.spawnMember({
           handle: params["handle"] as string,
           permission: params["permission"] as "orchestrator" | "worker",
           ...(model !== undefined ? { model } : {}),
           ...(owner !== undefined ? { owner } : {}),
+          ...(workspace !== undefined ? { workspace } : {}),
+          ...(repo !== undefined ? { repo } : {}),
         });
         return { member };
       }
