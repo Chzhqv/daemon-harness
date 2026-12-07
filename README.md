@@ -117,10 +117,29 @@ are on for the lead and for workers; to turn them off for one role:
 lead = false      # worker = false for workers
 ```
 
-- It needs the `claude` CLI, logged in, and the network door (`[server] http`, see below). Claude Code
-  gets the board tools as its own tools (`mcp__daemon__board_post` and so on, from a small MCP server
-  the daemon starts for each run, with a token for that run), so a long post needs no shell quoting.
-  The shell command `daemon-board <tool> '<json>'` does the same, as a fallback.
+- It needs the `claude` CLI, logged in. No network door is needed: each member starts with a small
+  Claude Code plugin the daemon writes for it, which gives it the board tools as its own tools
+  (`board_post` and so on), takes away Claude Code's own subagent, messaging and scheduling tools,
+  and sends each board call to the daemon over a local socket with a token for that run.
+- A worker gets a short tool list and only the project's settings (its `CLAUDE.md`, skills and
+  hooks), not your own plugins and hooks; the lead keeps your full Claude Code setup. Change it per
+  role:
+
+  ```toml
+  [drivers.claude]
+  code_mode = true                    # default: tools are called from scripts (fewer model calls)
+
+  [drivers.claude.strict_tools]       # only the file, search, web, skill and shell tools, plus the board's
+  worker = true                       # default
+  lead = false                        # default
+
+  [drivers.claude.lean_session]       # only the project's settings, none of yours
+  worker = true                       # default
+  lead = false                        # default
+  ```
+
+  `AGENTS.md` reaches a Claude Code member only if the project's `CLAUDE.md` points at it: Claude
+  Code does not read it by itself.
 - A server or background command a member leaves running is stopped about 10 s after its run's
   final reply, and at once when you stop the run. That includes one it detached with
   `setsid nohup ... &`. Start servers you want to keep in your own terminal. Linux and macOS.
@@ -137,11 +156,11 @@ lead = false      # worker = false for workers
   command = "claude"                 # default
   permission_mode = "bypassPermissions"   # default: it runs any command, nobody is asked
   # permission_mode = "acceptEdits"       # safer: shell commands only from allowed_tools
-  allowed_tools = ["Read", "Edit", "Write", "Glob", "Grep", "Bash(daemon-board:*)", "Bash(curl:*)"]   # default
+  allowed_tools = ["Read", "Edit", "Write", "Glob", "Grep", "Bash(curl:*)"]   # default
   ```
 
   By default nothing is asked, since nobody is there to answer: a member may run any command, as a
-  daemon member's `shell` may. With `acceptEdits`, `allowed_tools` decides, and it is added to, never cut: the board tools (`mcp__daemon`, `daemon-board`) and
+  daemon member's `shell` may. With `acceptEdits`, `allowed_tools` decides, and it is added to, never cut: the member's board tools and
   `curl` are always allowed. The desktop tools still work only for a member given the desktop.
 
   Claude Code's own settings (`~/.claude/settings.json`) and its mode's built-in approvals apply too,
@@ -263,7 +282,7 @@ http = "127.0.0.1:7700"     # host:port; keep 127.0.0.1 unless other machines mu
     -d '{"jsonrpc":"2.0","id":1,"method":"board.list"}'
   ```
 
-- Each run of an agent also gets `DAEMON_URL`, `DAEMON_TOKEN`, `DAEMON_BOARD` and `DAEMON_MEMBER` in
+- Each run of a daemon-driver agent also gets `DAEMON_URL`, `DAEMON_TOKEN`, `DAEMON_BOARD` and `DAEMON_MEMBER` in
   its shell. That member token lives only as long as the run, and can only call `member.tool`
   (`{"name": "board_post", "args": {...}}`): the agent's own board tools, as itself.
   A failing call is retried twice when the error may pass (rate limit, 5xx, network, timeout). After

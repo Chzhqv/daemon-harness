@@ -44,7 +44,7 @@ Rules everything else follows:
 |             | `fold.ts`                                                        | **BoardFold**: pure replay of board events into "who is where", plus `deliverable()`        |
 |             | `board.ts`                                                       | **BoardRuntime**: rules for post, spawn, retire, wake; starts and settles runs; moves cursors |
 |             | `member.ts`                                                      | What a member is told (`memberPrompt`) and its board tools (`memberTools`)                      |
-|             | `drivers/claude.ts`, `errors.ts`                                 | The Claude Code driver (`claude -p` per run); `BoardError`, kept apart to avoid an import cycle |
+|             | `drivers/claude.ts`, `drivers/claude-plugin.ts`, `errors.ts`     | The Claude Code driver (`claude -p` per run) and the member plugin it starts with; `BoardError`, kept apart to avoid an import cycle |
 |             | `hub.ts`                                                         | **BoardHub**: every loaded board; model resolution from config                                |
 |             | `ledger.ts`                                                      | **The ledger**: each run's calls, tokens, cost and time, read from the traces                 |
 | | `sql.ts` | **board_sql**: read-only SQL over one board, in a worker thread with a time limit |
@@ -179,7 +179,7 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   `member_retire`, `skill`, plus `read`, `write`, `edit`, `shell` and `js`.
 - **The spawn tool is built for each member** (`spawnSchema(offer)` in `member.ts`, from
   `BoardRuntime.spawnOffer(handle)`), so its schema offers only what the board would accept:
-  - `driver` is there only when both drivers can run. Claude Code needs the network door; the daemon
+  - `driver` is there only when both drivers can run. Claude Code needs the member socket (always open); the daemon
     driver needs a model that resolves (a provider in the config). With one usable driver the
     parameter is gone and that driver is used.
   - `model`: with only Claude Code, an enum of its models (`CLAUDE_MODEL_ALIASES`: haiku, sonnet,
@@ -203,19 +203,19 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   lead's prompt says to pick it by the size of the change.
 - **`board.create` returns `defaults`**: the lead's model and effort and those of a worker the lead
   starts without naming any (`BoardRuntime.defaults()`). `daemon board new` prints them on stderr.
-- **The daemon's own files** (`~/.daemon/**`, and in the state folder `token`, `daemon.db*`,
-  `mcp/**`) are kept from members in four ways. None is a sandbox:
+- **The daemon's own files** (`~/.daemon/**`, and in the state folder `token` and `daemon.db*`)
+  are kept from members in four ways. None is a sandbox:
   1. No message a member can see names the config file (model errors name the providers instead;
-     the door-off error says the human must turn it on).
+     the error for a member socket that is not open points at the daemon's log).
   2. Claude Code runs get deny rules (`claudeDeniedTools` → `--disallowedTools`): `Read` and `Edit`
      of those paths, and any `Bash` command whose text names this daemon's config folder (its
      resolved path, `~/.daemon` or `$HOME/.daemon`) or the resolved path of the state folder's
-     `token`, `daemon.db`, `mcp/`. A `.daemon` folder elsewhere (a scratch home) is not caught. Deny
+     `token` and `daemon.db`. A `.daemon` folder elsewhere (a scratch home) is not caught. Deny
      rules hold in `bypassPermissions`. On for the lead and for workers; `[drivers.claude.deny_daemon_files]`
      `lead = false` or `worker = false` turns them off for that role.
   3. The daemon driver's `read`, `write` and `edit` refuse those paths (`memberPath` in
      `agent/tools/common.ts`), after resolving `~` and `..`.
-  4. One line of the board help says they are not the member's to read.
+  4. One line of the tool briefing says they are not the member's to read.
   - **What still gets through on the host.** Every member runs as the user, and the files are the
     user's, so any command that reaches them without writing their path does: a glob
     (`cat ~/.d*/c*`), a variable or a built-up string, a script file, a symlink, `cd ~ && cat
@@ -256,7 +256,9 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     (`claude/haiku` is tier 1).
   - Each run is one `claude -p --output-format stream-json --input-format stream-json --verbose
     --permission-mode <mode> --allowedTools <list> [--model <m>] [--resume <session>]
-    --append-system-prompt <member prompt + board help> --strict-mcp-config --mcp-config <file>`, in the member's cwd,
+    --plugin-dir <the member's plugin> [--settings <Code Mode>] [--setting-sources project]
+    --append-system-prompt <member prompt + tool briefing> --strict-mcp-config --mcp-config
+    '{"mcpServers":{}}'` (no MCP server at all, the user's own included), in the member's cwd,
     in its own process group (recorded in `process-groups/` like a shell command). Its environment
     gets `DAEMON_RUN_TAG=<random hex>`, which everything it starts inherits; the record holds the tag.
     The driver looks below Claude Code every second and on Claude Code's output lines (at most every
@@ -297,24 +299,54 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     cursor, and posts a `[health]` note that wakes nobody. `#firstPending` skips posts up to
     `held_through`, so only a wake after it runs the member again (and that run gets the held posts
     too). The hold is read back from the last `run_settled` after a restart.
-  - Board tools: the run's env has `DAEMON_URL`, `DAEMON_TOKEN` (a member token) and `PATH` with
-    `<stateDir>/bin` first, where the hub writes `daemon-board` (`exec node dist/cli/main.js
-    member-tool "$@"`) and `daemon-mcp` (`... member-mcp`). Each run writes
-    `<stateDir>/mcp/b<id>-<handle>.json` (0600, removed when the run ends) naming `daemon-mcp` with
-    that env; Claude Code starts it and sees the
-    board tools as `mcp__daemon__<tool>`. `cli/mcp.ts` speaks MCP over stdio (`initialize`,
-    `tools/list`, `tools/call`). It asks the daemon once for this member's tools (`member.tools`) and
-    sends each call to `member.tool`, so the board builds the list and checks each call like any
-    member's. So Claude Code needs the network door; without `[server] http` the run settles
-    `error` with a message saying how to turn it on.
+  - **The member plugin** (`drivers/claude-plugin.ts`): before each run the board writes a Claude
+    Code plugin for that member into `<stateDir>/plugins/b<id>-<handle>/` (`.claude-plugin/plugin.json`,
+    `hooks/hooks.json`, `hooks/register.tsx`; 0600, rewritten only when its bytes change) and passes
+    it with `--plugin-dir`. The module is one fixed text with four lists written in when it is
+    generated; nothing is fetched at run time.
+    - Board tools: the member's own (`boardToolSchemas`, the per-member `member_spawn` included)
+      are written into the plugin with their schemas and added to the session under their own
+      names (`board_post`, not `mcp__...`). A call sends exactly the declared arguments to the
+      member API (`POST /v1/tools/<name>` on `DAEMON_MEMBER_SOCKET` with `DAEMON_MEMBER_TOKEN`); a
+      tool the member lacks is not in its plugin, and the member API refuses it too. So Claude Code
+      needs no network door. Without the member socket the run settles `error`.
+    - Tool list: every member loses Claude Code's team tools (`REMOVED_TOOLS`: subagents,
+      messaging, scheduling, goals, worktrees). With `DAEMON_STRICT_TOOLS=1` only `KEPT_TOOLS`
+      stay (Read, Edit, Write, NotebookEdit, Glob, Grep, LSP, WebFetch, WebSearch, Skill, REPL,
+      Bash, TaskStop, GetTask, as far as the session has them) plus the board tools.
+    - Every subagent spawn is denied, the slash commands `agents`, `subtask`, `fork` and `tasks`
+      are blocked from running, and prompt sections about teammates, subagents, worktrees and
+      scheduling are dropped; one `daemon:files` line names the file and search tools the session
+      really has. A hook that fails closes: the tool list falls back to the board tools alone, a
+      call, spawn or command is refused.
+    - Per role (`[drivers.claude]`, `claudeRoleSwitch`): `strict_tools` (the short list) and
+      `lean_session` (`--setting-sources project`: the project's settings, skills and `CLAUDE.md`,
+      none of the user's own plugins, skills or hooks) are on for a worker and off for the lead
+      unless set; `code_mode` (default true) passes `--settings
+      {"env":{"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE":"1"}}` (the process environment is ignored under
+      `--print`).
+    - Environment (`memberBaseEnv`): the daemon's own, less the session markers and tokens of
+      whatever started the daemon (`isInheritedSessionVar`), plus the socket, the token,
+      `DAEMON_BOARD`, `DAEMON_MEMBER` and a `TMPDIR` outside home
+      (`<tmp>/daemon-harness-<uid>/b<id>-<handle>`, 0700).
+    - System prompt, the same every run: `memberPrompt(..., "claude")`, which names no member, no
+      board and no folder, then `claudeBriefing`: the board tools as `name {arg, arg?}: first
+      sentence` from the same schemas (under Code Mode the model does not read tool descriptions),
+      how to call them, and the shell rules. Members with the same tools share it word for word.
+      Who the member is (`memberIdentity`: handle, board, folder, owner) goes at the top of the
+      first message of a new session, and is not sent again on resume.
+    - Under Code Mode a model call that only runs a script has no line in the stream. The result's
+      exact usage is compared with what the lines showed, and the rest is recorded as one more
+      `assistant_message` with only usage, so the ledger's tokens are whole. Its `calls` and
+      `tool_calls` are then a lower bound.
   - Default: a member added without a driver gets `default_driver` from the config (top-level key,
     `"daemon"` when unset), read at each `addMember`; this covers `board.create`'s lead, `member.add`
     and `member_spawn`.
   - Permissions (`[drivers.claude]`): `permission_mode` (default `bypassPermissions`:
     nobody is there to approve a prompt) and `allowed_tools`, which matter in a checking mode such as `acceptEdits`
-    (default `Read, Edit, Write, Glob, Grep, Bash(daemon-board:*), Bash(curl:*)`), always with
-    `CLAUDE_ALWAYS_ALLOWED_TOOLS` added (`mcp__daemon`, `Bash(daemon-board:*)`, `Bash(curl:*)`;
-    `claudeAllowedTools`). In a checking mode, the board help tells the member to run one simple
+    (default `Read, Edit, Write, Glob, Grep, Bash(curl:*)`), always with
+    `CLAUDE_ALWAYS_ALLOWED_TOOLS` (`Bash(curl:*)`; `claudeAllowedTools`) and the member's own
+    board tools by name added. In a checking mode, the tool briefing tells the member to run one simple
     command per call from its cwd (no `cd ... &&`, subshells or `;` chains) and to write only inside
     its cwd, since nobody is there to approve what the list does not allow; in `bypassPermissions`
     it says commands run unasked, to stay in its cwd and to ask before deleting what it did not make. Claude Code's own settings and
@@ -327,7 +359,7 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   - Posts that arrive during a Claude Code run wait for its next run (no mid-run inbox).
 - **Desktop** (`desktop/desktop.ts`): a member with `member_added.options.desktop = true` gets the
   `desktop_*` tools (screenshot, windows, focus, click, scroll, type, key, open). They are board tools
-  (`boardTool` → `BoardRuntime.desktopTool`), so a Claude Code member calls them as `mcp__daemon__desktop_*` (or with `daemon-board`).
+  (`boardTool` → `BoardRuntime.desktopTool`), so a Claude Code member gets them from its plugin like its other board tools.
   - Given by `member_spawn {desktop: true}` (lead only), RPC `member.add {desktop}`, CLI
     `--desktop`, or the app's checkbox. Refused for a lead, for a worker's helper, for a `daemon`
     driver member (it cannot see images yet), and while `[desktop] enabled` is not true.
@@ -427,7 +459,7 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
 | Daemon  | `initialize`, `daemon.status`, `daemon.shutdown`                                                                        |
 | Threads | `thread.create`, `thread.get`, `thread.events`, `thread.subscribe`, `thread.unsubscribe`                            |
 | Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost` |
-| Members | `member.add`, `member.retire`, `member.tools` and `member.tool` (member token only)                                                          |
+| Members | `member.add`, `member.retire`, `member.tool` (member token only)                                                          |
 | Traces  | `trace.events`, `trace.subscribe`                                                                                         |
 
 Notifications: `thread.event`, `thread.delta`, `thread.snapshot`, `board.event`, `trace.event`,
@@ -453,13 +485,13 @@ has `[server] http = "host:port"`, the network door in `daemon/http.ts`:
     is read. Other refusals are `{message}` with 400, 401, 404, 405, 413 or 500. A tool that ran and
     failed is a 200 with `is_error: true`.
   - A call stops when its token is revoked (the run ended) or the caller goes away.
-  - Nothing uses it yet: Claude Code members still reach the board through MCP and the network
-    door. It is the base for the member plugin that replaces MCP.
+  - The member plugin of every Claude Code run calls it. `BoardHub.memberSocket` holds its path
+    and mints the run's token; `daemon/main.ts` sets it once the socket is open.
 - **Member tokens** (`MemberTokens`, in memory only): `BoardRuntime.#drive` mints one per run through
   `BoardHub.memberAccess` and revokes it when the run ends (a restart forgets them all). The run's
-  shell gets `DAEMON_URL`, `DAEMON_TOKEN`, `DAEMON_BOARD`, `DAEMON_MEMBER`. The handler lets such a
-  caller (`RequestContext.principal`) call only `member.tools` (the board tools it is offered, with
-  their schemas) and `member.tool {name, args}`, which runs one board tool
+  shell (daemon driver, when the network door is on) gets `DAEMON_URL`, `DAEMON_TOKEN`,
+  `DAEMON_BOARD`, `DAEMON_MEMBER`. The handler lets such a caller (`RequestContext.principal`)
+  call only `member.tool {name, args}`, which runs one board tool
   (`boardTool` in `member.ts`: `board_post`, `board_read`, `board_sql`, `member_spawn`,
   `member_retire`, `skill`) as that member, with the same rules and the same text it would see in a
   run. A tool call still running is stopped when its token is revoked.
@@ -474,8 +506,7 @@ daemon board new [--cwd <dir>] [--model <id>] [--driver daemon|claude] [--title 
 daemon board list | show <board> | watch <board> | wait <board> | cost <board> [--json]
 daemon post <board> [--thread <slug>] [--wake <h,h|none>] [--] "<text>"
 daemon member add <board> <handle> [--model <id>] [--driver daemon|claude] [--lead] [--owner <handle>] [--worktree [--repo <dir>]]
-daemon member-tool <tool> ['<json>'|-]       # inside a run: one board tool as that member (daemon-board)
-daemon member-mcp                            # inside a Claude Code run: the board tools over MCP (daemon-mcp)
+daemon member-tool <tool> ['<json>'|-]       # inside a daemon-driver run's shell: one board tool as that member
 daemon member retire <board> <handle>
 daemon trace <board> <handle> [--follow] [--json]
 daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     (milestone-1 threads)
@@ -549,3 +580,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-07 | The ledger counts tool calls and failed tool calls per run; the baseline script prints per member its runs, failed tool calls, failed spawns and test-suite runs; tests build `dist/` once |
 | 2026-12-07 | `[drivers.claude]` `lead_model`, `effort`, `worker_effort` (passed as `--effort`) and `deny_daemon_files` per role; the Bash deny rules name only this daemon's resolved folders; `board.create` returns the lead's and the default worker's model and effort, printed by `daemon board new` |
 | 2026-12-07 | The member API: HTTP and JSON on `<stateDir>/member.sock` (0600), the run token in `X-Daemon-Member-Token`; `GET /v1/me`, `POST /v1/tools/<name>` |
+| 2026-12-07 | Claude Code members run with the member plugin: board tools written into a per-member plugin and sent to the member socket, team tools removed, subagents denied, Code Mode, a scrubbed environment, identity in the first message; `strict_tools`, `lean_session` per role and `code_mode`; unseen model calls counted from the result. Removed: the member MCP server (`daemon member-mcp`, `daemon-mcp`), the per-run MCP config, `member.tools`, the `daemon-board` wrapper |
