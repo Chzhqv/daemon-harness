@@ -76,7 +76,15 @@ function layout(): void {
       h(
         "main",
         { class: "center" },
-        h("div", { id: "feed", class: "feed", dataset: { e2e: "feed" } }),
+        h("div", {
+          id: "feed",
+          class: "feed",
+          dataset: { e2e: "feed" },
+          onscroll: () => {
+            if (nearBottom($("#feed"))) $("#feed-jump").hidden = true;
+          },
+        }),
+        h("button", { id: "feed-jump", class: "jump", hidden: true, dataset: { e2e: "feed-jump" }, onclick: () => toBottom($("#feed"), $("#feed-jump")) }, "↓ New posts"),
         h(
           "form",
           { id: "composer", class: "composer", onsubmit: (e: Event) => (e.preventDefault(), void send()) },
@@ -292,21 +300,40 @@ function postEl(p: PostView): HTMLElement {
   );
 }
 
+/** Within a few lines of the newest: new lines then keep it pinned to the bottom. */
+function nearBottom(box: HTMLElement): boolean {
+  return box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+}
+
+function toBottom(box: HTMLElement, pill?: HTMLElement): void {
+  box.scrollTop = box.scrollHeight;
+  if (pill !== undefined) pill.hidden = true;
+}
+
+/**
+ * Adds lines to a scrolling list the way a chat does: it follows the newest line while you are at the
+ * bottom (or when `force`); when you have scrolled up to read, it stays put and shows the pill.
+ */
+function follow(box: HTMLElement, pill: HTMLElement, add: () => void, force = false): void {
+  const pinned = force || nearBottom(box);
+  add();
+  if (pinned) toBottom(box, pill);
+  else pill.hidden = false;
+}
+
 function renderFeed(): void {
   const t = currentThread();
   const feed = $("#feed");
   const posts = [...state.posts.values()].filter((p) => p.thread === t?.id).sort((a, b) => a.seq - b.seq);
   feed.replaceChildren(...(posts.length === 0 ? [h("p", { class: "empty" }, `Nothing in #${state.thread} yet.`)] : posts.map(postEl)));
-  feed.scrollTop = feed.scrollHeight;
+  toBottom(feed, $("#feed-jump"));
 }
 
 function appendPost(p: PostView): void {
   const feed = $("#feed");
   if (feed.querySelector(`[data-seq="${p.seq}"]`) !== null) return;
   feed.querySelector(".empty")?.remove();
-  const atBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 80;
-  feed.append(postEl(p));
-  if (atBottom || p.author === "human") feed.scrollTop = feed.scrollHeight;
+  follow(feed, $("#feed-jump"), () => feed.append(postEl(p)), sentHere.has(p.seq));
 }
 
 function resetWake(): void {
@@ -341,9 +368,16 @@ async function send(): Promise<void> {
   const box = $<HTMLTextAreaElement>("#compose-text");
   const body = box.value.trim();
   if (body === "" || state.boardId === null) return;
-  const ok = await guard("Posting", () => daemon.call("board.post", { board: state.boardId, thread: state.thread, body, wake: [...state.wake] }));
-  if (ok !== undefined) box.value = "";
+  const ok = await guard("Posting", () => daemon.call<{ seq: number }>("board.post", { board: state.boardId, thread: state.thread, body, wake: [...state.wake] }));
+  if (ok === undefined) return;
+  box.value = "";
+  // Your own post brings you down to it, whether it arrived before this answer or arrives after.
+  sentHere.add(ok.seq);
+  if (document.querySelector(`#feed [data-seq="${ok.seq}"]`) !== null) toBottom($("#feed"), $("#feed-jump"));
 }
+
+/** Posts sent from this window's composer (by seq): they scroll the feed down; others do not. */
+const sentHere = new Set<number>();
 
 // ------------------------------------------------------------ members
 
@@ -443,6 +477,7 @@ function closeDiary(): void {
   diaryLive?.close();
   diaryLive = null;
   state.diary = null;
+  $("#right").classList.remove("diary-open");
 }
 
 function openDiary(handle: string): void {
@@ -450,8 +485,16 @@ function openDiary(handle: string): void {
   closeDiary();
   state.diary = handle;
   const events: Record<string, unknown>[] = [];
-  const list = h("div", { class: "trace", dataset: { e2e: "trace" } });
+  const pill = h("button", { class: "jump diary-jump", hidden: true, dataset: { e2e: "diary-jump" }, onclick: () => toBottom(list, pill) }, "↓ New steps");
+  const list = h("div", {
+    class: "trace",
+    dataset: { e2e: "trace" },
+    onscroll: () => {
+      if (nearBottom(list)) pill.hidden = true;
+    },
+  });
   const cost = h("span", { class: "muted" }, "$0");
+  $("#right").classList.add("diary-open");
   $("#right").replaceChildren(
     h(
       "div",
@@ -461,26 +504,27 @@ function openDiary(handle: string): void {
       cost,
     ),
     list,
+    pill,
   );
   list.append(h("p", { class: "empty" }, "No runs yet."));
   // From the start of its trace: the diary shows everything, then follows live.
   diaryLive = daemon.live("trace.subscribe", { board: state.boardId, handle }, 0, (note) => {
     list.querySelector(".empty")?.remove();
     events.push(note.event);
-    const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
-    for (const l of traceLines(note.event)) {
-      const line = h("div", { class: `tl ${l.kind}`, title: l.full ?? "" }, l.text);
-      if (l.full !== undefined && l.full.length > l.text.length) {
-        // Click shows the whole text; click again folds it.
-        line.addEventListener("click", () => {
-          const open = line.classList.toggle("open");
-          line.textContent = open ? (l.full ?? l.text) : l.text;
-        });
+    follow(list, pill, () => {
+      for (const l of traceLines(note.event)) {
+        const line = h("div", { class: `tl ${l.kind}`, title: l.full ?? "" }, l.text);
+        if (l.full !== undefined && l.full.length > l.text.length) {
+          // Click shows the whole text; click again folds it.
+          line.addEventListener("click", () => {
+            const open = line.classList.toggle("open");
+            line.textContent = open ? (l.full ?? l.text) : l.text;
+          });
+        }
+        list.append(line);
       }
-      list.append(line);
-    }
+    });
     cost.textContent = money(costOf(events));
-    if (atBottom) list.scrollTop = list.scrollHeight;
   });
 }
 

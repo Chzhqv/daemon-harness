@@ -186,6 +186,31 @@ export async function runSelfTest(ctx: Ctx): Promise<void> {
     if (countInFeed("posted while the link was down") !== 1) throw new Error("the post appeared more than once");
   });
 
+  await step("the page never scrolls; the feed follows new posts, and keeps your place with a ↓ pill when you read higher up", async () => {
+    const feed = el("#feed")!;
+    const pill = () => el("[data-e2e=feed-jump]")!;
+    const atBottom = () => feed.scrollHeight - feed.scrollTop - feed.clientHeight < 80;
+    const board = ctx.state().boardId;
+    for (let i = 1; i <= 30; i++) await ctx.daemon.call("board.post", { board, thread: "general", body: `filler ${i}`, wake: [] });
+    await waitFor("filler 30 in the feed", () => countInFeed("filler 30") === 1);
+    await waitFor("the feed to follow the newest post", atBottom, 3_000);
+    if (feed.scrollHeight <= feed.clientHeight) throw new Error("the feed does not scroll inside itself");
+    const page = document.scrollingElement!;
+    if (page.scrollHeight > window.innerHeight + 1) throw new Error(`the page is ${page.scrollHeight}px tall in a ${window.innerHeight}px window`);
+    for (const side of [".left", "#right"]) {
+      const r = el(side)!.getBoundingClientRect();
+      if (r.bottom > window.innerHeight + 1) throw new Error(`${side} runs past the window`);
+    }
+    feed.scrollTop = 0;
+    feed.dispatchEvent(new Event("scroll"));
+    await ctx.daemon.call("board.post", { board, thread: "general", body: "arrived while reading", wake: [] });
+    await waitFor("the post to arrive", () => countInFeed("arrived while reading") === 1);
+    if (feed.scrollTop > 5) throw new Error("the feed jumped while you were reading higher up");
+    await waitFor("the ↓ New posts pill", () => !pill().hidden, 3_000);
+    click("[data-e2e=feed-jump]");
+    await waitFor("the pill to take you down and hide", () => atBottom() && pill().hidden, 3_000);
+  });
+
   await step("Archive (two clicks) hides the board and stops the composer; Restore brings it back", async () => {
     const id = ctx.state().boardId;
     const item = (): HTMLElement | null => el(`#boards [data-board="${String(id)}"]`);
