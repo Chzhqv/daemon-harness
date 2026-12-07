@@ -12,7 +12,8 @@ import { innerContext, jsArgs, jsSchema, runJs } from "../agent/tools/js.js";
 import { runTool, TOOL_SCHEMAS, type ToolOutcome } from "../agent/tools/registry.js";
 import type { ShellContext } from "../agent/tools/shell.js";
 import { formatBoardId, isMemberHandle, type Handle, type PostView } from "../proto/board.js";
-import { BoardError, type BoardRuntime } from "./board.js";
+import type { BoardRuntime } from "./board.js";
+import { BoardError } from "./errors.js";
 import { SQL_MAX_ROWS, SQL_VIEWS } from "./sql.js";
 import type { BoardFold } from "./fold.js";
 
@@ -51,7 +52,7 @@ export function memberPrompt(fold: BoardFold, handle: Handle): string {
   } else {
     lines.push(
       "As a worker:",
-      `- You were started by @${m?.owner ?? "the lead"}. Do the task in your brief.`,
+      `- You were started by ${m?.owner ? `@${m.owner}` : "the human"}. Do the task in your brief.`,
       `- When you are done or blocked, report with board_post in the thread you were briefed in, waking @${m?.owner ?? "your lead"}. You cannot wake the human.`,
       "- You may split off a helper with member_spawn, but only on a cheaper model tier than your own (haiku < sonnet < opus). Helpers report to you; retire them with member_retire when they are done.",
     );
@@ -110,6 +111,12 @@ const SPAWN_SCHEMA = {
           'Where it works. "shared" (default): your directory. "worktree": its own git checkout on its own branch daemon/b<board>/<handle>, so workers editing the same repository never overwrite each other. It must commit its work; you then merge its branch (git merge daemon/b<board>/<handle>) before retiring it.',
       },
       repo: { type: "string", description: 'With workspace "worktree": the repository folder, relative to the board directory, when it is not the board directory itself.' },
+      driver: {
+        type: "string",
+        enum: ["daemon", "claude"],
+        description:
+          '"daemon" (default): a member like you. "claude": Claude Code runs it (model: an alias such as sonnet or haiku, or omit for its default); good for longer coding work in a repository.',
+      },
     },
     ["handle", "brief"],
   ),
@@ -151,6 +158,7 @@ const SpawnArgs = z.object({
   effort: z.string().optional(),
   workspace: z.enum(["shared", "worktree"]).optional(),
   repo: z.string().optional(),
+  driver: z.enum(["daemon", "claude"]).optional(),
 });
 const RetireArgs = z.object({ handle: z.string() });
 const SkillArgs = z.object({ name: z.string() });
@@ -207,6 +215,7 @@ export async function boardTool(
         ...(a.effort ? { effort: a.effort } : {}),
         ...(a.workspace ? { workspace: a.workspace } : {}),
         ...(a.repo ? { repo: a.repo } : {}),
+        ...(a.driver ? { driver: a.driver } : {}),
       });
       const wt = board.worktreeOf(a.handle);
       const brief = wt === null ? a.brief : `${a.brief}\n\n[worktree] You work in ${added.cwd}, on branch \`${wt.branch}\`. Commit your work there before you report.`;
