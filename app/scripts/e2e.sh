@@ -1,0 +1,41 @@
+#!/bin/sh
+# The desktop app's end-to-end test. It needs a running daemon with the network door on
+# ([server] http in ~/.daemon/config.toml) and a built app (npm run tauri build -- --debug --no-bundle).
+#
+# The app opens its real window, runs its self-test (src/e2e.ts) against the daemon, and prints one
+# line per check. This script plays the outside world: it posts "hello from the cli" to the board the
+# app creates. One check wakes a real worker, so it makes one small model call.
+set -eu
+cd "$(dirname "$0")/.."
+ROOT=$(pwd)/..
+CLI="node $ROOT/dist/cli/main.js"
+APP=src-tauri/target/debug/daemon-app
+WORK=$(mktemp -d)
+OUT=$WORK/app.out
+
+[ -x "$APP" ] || { echo "build the app first: npm run tauri build -- --debug --no-bundle"; exit 2; }
+$CLI daemon status >/dev/null 2>&1 || { echo "start the daemon first: daemon daemon run"; exit 2; }
+
+mkdir -p "$WORK/proj"
+# X11 so the window can be screenshotted with xwd on a Wayland desktop.
+GDK_BACKEND=x11 DAEMON_APP_E2E=1 DAEMON_APP_E2E_CWD="$WORK/proj" "$APP" > "$OUT" 2> "$WORK/app.err" &
+PID=$!
+
+BOARD=""
+for _ in $(seq 1 120); do
+  BOARD=$($CLI board list --json | node -e '
+    let s = ""; process.stdin.on("data", (d) => (s += d)).on("end", () => {
+      const b = JSON.parse(s).filter((x) => x.cwd === process.argv[1]).pop();
+      console.log(b ? `b${b.id}` : "");
+    });' "$WORK/proj")
+  [ -n "$BOARD" ] && break
+  sleep 0.5
+done
+[ -n "$BOARD" ] || { echo "the app made no board"; kill $PID; exit 1; }
+sleep 1
+$CLI post "$BOARD" --wake none -- "hello from the cli" >/dev/null
+
+wait $PID && STATUS=0 || STATUS=$?
+cat "$OUT"
+rm -rf "$WORK"
+exit $STATUS
