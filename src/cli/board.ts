@@ -2,6 +2,7 @@
  * The board commands of the CLI. Each returns its exit code and prints only through `Output`.
  * Exit codes: 0 fine, 1 refused or failed, 2 usage or the daemon cannot be reached.
  */
+import { serveMcp } from "./mcp.js";
 import type { StatePaths } from "../paths.js";
 import { formatBoardId, type BoardId } from "../proto/board.js";
 import { nativeParts } from "../proto/events.js";
@@ -329,6 +330,33 @@ export async function followLog(
   });
 }
 
+/** Why a member's board-tool call could not even be asked. */
+class CannotAsk extends Error {}
+
+/** One board tool, as the run's member, through the daemon's network door. */
+async function callMemberTool(name: string, args: unknown): Promise<{ text: string; isError: boolean }> {
+  const url = process.env["DAEMON_URL"];
+  const token = process.env["DAEMON_TOKEN"];
+  if (url === undefined || token === undefined || url === "" || token === "") {
+    throw new CannotAsk("this works only inside a member's run: DAEMON_URL and DAEMON_TOKEN are not set");
+  }
+  let res: Response;
+  try {
+    res = await fetch(`${url.replace(/\/$/, "")}/rpc`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "member.tool", params: { name, args } }),
+    });
+  } catch (err) {
+    throw new CannotAsk(`cannot reach the daemon at ${url}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (res.status === 401) throw new CannotAsk("the daemon refused the token: it is good only while this member's run lasts");
+  const body = (await res.json().catch(() => null)) as { result?: { text: string; is_error: boolean }; error?: { message: string } } | null;
+  if (body?.result !== undefined) return { text: body.result.text, isError: body.result.is_error };
+  if (body?.error !== undefined) return { text: body.error.message, isError: true };
+  throw new CannotAsk(`the daemon answered HTTP ${res.status}`);
+}
+
 /**
  * `daemon member-tool <tool> '<json>'`: one board tool, as the member whose run this is. It needs the
  * run's DAEMON_URL and DAEMON_TOKEN, which the daemon puts in every run's environment; Claude Code
@@ -336,12 +364,6 @@ export async function followLog(
  * refused or the tool failed; 2: it could not ask.
  */
 export async function memberTool(opts: { name: string; args: string }, output: Output): Promise<number> {
-  const url = process.env["DAEMON_URL"];
-  const token = process.env["DAEMON_TOKEN"];
-  if (url === undefined || token === undefined || url === "" || token === "") {
-    output.err("member-tool works only inside a member's run: DAEMON_URL and DAEMON_TOKEN are not set");
-    return 2;
-  }
   let text = opts.args;
   if (text === "-") {
     const chunks: Buffer[] = [];
@@ -355,27 +377,30 @@ export async function memberTool(opts: { name: string; args: string }, output: O
     output.err(`the arguments are not JSON: ${text.slice(0, 200)}`);
     return 2;
   }
-  let res: Response;
   try {
-    res = await fetch(`${url.replace(/\/$/, "")}/rpc`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "member.tool", params: { name: opts.name, args } }),
-    });
+    const r = await callMemberTool(opts.name, args);
+    if (r.isError) output.err(r.text);
+    else output.out(r.text);
+    return r.isError ? 1 : 0;
   } catch (err) {
-    output.err(`cannot reach the daemon at ${url}: ${err instanceof Error ? err.message : String(err)}`);
+    output.err(`member-tool: ${err instanceof Error ? err.message : String(err)}`);
     return 2;
   }
-  if (res.status === 401) {
-    output.err("the daemon refused the token: it is good only while this member's run lasts");
-    return 2;
-  }
-  const body = (await res.json().catch(() => null)) as { result?: { text: string; is_error: boolean }; error?: { message: string } } | null;
-  if (body?.result !== undefined) {
-    if (body.result.is_error) output.err(body.result.text);
-    else output.out(body.result.text);
-    return body.result.is_error ? 1 : 0;
-  }
-  output.err(body?.error?.message ?? `the daemon answered HTTP ${res.status}`);
-  return body?.error !== undefined ? 1 : 2;
+}
+
+/** `daemon member-mcp`: the board tools as an MCP server on stdin/stdout, for a Claude Code member's run. */
+export async function memberMcp(): Promise<number> {
+  await serveMcp({
+    input: process.stdin,
+    output: process.stdout,
+    desktop: process.env["DAEMON_DESKTOP"] === "1",
+    call: async (name, args) => {
+      try {
+        return await callMemberTool(name, args);
+      } catch (err) {
+        return { text: err instanceof Error ? err.message : String(err), isError: true };
+      }
+    },
+  });
+  return 0;
 }

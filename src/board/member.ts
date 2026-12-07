@@ -266,11 +266,15 @@ export async function boardTool(
   }
 }
 
+/** The board tools a member is offered: the desktop ones only when it was given the desktop. */
+export function boardToolSchemas(desktop: boolean): { name: string; description: string; parameters: Record<string, unknown> }[] {
+  return [POST_SCHEMA, READ_SCHEMA, SQL_SCHEMA, SPAWN_SCHEMA, RETIRE_SCHEMA, SKILL_SCHEMA, ...(desktop ? DESKTOP_SCHEMAS : [])];
+}
+
 /** The tools of one member's runs: the board tools for its permission, then the native tools. */
 export function memberTools(board: BoardRuntime, handle: Handle): ToolSet {
   // Everyone may spawn (a worker only a lower tier, checked by the board) and retire what it started.
-  const desktop = board.fold.members.get(handle)?.options["desktop"] === true;
-  const schemas = [POST_SCHEMA, READ_SCHEMA, SQL_SCHEMA, SPAWN_SCHEMA, RETIRE_SCHEMA, SKILL_SCHEMA, ...(desktop ? DESKTOP_SCHEMAS : [])];
+  const schemas = boardToolSchemas(board.fold.members.get(handle)?.options["desktop"] === true);
 
   const boardCall = (name: string, args: unknown, signal: AbortSignal): Promise<ToolOutcome | null> =>
     boardTool(board, handle, name, args, signal);
