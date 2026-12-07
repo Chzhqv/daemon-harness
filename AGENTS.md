@@ -19,6 +19,9 @@ Always put the pinned Node first: `export PATH=$PWD/.tools/node/bin:$PATH` (Node
 | `npm test` | Unit and integration tests (vitest), against a fake model server |
 | `npm run test:acceptance` | Builds, then checks that a real daemon survives `kill -9` |
 | `npm run build` | Builds `dist/`; the `daemon` command runs `dist/cli/main.js` |
+| `cd app && npx tsc --noEmit` | Typechecks the desktop app (its tests run with `npm test`) |
+| `cd app/src-tauri && cargo test` | Tests the app's Rust side |
+| `cd app && npm run e2e` | The app's window tests itself against a running daemon (one model call) |
 
 After a change, run typecheck, `npm test` and acceptance. All must pass. Restart the daemon to use
 new code.
@@ -47,4 +50,5 @@ new code.
 
 `src/cli` (the `daemon` command), `src/daemon` (start-up, RPC handler, recovery), `src/board`
 (store, fold, runtime, members, hub), `src/agent` (run loop, provider, context, tools), `src/proto`
-(schemas), `src/rpc` (JSON-RPC), `test/` (fake model, acceptance), `docs/`, `research/`.
+(schemas), `src/rpc` (JSON-RPC), `test/` (fake model, fake claude, acceptance), `app/` (the Tauri
+desktop app: `src/` TypeScript, `src-tauri/` Rust), `docs/`, `research/`.

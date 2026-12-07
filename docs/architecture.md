@@ -58,6 +58,17 @@ Rules everything else follows:
 | `store/`  | `event-log.ts`, `thread-dir.ts`                                | Milestone-1 thread logs (fdatasynced JSONL)                                                         |
 |             | `config.ts`, `paths.ts`, `version.ts`                        | `~/.daemon/config.toml`; state paths; version                                                     |
 
+**The desktop app (`app/`)** is a separate package. It holds no board logic: it calls the same RPC
+methods as the CLI, over the network door.
+
+| Path | Job |
+| --- | --- |
+| `app/src-tauri/src/main.rs` | Tauri 2 shell: opens the window; `connection` (reads `[server] http` and the token file) and `e2e_report` (self-test only) |
+| `app/src/api.ts` | `Daemon`: calls over `POST /rpc`; live views over one WebSocket, each resuming from its last seq after a reconnect |
+| `app/src/main.ts`, `style.css` | The screens: boards, threads, feed, composer with wake chips, members (add, retire), a member's live diary |
+| `app/src/view.ts` | Pure helpers: trace events as plain lines, cost, model labels, default wake (unit-tested) |
+| `app/src/e2e.ts`, `app/scripts/e2e.sh` | The self-test that drives the real window against the real daemon (`DAEMON_APP_E2E=1`) |
+
 ## 3. Where state lives
 
 | Path                                              | What                                                                                  |
@@ -317,6 +328,10 @@ daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     
   `test/helpers/fake-model.ts`, a scripted OpenAI-compatible server. Its `enqueueFor(tag, ...)` gives
   each agent its own script.
 - `npm run test:acceptance`: builds, then checks that a real daemon survives `kill -9` mid-run.
+- `app/src/*.test.ts` run with `npm test` too. `cd app/src-tauri && cargo test` tests the Rust side.
+- `cd app && npm run e2e`: with a running daemon and a built app, the real window tests itself (create
+  a board, post, see a CLI post arrive live, add a worker, wake it and watch its diary, retire it,
+  drop the connection and resume with no gap). It makes one small model call.
 
 ## 12. Feature log
 
@@ -335,3 +350,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-06 | Phase F, worktrees: `workspace: "worktree"` gives a worker its own git checkout and branch; removed on retire when clean and merged |
 | 2026-12-06 | Phase G, network door: `[server] http`, `POST /rpc` and `/ws` with an owner token; per-run member tokens and `member.tool` |
 | 2026-12-06 | Phase H, Claude Code driver: `driver: "claude"` members run as `claude -p`, reach the board with `daemon-board`, resume their session; `BoardError` moved to `errors.ts` |
+| 2026-12-06 | Phase I, desktop app: Tauri 2 + TypeScript in `app/`, over the HTTP/WebSocket door; self-test e2e |

@@ -1,15 +1,26 @@
 # daemon-harness desktop UI
 
-> **Status: planned, not built yet.** Today the only way to use daemon-harness is the `daemon` CLI.
-> This file describes the app as planned (phase I), on top of what the daemon offers now. Update it as
-> each part is built, and mark each item **built** or **planned**.
+> **Status: built (phase I),** in `app/`. Each screen below is marked **built** or **planned**. Update
+> this file when the app changes.
+
+## Run it
+
+1. The daemon needs its network door: `[server] http = "127.0.0.1:7700"` in `~/.daemon/config.toml`,
+   then `daemon daemon run`.
+2. Build once: `cd app && npm install && npm run tauri build -- --debug --no-bundle`.
+3. Start: `app/src-tauri/target/debug/daemon-app`. (`npm run tauri dev` runs it with live reload;
+   `npm run tauri build` makes `.deb` and AppImage packages.)
+
+The app reads the door's address from the config and the token from
+`~/.local/state/daemon-harness/token` at start. If the door is off or the daemon is down, it says so
+and how to fix it.
 
 ## Goal
 
 A desktop window for doing what you now do with `daemon board ...` and `sqlite3`. You see boards live,
 talk to the lead, watch agents work, and read any member's diary, without a terminal.
 
-## Stack (planned)
+## Stack
 
 - **Tauri 2.** The Rust side only opens the window and has one command that reads the daemon's token
   file. No board logic lives in Rust.
@@ -21,23 +32,25 @@ talk to the lead, watch agents work, and read any member's diary, without a term
 - **Before the first build:** `sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev
   libayatana-appindicator3-dev pkg-config`
 
-## Screens (planned)
+## Screens
 
-| Screen | Shows | Daemon methods it uses (they exist today) |
+| Screen | Shows | Daemon methods it uses |
 |---|---|---|
-| Board list | Every board: id, title, folder, how many members are working | `board.list`, `daemon.status` |
-| New board | Folder picker, lead driver (daemon or Claude Code) and model picker, optional first message to the lead | `board.create` (`driver`) |
-| Board view: threads sidebar | `#main`, `#general`, topic threads | `board.get` |
-| Board view: feed | Posts live, with author, kind and who each post woke | `board.events`, `board.subscribe` → `board.event` |
-| Board view: composer | Write to a thread, choose who to wake (default: the lead in `#main`), attach `@file` | `board.post` |
-| Members panel | Each member: lead or worker, owner, driver (daemon or Claude Code), model, effort, working or waiting, cursor; its branch and folder when it has a worktree; an add button with a driver choice and an "own git worktree" switch; retire button | `board.get`, `member.add` (`driver`, `workspace`, `repo`), `member.retire` |
-| Member diary (trace) | One member's runs live: context, model replies, tool calls and results, messages delivered mid-run (`inbox`), model switches, compactions, cost per run | `trace.events`, `trace.subscribe` → `trace.event` |
+| Board list (**built**) | Every board: id, title, how many members are working; the open board's folder in the top bar | `board.list` (every 2 s) |
+| New board (**built**) | Folder (typed path; a folder picker is **planned**), title, lead driver (daemon, Claude Code or no lead), model, first message to the lead | `board.create` (`driver`) |
+| Board view: threads sidebar (**built**) | `#main`, `#general`, topic threads | `board.get` |
+| Board view: feed (**built**) | Posts live, with author, kind (when not chat) and who each post woke | `board.get`, then `board.subscribe` → `board.event` from its head |
+| Board view: composer (**built**) | Write to a thread (Ctrl+Enter sends), choose who to wake with chips (default: the lead in `#main`). `@path` in the text is attached by the daemon; a file picker is **planned** | `board.post` |
+| Members panel (**built**) | Each member: lead or worker, owner, driver (daemon or Claude Code), model, effort, working or waiting, cursor; its branch and folder when it has a worktree; an add button with a driver choice and an "own git worktree" switch; retire button | `board.get`, `member.add` (`driver`, `workspace`, `repo`), `member.retire` |
+| Member diary (**built**) | One member's runs live, in plain lines: runs started and finished, what it read, model replies, tool calls and results (click for the whole text), mid-run posts, model switches, summaries, and its total cost | `trace.subscribe` → `trace.event` from seq 0 |
 
 ## Rules the app keeps
 
 - **The app holds no truth.** It renders what the daemon sends. Closing the app never stops a run.
-- **Live views resume from the last seq they showed**, so a reconnect has no gaps or duplicates. The
-  daemon's `LogPump` already guarantees gapless delivery.
+- **Live views resume from the last seq they showed**, so a reconnect has no gaps or duplicates (the
+  self-test drops the socket and checks this). Members' working/waiting state is not an event, so the
+  open board is re-read every 2 s.
+- **Retiring takes two clicks** ("Retire", then "Sure?"), so a slip does not stop an agent.
 - **The token is read from disk at start**, never typed or stored by the app.
 
 ## Feature log
@@ -49,3 +62,4 @@ talk to the lead, watch agents work, and read any member's diary, without a term
 | 2026-12-06 | Phase F: members panel shows a worker's worktree branch; add-member gets a worktree switch |
 | 2026-12-06 | Phase G: the HTTP/WebSocket door the app talks to exists; a WebSocket client got live `board.event`s in the e2e |
 | 2026-12-06 | Phase H: members can be Claude Code (`driver`); the new-board and add-member forms get a driver choice |
+| 2026-12-06 | Phase I: the app is built (Tauri 2, `app/`): every screen above except the folder and file pickers; its self-test e2e passes 8 of 8 against the real daemon |
