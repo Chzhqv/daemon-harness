@@ -161,7 +161,8 @@ describe("a Claude Code member", () => {
     expect(settles(b, "w1")).toEqual(["done"]);
     expect(b.posts({}).find((p) => p.author === "w1")).toMatchObject({ body: "hello from claude" });
     const [r] = await runs();
-    expect(r!.args).toEqual(expect.arrayContaining(["--model", "sonnet", "--permission-mode", "acceptEdits"]));
+    expect(r!.args).toEqual(expect.arrayContaining(["--model", "sonnet", "--permission-mode", "bypassPermissions"])); // the default: nobody is there to approve
+    expect(r!.args[r!.args.indexOf("--append-system-prompt") + 1]).toMatch(/run without asking anyone/);
     expect(r!.args[r!.args.indexOf("--append-system-prompt") + 1]).toMatch(/You are @w1[\s\S]*daemon-board <tool>/);
     expect(r!.input).toMatch(/please say hello/);
     expect(r!.input).toMatch(/\[environment\]/);

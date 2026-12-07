@@ -332,14 +332,20 @@ export function writeMcpConfig(file: string, bin: string, env: Readonly<Record<s
 }
 
 /** The part of a Claude Code member's system prompt that explains its board command. */
-export function claudeBoardHelp(desktop = false): string {
+export function claudeBoardHelp(desktop = false, checked = false): string {
   const lines = [
     "You are a member of a daemon board, and you run as Claude Code.",
     "Your board tools are the mcp__daemon__* tools: board_post {thread, body, wake: [handles]}, board_read {thread?, limit?}, board_sql {query}, member_spawn {handle, brief, model?, workspace?, desktop?}, member_retire {handle}, skill {name}. Call them directly; a long, multi-line body is fine.",
     "Only if those tools are missing, use the shell command `daemon-board <tool> '<json args>'` instead.",
     "Nobody reads your final reply: anything the board should know, post it with board_post, and wake whoever must act on it.",
-    "Shell commands: some are allowed without asking and the rest are refused, since nobody is there to approve them. So run one simple command per call from your working directory: no `cd other/dir && ...`, no `(...)` subshells, no `;` chains, and use relative paths like `.venv/bin/pytest`. Write files only inside your working directory (not /tmp). If a command is refused, do not retry variations of it: do without it, or ask on the board.",
   ];
+  if (checked) {
+    lines.push(
+      "Shell commands: some are allowed without asking and the rest are refused, since nobody is there to approve them. So run one simple command per call from your working directory: no `cd other/dir && ...`, no `(...)` subshells, no `;` chains, and use relative paths like `.venv/bin/pytest`. Write files only inside your working directory (not /tmp). If a command is refused, do not retry variations of it: do without it, or ask on the board.",
+    );
+  } else {
+    lines.push("Shell commands run without asking anyone, so take care: work inside your working directory, and ask on the board before deleting anything you did not create.");
+  }
   if (desktop) {
     lines.push(
       "Desktop tools, also mcp__daemon__* tools: desktop_screenshot {window?, monitor?, delay_ms?} (prints the PNG's path: open it with your Read tool to see it); desktop_windows {}; desktop_focus {window}; desktop_click {x, y, button?, double?}; desktop_scroll {x, y, direction, amount?}; desktop_type {text}; desktop_key {keys}; desktop_open {target, args?}.",

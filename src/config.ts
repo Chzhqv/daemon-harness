@@ -44,16 +44,22 @@ export interface DesktopConfig {
 export interface ClaudeDriverConfig {
   /** The program; default "claude". */
   command?: string;
-  /** Passed as --permission-mode; default "acceptEdits". */
+  /** Passed as --permission-mode; default CLAUDE_DEFAULT_PERMISSION_MODE. */
   permissionMode?: string;
   /** Passed as --allowedTools (with CLAUDE_ALWAYS_ALLOWED_TOOLS added); default CLAUDE_DEFAULT_ALLOWED_TOOLS. */
   allowedTools?: string[];
 }
 
 /**
- * What a Claude Code member may do without asking, by default: read and edit files, and run its
- * board command. Any other shell command is refused unless the config allows it (for example
- * `allowed_tools = ["Bash"]`, or `permission_mode = "bypassPermissions"`).
+ * How a Claude Code member is asked for permission, by default: never. Nobody is there to approve a
+ * prompt, so it runs any command, like a daemon member's `shell`. Set
+ * `permission_mode = "acceptEdits"` to limit its shell commands to `allowed_tools`.
+ */
+export const CLAUDE_DEFAULT_PERMISSION_MODE = "bypassPermissions";
+
+/**
+ * What a Claude Code member may do without asking in a mode that checks: read and edit files, run its
+ * board command and curl. Any other shell command is refused unless the config allows it.
  */
 export const CLAUDE_DEFAULT_ALLOWED_TOOLS: readonly string[] = ["Read", "Edit", "Write", "Glob", "Grep", "Bash(daemon-board:*)", "Bash(curl:*)"];
 

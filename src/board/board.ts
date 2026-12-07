@@ -10,7 +10,7 @@
  */
 import { rmSync } from "node:fs";
 import { join, resolve as resolvePath } from "node:path";
-import { claudeAllowedTools, EFFORTS, type ClaudeDriverConfig, type ResolvedModel } from "../config.js";
+import { CLAUDE_DEFAULT_PERMISSION_MODE, claudeAllowedTools, EFFORTS, type ClaudeDriverConfig, type ResolvedModel } from "../config.js";
 import { CLAUDE_SESSION_KIND, claudeBoardHelp, runClaude, writeMcpConfig, type ClaudeRunResult } from "./drivers/claude.js";
 import { runLoop, type RunLog, type RunResult } from "../agent/loop.js";
 import { COMPACTED_PREFIX, INTERRUPTED_TEXT } from "../agent/context.js";
@@ -483,14 +483,14 @@ export class BoardRuntime {
     const once = (resume: string | undefined, input: string): Promise<ClaudeRunResult> =>
       runClaude({
         command: cfg.command ?? "claude",
-        permissionMode: cfg.permissionMode ?? "acceptEdits",
+        permissionMode: cfg.permissionMode ?? CLAUDE_DEFAULT_PERMISSION_MODE,
         allowedTools: claudeAllowedTools(cfg),
         cwd: m.cwd,
         env: { ...env, ...(bin !== null ? { PATH: `${bin}:${process.env["PATH"] ?? ""}` } : {}) },
         ...(alias !== "default" ? { model: alias } : {}),
         ...(resume !== undefined ? { sessionId: resume, sessionCostMicros: sessionCost } : {}),
         ...(mcpConfig !== undefined ? { mcpConfig } : {}),
-        systemPrompt: `${memberPrompt(this.fold, handle)}\n\n${claudeBoardHelp(m.options["desktop"] === true)}`,
+        systemPrompt: `${memberPrompt(this.fold, handle)}\n\n${claudeBoardHelp(m.options["desktop"] === true, (cfg.permissionMode ?? CLAUDE_DEFAULT_PERMISSION_MODE) !== "bypassPermissions")}`,
         input,
         processGroupsDir: this.#deps.paths.processGroupsDir,
         signal,
