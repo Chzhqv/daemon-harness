@@ -493,6 +493,7 @@ export class BoardRuntime {
         systemPrompt: `${memberPrompt(this.fold, handle)}\n\n${claudeBoardHelp(m.options["desktop"] === true, (cfg.permissionMode ?? CLAUDE_DEFAULT_PERMISSION_MODE) !== "bypassPermissions")}`,
         input,
         processGroupsDir: this.#deps.paths.processGroupsDir,
+        ...(cfg.resultGraceMs !== undefined ? { resultGraceMs: cfg.resultGraceMs } : {}),
         signal,
         sink: {
           session: (id) => append({ type: "context", kind: CLAUDE_SESSION_KIND, text: id }),

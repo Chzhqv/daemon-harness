@@ -13,18 +13,35 @@
  * - Claude Code reports the whole session's cost when a run ends; the run's own cost is that total less
  *   the total the run started from, and the total is kept in the usage as `session_cost_usd_micros`.
  * - A run stopped by Claude Code's usage limit is marked `limited`, so the board holds the member.
- * - The process runs in its own process group, recorded like a shell command's, so a stop kills all of
- *   it and a crash's leftovers are killed at the next start.
+ * - The process runs in its own process group, recorded like a shell command's. Claude Code gives
+ *   each shell a group of its own, so the driver also looks below it every second and adds what it
+ *   finds (pid and start time) to the record. However a run ends (its result, a stop, a crash of
+ *   Claude Code), everything under it is stopped: SIGTERM, then SIGKILL after a grace. Every process
+ *   of the run also carries a tag in its environment, so one that left the tree before it was seen
+ *   (`setsid nohup ... &`) is still found. After a crash of the daemon, the next start's sweep stops
+ *   what the record names, the tag included.
+ * - Claude Code stays up while a background command of its runs, such as a server. So a run does not
+ *   wait for it: if no new turn starts within a grace period after a `result`, the driver ends
+ *   Claude Code and everything under it, and the run settles by that result.
  */
 import { spawn, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
-import { processStartTime } from "../../agent/tools/shell.js";
+import { DEFAULT_SOURCE, descendants, processStartTime, processTable, RUN_TAG_VAR, recordText, stopTree, type TreeMember } from "../../agent/tools/processes.js";
 import { emptyUsage, nativeToolCall, type Content, type SettleReason, type Stop, type Usage } from "../../proto/events.js";
 
 export const CLAUDE_SESSION_KIND = "claude_session";
 const KILL_GRACE_MS = 2000;
+/** How long Claude Code may stay up after a result, with no new turn, before the run ends it. */
+const RESULT_GRACE_MS = 10_000;
+/** After it exits: how long something still holding its output may delay the end of the run. */
+const CLOSE_WAIT_MS = 500;
+/** How often the processes below Claude Code are looked up and recorded. */
+const TRACK_MS = 1000;
+/** Each line Claude Code prints (a tool started, say) looks again, but not more often than this. */
+const TRACK_GAP_MS = DEFAULT_SOURCE === "proc" ? 100 : 250;
 const STDERR_KEEP = 4000;
 
 export interface ClaudeTraceSink {
@@ -50,6 +67,8 @@ export interface ClaudeRunOptions {
   systemPrompt: string;
   input: string;
   processGroupsDir: string;
+  /** Overrides RESULT_GRACE_MS. */
+  resultGraceMs?: number;
   signal: AbortSignal;
   sink: ClaudeTraceSink;
 }
@@ -131,14 +150,6 @@ function resultText(content: unknown): string {
   return content === undefined || content === null ? "" : JSON.stringify(content);
 }
 
-function killGroup(pgid: number, signal: NodeJS.Signals): void {
-  try {
-    process.kill(-pgid, signal);
-  } catch {
-    // already gone
-  }
-}
-
 /** Runs one `claude -p` to its end. Never rejects. */
 export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
   return new Promise((resolve) => {
@@ -146,13 +157,14 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
       resolve({ reason: "interrupted" });
       return;
     }
+    const tag = randomBytes(8).toString("hex"); // inherited by everything the run starts
     let child: ChildProcess;
     try {
       child = spawn(o.command, claudeArgs(o), {
         cwd: o.cwd,
         detached: true, // its own process group
         stdio: ["pipe", "pipe", "pipe"],
-        env: { ...process.env, ...o.env },
+        env: { ...process.env, ...o.env, [RUN_TAG_VAR]: tag },
       });
     } catch (err) {
       resolve({ reason: "error", error: `cannot start ${o.command}: ${err instanceof Error ? err.message : String(err)}` });
@@ -163,7 +175,15 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
     let finished = false;
     let result: { isError: boolean; text: string; costMicros: number } | null = null;
     let stderr = "";
-    let killTimer: NodeJS.Timeout | undefined;
+    let resultTimer: NodeJS.Timeout | undefined;
+    let closeTimer: NodeJS.Timeout | undefined;
+    let trackTimer: NodeJS.Timeout | undefined;
+    const known = new Map<number, TreeMember>(); // seen below Claude Code, by pid
+    let ending: Promise<unknown> | null = null;
+    let countedMicros = 0; // of this run's cost, what its messages already carry
+    let lastModel = "claude/unknown";
+    let trackedAt = 0;
+    let trackSoon: NodeJS.Timeout | undefined;
     let recordPath: string | null = null;
     // An assistant message is held until the next event, so the run's cost can be added to the last one.
     let pending: { id: string; model: string; content: Content[]; usage: Usage; stop: Stop } | null = null;
@@ -176,30 +196,62 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
       o.sink.assistant(message);
     };
 
+    /** Stops Claude Code and everything below it, once; later calls get the same promise. */
+    const endTree = (): Promise<unknown> => {
+      if (ending === null) {
+        clearInterval(trackTimer);
+        clearTimeout(trackSoon);
+        ending = stopTree(child.pid, [...known.values()], KILL_GRACE_MS, DEFAULT_SOURCE, tag);
+      }
+      return ending;
+    };
+
     const finish = (r: ClaudeRunResult): void => {
       if (finished) return;
       finished = true;
-      clearTimeout(killTimer);
+      clearTimeout(resultTimer);
+      clearTimeout(closeTimer);
+      clearInterval(trackTimer);
       o.signal.removeEventListener("abort", onAbort);
-      if (child.pid !== undefined) killGroup(child.pid, "SIGKILL"); // nothing it started outlives it
-      if (recordPath !== null) {
-        try {
-          unlinkSync(recordPath);
-        } catch {
-          // gone already
+      // Nothing it started outlives the run: wait for the grace, then settle.
+      void endTree().then(() => {
+        if (recordPath !== null) {
+          try {
+            unlinkSync(recordPath);
+          } catch {
+            // gone already
+          }
         }
-      }
-      resolve({ ...r, ...(sessionId !== undefined ? { sessionId } : {}) });
+        resolve({ ...r, ...(sessionId !== undefined ? { sessionId } : {}) });
+      });
     };
 
     const onAbort = (): void => {
-      if (child.pid === undefined) return;
-      killGroup(child.pid, "SIGTERM");
-      killTimer ??= setTimeout(() => {
-        if (child.pid !== undefined) killGroup(child.pid, "SIGKILL");
-      }, KILL_GRACE_MS);
+      void endTree();
     };
     o.signal.addEventListener("abort", onAbort, { once: true });
+
+    /** Remembers what runs below Claude Code now, and rewrites the record when that grows. */
+    const track = (): void => {
+      if (child.pid === undefined || ending !== null) return;
+      trackedAt = Date.now();
+      const table = processTable();
+      const alive = new Map(table.map((p) => [p.pid, p.start]));
+      for (const [pid, m] of known) if (alive.get(pid) !== m.start) known.delete(pid); // ended
+      let grew = false;
+      for (const d of descendants(child.pid, table)) {
+        if (known.get(d.pid)?.start === d.start) continue;
+        known.set(d.pid, d);
+        grew = true;
+      }
+      if (grew && recordPath !== null) {
+        try {
+          writeFileSync(recordPath, recordText(child.pid, known.values(), tag));
+        } catch {
+          // the run still works; only a crash's cleanup would miss these
+        }
+      }
+    };
 
     child.on("error", (err) => finish({ reason: "error", error: `cannot start ${o.command}: ${err.message}` }));
 
@@ -210,11 +262,12 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
         if (start !== null) {
           mkdirSync(o.processGroupsDir, { recursive: true, mode: 0o700 });
           recordPath = join(o.processGroupsDir, `${pid}-${start}`);
-          writeFileSync(recordPath, `${pid}\n`);
+          writeFileSync(recordPath, recordText(pid, [], tag));
         }
       } catch {
         recordPath = null; // the run still works; only a crash's cleanup would miss it
       }
+      trackTimer = setInterval(track, TRACK_MS);
     }
 
     child.stderr?.on("data", (chunk: Buffer) => {
@@ -232,6 +285,17 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
         return; // not ours to read
       }
       if (!isRecord(m)) return;
+      // Throttled, with a look at the end of the gap, so a line right after another is not missed.
+      const wait = trackedAt + TRACK_GAP_MS - Date.now();
+      if (wait <= 0) track();
+      else trackSoon ??= setTimeout(() => {
+        trackSoon = undefined;
+        track();
+      }, wait);
+      // A new turn after a result (a background command ended, say): wait for that turn's result.
+      if (m["type"] === "assistant" || m["type"] === "user" || (m["type"] === "system" && m["subtype"] === "init")) {
+        clearTimeout(resultTimer);
+      }
       if (typeof m["session_id"] === "string" && m["session_id"] !== sessionId) {
         sessionId = m["session_id"];
         o.sink.session(sessionId);
@@ -242,7 +306,8 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
           if (m["parent_tool_use_id"]) return; // a subagent's inner step: its result arrives as a tool_result
           const id = typeof msg["id"] === "string" ? msg["id"] : `m${Date.now()}`;
           if (pending !== null && pending.id !== id) flush();
-          pending ??= { id, model: `claude/${String(msg["model"] ?? "unknown")}`, content: [], usage: emptyUsage(), stop: "end_turn" };
+          lastModel = `claude/${String(msg["model"] ?? "unknown")}`;
+          pending ??= { id, model: lastModel, content: [], usage: emptyUsage(), stop: "end_turn" };
           for (const c of Array.isArray(msg["content"]) ? msg["content"] : []) {
             if (!isRecord(c)) continue;
             if (c["type"] === "text" && typeof c["text"] === "string") pending.content.push({ type: "text", text: c["text"] });
@@ -273,17 +338,34 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
           const total = Math.round((typeof m["total_cost_usd"] === "number" ? m["total_cost_usd"] : 0) * 1_000_000);
           const resumed = o.sessionId !== undefined && sessionId === o.sessionId;
           const costMicros = resumed ? Math.max(0, total - (o.sessionCostMicros ?? 0)) : total;
+          // A run can have several results, each reporting all it has cost so far.
+          const added = Math.max(0, costMicros - countedMicros);
+          countedMicros = Math.max(countedMicros, costMicros);
           if (pending !== null) {
-            pending.usage.cost_usd_micros += costMicros;
+            pending.usage.cost_usd_micros += added;
             pending.usage["session_cost_usd_micros"] = total;
+          } else if (added > 0) {
+            // A turn with no message of its own to carry its cost: record the cost alone.
+            o.sink.assistant({ model: lastModel, content: [], usage: { ...emptyUsage(), cost_usd_micros: added, session_cost_usd_micros: total }, stop: "end_turn" });
           }
           flush();
+          track(); // Claude Code may exit soon: see what it leaves while it is still the parent
           result = { isError: m["is_error"] === true, text: typeof m["result"] === "string" ? m["result"] : String(m["subtype"] ?? ""), costMicros };
+          clearTimeout(resultTimer);
+          resultTimer = setTimeout(() => void endTree(), o.resultGraceMs ?? RESULT_GRACE_MS);
           return;
         }
         default:
           return;
       }
+    });
+
+    child.on("exit", () => {
+      // A leftover may hold the pipes open, so 'close' would never come.
+      closeTimer = setTimeout(() => {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      }, CLOSE_WAIT_MS);
     });
 
     child.on("close", (code) => {
@@ -338,6 +420,7 @@ export function claudeBoardHelp(desktop = false, checked = false): string {
     "Your board tools are the mcp__daemon__* tools: board_post {thread, body, wake: [handles]}, board_read {thread?, limit?}, board_sql {query}, member_spawn {handle, brief, model?, workspace?, desktop?}, member_retire {handle}, skill {name}. Call them directly; a long, multi-line body is fine.",
     "Only if those tools are missing, use the shell command `daemon-board <tool> '<json args>'` instead.",
     "Nobody reads your final reply: anything the board should know, post it with board_post, and wake whoever must act on it.",
+    "Your run ends with your final reply, and anything you left running (a server, a background command) is stopped soon after. So wait for the commands you need before you reply, and never say a server of yours is still running.",
   ];
   if (checked) {
     lines.push(

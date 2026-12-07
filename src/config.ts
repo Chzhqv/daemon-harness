@@ -48,6 +48,8 @@ export interface ClaudeDriverConfig {
   permissionMode?: string;
   /** Passed as --allowedTools (with CLAUDE_ALWAYS_ALLOWED_TOOLS added); default CLAUDE_DEFAULT_ALLOWED_TOOLS. */
   allowedTools?: string[];
+  /** How long Claude Code may stay up after its result; the driver's default when unset. Not in the file: tests set it. */
+  resultGraceMs?: number;
 }
 
 /**
