@@ -52,6 +52,14 @@ export interface ClaudeDriverConfig {
   allowedTools?: string[];
   /** `worker_model`: a Claude Code worker's model when none is named; default CLAUDE_DEFAULT_WORKER_MODEL. */
   workerModel?: string;
+  /** `lead_model`: a Claude Code lead's model when none is named; unset: Claude Code's own default. */
+  leadModel?: string;
+  /** `effort`: a Claude Code lead's effort when none is named (--effort); unset: Claude Code's own. */
+  effort?: ClaudeEffort;
+  /** `worker_effort`: the same for a Claude Code worker. */
+  workerEffort?: ClaudeEffort;
+  /** `[drivers.claude.deny_daemon_files]`: whether a lead, and a worker, get the deny rules for the daemon's own files. Both on unless set. */
+  denyDaemonFiles?: { lead?: boolean; worker?: boolean };
   /** How long Claude Code may stay up after its result; the driver's default when unset. Not in the file: tests set it. */
   resultGraceMs?: number;
 }
@@ -95,14 +103,21 @@ export const CLAUDE_MODEL_ALIASES: readonly string[] = ["haiku", "sonnet", "opus
  */
 export function claudeDeniedTools(paths: Pick<StatePaths, "home" | "stateDir">): string[] {
   const config = `${paths.home}/.daemon`;
-  const state = paths.stateDir.split("/").pop() ?? "";
   const files = [`/${config}/**`, `/${paths.stateDir}/token`, `/${paths.stateDir}/daemon.db*`, `/${paths.stateDir}/mcp/**`];
+  // A command is matched as text, so the folder is named as this daemon's own resolved path, and as
+  // the two ways a shell writes the same home. A `.daemon` folder anywhere else is not caught.
+  const folders = [config, "~/.daemon", "$HOME/.daemon"];
   return [
     ...files.flatMap((f) => [`Read(${f})`, `Edit(${f})`]),
-    "Bash(*/.daemon*)",
-    ...["token", "daemon.db", "mcp/"].map((f) => `Bash(*${state}/${f}*)`),
+    // The folder itself (at the end of the command, or before a space) and anything inside it.
+    ...folders.flatMap((d) => [`Bash(*${d}/*)`, `Bash(*${d} *)`, `Bash(*${d})`]),
+    ...["token", "daemon.db", "mcp/"].map((f) => `Bash(*${paths.stateDir}/${f}*)`),
   ];
 }
+
+/** The effort levels Claude Code's --effort takes. */
+export const CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+export type ClaudeEffort = (typeof CLAUDE_EFFORTS)[number];
 
 export const CLAUDE_PERMISSION_MODES = ["default", "acceptEdits", "plan", "bypassPermissions"] as const;
 
@@ -160,6 +175,10 @@ const FileSchema = z.object({
           permission_mode: z.enum(CLAUDE_PERMISSION_MODES).optional(),
           allowed_tools: z.array(z.string().min(1)).optional(),
           worker_model: z.string().min(1).optional(),
+          lead_model: z.string().min(1).optional(),
+          effort: z.enum(["low", "medium", "high", "xhigh", "max"]).optional(),
+          worker_effort: z.enum(["low", "medium", "high", "xhigh", "max"]).optional(),
+          deny_daemon_files: z.object({ lead: z.boolean().optional(), worker: z.boolean().optional() }).optional(),
         })
         .optional(),
     })
@@ -218,6 +237,17 @@ export function loadConfig(paths: StatePaths): Config {
       ...(claude.permission_mode !== undefined ? { permissionMode: claude.permission_mode } : {}),
       ...(claude.allowed_tools !== undefined ? { allowedTools: claude.allowed_tools } : {}),
       ...(claude.worker_model !== undefined ? { workerModel: claude.worker_model } : {}),
+      ...(claude.lead_model !== undefined ? { leadModel: claude.lead_model } : {}),
+      ...(claude.effort !== undefined ? { effort: claude.effort } : {}),
+      ...(claude.worker_effort !== undefined ? { workerEffort: claude.worker_effort } : {}),
+      ...(claude.deny_daemon_files !== undefined
+        ? {
+            denyDaemonFiles: {
+              ...(claude.deny_daemon_files.lead !== undefined ? { lead: claude.deny_daemon_files.lead } : {}),
+              ...(claude.deny_daemon_files.worker !== undefined ? { worker: claude.deny_daemon_files.worker } : {}),
+            },
+          }
+        : {}),
     };
   }
   for (const [id, effort] of Object.entries(result.data.model_effort ?? {})) config.modelEffort?.set(id, effort);

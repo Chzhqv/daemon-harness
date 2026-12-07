@@ -102,10 +102,59 @@ worker_model = "haiku"
     expect(rules).toContain("Edit(//home/u/.daemon/**)");
     expect(rules).toContain("Read(//home/u/.local/state/daemon-harness/token)");
     expect(rules).toContain("Edit(//home/u/.local/state/daemon-harness/daemon.db*)");
-    expect(rules).toContain("Bash(*/.daemon*)");
-    expect(rules).toContain("Bash(*daemon-harness/token*)");
+    expect(rules).toContain("Bash(*/home/u/.daemon/*)");
+    expect(rules).toContain("Bash(*/home/u/.local/state/daemon-harness/token*)");
     // Worktrees and the board command live in the state folder too: nothing denies the folder itself.
     expect(rules.some((r) => /daemon-harness\/(\*\*|worktrees|bin)/.test(r))).toBe(false);
+  });
+
+  it("refuses a command on the daemon's real config folder, and allows one on a .daemon folder elsewhere", () => {
+    const rules = claudeDeniedTools({ home: "/home/u", stateDir: "/home/u/.local/state/daemon-harness" });
+    // Claude Code matches a Bash rule against the command's text, `*` standing for any characters
+    // (checked against the installed Claude Code with these same commands).
+    const denied = (command: string): boolean =>
+      rules
+        .filter((r) => r.startsWith("Bash("))
+        .some((r) => new RegExp(`^${r.slice(5, -1).split("*").map((p) => p.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join("[\\s\\S]*")}$`).test(command));
+    for (const refused of [
+      "cat /home/u/.daemon/config.toml",
+      "ls /home/u/.daemon",
+      "ls -la /home/u/.daemon | head",
+      "cat ~/.daemon/config.toml",
+      'grep key "$HOME/.daemon/config.toml"',
+      "sqlite3 /home/u/.local/state/daemon-harness/daemon.db .dump",
+      "cat /home/u/.local/state/daemon-harness/token",
+    ]) {
+      expect(denied(refused), refused).toBe(true);
+    }
+    for (const allowed of [
+      "cat /tmp/scratch/home/.daemon/config.toml", // a scratch daemon's home, as the baseline and the tests use
+      "ls /tmp/x/.daemon",
+      "cat /home/u/.daemonrc",
+      "cat /srv/other/daemon-harness/token", // another folder that only shares the state folder's name
+      "git -C /home/u/.local/state/daemon-harness/worktrees/b1/w1 status",
+      "daemon-board board_read",
+    ]) {
+      expect(denied(allowed), allowed).toBe(false);
+    }
+  });
+
+  it("reads lead_model, effort, worker_effort and the per-role deny switch, and refuses an unknown effort", async () => {
+    await writeConfig(`
+[drivers.claude]
+lead_model = "opus"
+effort = "high"
+worker_effort = "low"
+
+[drivers.claude.deny_daemon_files]
+lead = false
+`);
+    expect(loadConfig(paths).claude).toEqual({ leadModel: "opus", effort: "high", workerEffort: "low", denyDaemonFiles: { lead: false } });
+    await writeConfig(`
+[drivers.claude]
+effort = "minimal"
+`);
+    expect(() => loadConfig(paths)).toThrow(/drivers.claude.effort is not valid/);
   });
 
   it("reads default_driver, and refuses an unknown one", async () => {
