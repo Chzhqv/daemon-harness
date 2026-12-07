@@ -5,5 +5,7 @@ export default defineConfig({
     include: ["src/**/*.test.ts", "test/unit/**/*.test.ts", "app/src/**/*.test.ts"],
     exclude: ["test/acceptance/**", "node_modules/**", "dist/**"],
     testTimeout: 20000,
+    globalSetup: ["test/setup/node-version.ts"],
+    setupFiles: ["test/setup/leak-guard.ts"],
   },
 });
