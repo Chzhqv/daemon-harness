@@ -40,6 +40,7 @@ describe("statePaths", () => {
       home,
       stateDir: join(home, ".local", "state", "daemon-harness"),
       socket: join(home, ".local", "state", "daemon-harness", "daemon.sock"),
+      memberSocket: join(home, ".local", "state", "daemon-harness", "member.sock"),
       log: join(home, ".local", "state", "daemon-harness", "daemon.log"),
       threadsDir: join(home, ".local", "state", "daemon-harness", "threads"),
       db: join(home, ".local", "state", "daemon-harness", "daemon.db"),
