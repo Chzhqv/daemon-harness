@@ -11,6 +11,10 @@ import { notify } from "../proto/rpc.js";
 import { listenUnix, type UnixServer } from "../rpc/unix.js";
 import { serveConnection, type Connection } from "../rpc/server.js";
 import { buildString, VERSION } from "../version.js";
+import { join } from "node:path";
+import { loadConfig } from "../config.js";
+import { openHttpDoor, type HttpDoor } from "./http.js";
+import { MemberTokens, OWNER_TOKEN_FILE, ownerToken } from "./tokens.js";
 import { DaemonHandler, type DaemonControl } from "./handler.js";
 import { acquireDaemonLock, type DaemonLock } from "./lock.js";
 import { sweepOrphans } from "./orphans.js";
@@ -95,6 +99,7 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
   let registry: ThreadRegistry | null = null;
   let boardStore: BoardStore | null = null;
   let hub: BoardHub | null = null;
+  let door: HttpDoor | null = null;
   const live = new Map<Socket, Connection>();
   let onNoConnections: (() => void) | null = null;
 
@@ -116,6 +121,15 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
         await listener?.close();
       } catch (err) {
         log(`closing the listener failed: ${describe(err)}`);
+      }
+
+      if (door !== null) {
+        if (hub !== null) hub.memberAccess = null;
+        try {
+          await door.close(reason);
+        } catch (err) {
+          log(`closing the http door failed: ${describe(err)}`);
+        }
       }
 
       for (const connection of live.values()) {
@@ -269,7 +283,7 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
       const control: DaemonControl = {
         info: { version: VERSION, build: buildString(), pid: process.pid, started_ms: Date.now() },
         get connections(): number {
-          return live.size;
+          return live.size + (door?.connections ?? 0);
         },
         get stopping(): boolean {
           return stopping;
@@ -298,6 +312,26 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
         if (socket.closed) gone();
       });
       log(`listening on ${paths.socket}`);
+      // The network door, when the config asks for one. A bad address is logged; the socket still works.
+      let address: string | undefined;
+      try {
+        address = loadConfig(paths).serverHttp;
+      } catch (err) {
+        log(`config: ${describe(err)}; no http door`);
+      }
+      if (address !== undefined && !stopping) {
+        try {
+          const memberTokens = new MemberTokens();
+          door = await openHttpDoor({ address, handler, ownerToken: ownerToken(paths.stateDir), memberTokens, log });
+          if (hub !== null) {
+            const url = door.url;
+            hub.memberAccess = { url, mint: (board, handle) => memberTokens.mint(board, handle) };
+          }
+          log(`http door open on ${door.url} (token in ${join(paths.stateDir, OWNER_TOKEN_FILE)})`);
+        } catch (err) {
+          log(`http door on ${address} failed: ${describe(err)}`);
+        }
+      }
       // Members whose runs a crash or stop cut short are woken again now.
       hub?.startAll();
     }
