@@ -89,6 +89,17 @@ permission_mode = "yolo"
     expect(() => loadConfig(paths)).toThrow(/default_driver is not valid/);
   });
 
+  it("reads [desktop], off unless enabled", async () => {
+    await writeConfig(`default_model = "x/y"`);
+    expect(loadConfig(paths).desktop).toBeUndefined();
+    await writeConfig(`[desktop]\ndisplay = ":1"`);
+    expect(loadConfig(paths).desktop).toEqual({ enabled: false, display: ":1" });
+    await writeConfig(`[desktop]\nenabled = true`);
+    expect(loadConfig(paths).desktop).toEqual({ enabled: true });
+    await writeConfig(`[desktop]\nenabled = "yes"`);
+    expect(() => loadConfig(paths)).toThrow(/desktop.enabled is not valid/);
+  });
+
   it("returns an empty config for an empty file", async () => {
     await writeConfig("");
     const config = loadConfig(paths);

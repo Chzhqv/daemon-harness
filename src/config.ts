@@ -30,6 +30,15 @@ export interface Config {
   claude?: ClaudeDriverConfig;
   /** `default_driver`: what runs a member when none is named ("daemon" when unset). */
   defaultDriver?: "daemon" | "claude";
+  /** `[desktop]`: whether members given the desktop may use this computer's screen. */
+  desktop?: DesktopConfig;
+}
+
+export interface DesktopConfig {
+  /** Off unless set: a member with the desktop can see the screen and use the mouse and keyboard. */
+  enabled: boolean;
+  /** The X display, e.g. ":0"; default the daemon's own DISPLAY. */
+  display?: string;
 }
 
 export interface ClaudeDriverConfig {
@@ -93,6 +102,7 @@ const FileSchema = z.object({
   providers: z.record(z.string(), ProviderSchema).optional(),
   server: z.object({ http: z.string().min(1).optional() }).optional(),
   default_driver: z.enum(["daemon", "claude"]).optional(),
+  desktop: z.object({ enabled: z.boolean().default(false), display: z.string().min(1).optional() }).optional(),
   drivers: z
     .object({
       claude: z
@@ -148,6 +158,8 @@ export function loadConfig(paths: StatePaths): Config {
   if (result.data.fallback_model !== undefined) config.fallbackModel = result.data.fallback_model;
   if (result.data.server?.http !== undefined) config.serverHttp = result.data.server.http;
   if (result.data.default_driver !== undefined) config.defaultDriver = result.data.default_driver;
+  const desktop = result.data.desktop;
+  if (desktop !== undefined) config.desktop = { enabled: desktop.enabled, ...(desktop.display !== undefined ? { display: desktop.display } : {}) };
   const claude = result.data.drivers?.claude;
   if (claude !== undefined) {
     config.claude = {
