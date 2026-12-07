@@ -113,6 +113,35 @@ When the board's directory is a git repository, a worker can get its own checkou
   are kept and a `[worktree]` post says where; the next retire or daemon start tries again.
 - `--repo <dir>` (tool: `repo`) picks a repository inside the board's directory.
 
+### Workers that use the desktop
+
+A worker can be given this computer's screen, mouse and keyboard: it takes screenshots, looks at
+them, clicks, types, presses keys and opens apps or web pages. It is off until you turn it on:
+
+```toml
+[desktop]
+enabled = true
+# display = ":0"     # default: the daemon's own DISPLAY
+```
+
+It needs an X11 session (GNOME on Xorg, not Wayland) with `xdotool`, `wmctrl` and ImageMagick
+(`sudo apt install xdotool wmctrl imagemagick`).
+
+- **Who gets it:** a worker run by Claude Code (`--driver claude`), given by the lead
+  (`member_spawn` with `desktop: true`) or by you (`daemon member add b1 eyes --driver claude
+  --model sonnet --desktop`, or the app's "may use the desktop" box). A lead never uses it itself,
+  and a worker cannot give it to its helpers.
+- **One at a time:** the first desktop action of a run takes the desktop; the run's end gives it
+  back. Anyone else asking meanwhile is told who has it.
+- **Tools:** `desktop_screenshot` (the main monitor, one monitor, or one window), `desktop_windows`,
+  `desktop_focus`, `desktop_click`, `desktop_scroll`, `desktop_type`, `desktop_key`, `desktop_open`.
+  Screenshots are scaled to 1280 px and saved in `~/.local/state/daemon-harness/screens/`. Click
+  coordinates are pixels of the member's latest screenshot.
+- **The lead is told** to check things without a screen first (tests, scripts, curl) and to spawn a
+  desktop worker only when the real screen is needed, with one focused task.
+- The member is told to ask on the board before anything that sends, buys, deletes or needs a
+  password. That is an instruction, not a sandbox: it is your real desktop.
+
 ## Commands
 
 Always put the pinned Node first: `export PATH=$PWD/.tools/node/bin:$PATH` (Node 26, see `.nvmrc`).

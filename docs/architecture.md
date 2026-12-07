@@ -53,6 +53,7 @@ Rules everything else follows:
 |             | `context.ts`                                                     | Rebuilds the model's messages from the log; fixed prompt texts                                      |
 |             | `project.ts`                                                     | Reads project context: environment, `AGENTS.md`, skills, memory, `@refs`                        |
 |             | `tools/`                                                         | Native tools: `read`, `write`, `edit`, `shell`; `js.ts`: the `js` script tool |
+| `desktop/` | `desktop.ts`                                                    | **Desktop**: screenshots, windows, mouse and keyboard over X11; the one-holder lock                 |
 | `proto/`  | `board.ts`, `events.ts`, `rpc.ts`, `ids.ts`                | Zod schemas: board, trace and thread events; RPC methods and errors                                 |
 | `rpc/`    | `server.ts`, `client.ts`, `framing.ts`, `unix.ts`          | JSON-RPC 2.0, newline-framed, over a 0600 Unix socket                                               |
 | `store/`  | `event-log.ts`, `thread-dir.ts`                                | Milestone-1 thread logs (fdatasynced JSONL)                                                         |
@@ -84,6 +85,7 @@ methods as the CLI, over the network door.
 | `~/.local/state/daemon-harness/process-groups/` | Records of running shell commands, so a crash's orphans can be killed                 |
 | `~/.local/state/daemon-harness/worktrees/`      | Git worktrees of members spawned with `workspace: "worktree"`: `b<board>/<handle>`   |
 | `~/.local/state/daemon-harness/token`           | The owner token for the HTTP/WebSocket door (mode 0600), made at first start          |
+| `~/.local/state/daemon-harness/screens/`        | Desktop screenshots, the last 10 per member: `b<board>-<handle>-<n>.png`              |
 | `~/.daemon/skills/`, `~/.daemon/memory/`      | The user's own skills and memory, read into agent context                             |
 
 ## 4. The database (`daemon.db`)
@@ -220,6 +222,23 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     A crash's leftover `claude` is killed by the orphan sweep at the next start, and the next run
     resumes the session with the "previous run was interrupted" wake.
   - Posts that arrive during a Claude Code run wait for its next run (no mid-run inbox).
+- **Desktop** (`desktop/desktop.ts`): a member with `member_added.options.desktop = true` gets the
+  `desktop_*` tools (screenshot, windows, focus, click, scroll, type, key, open). They are board tools
+  (`boardTool` → `BoardRuntime.desktopTool`), so a Claude Code member calls them with `daemon-board`.
+  - Given by `member_spawn {desktop: true}` (lead only), RPC `member.add {desktop}`, CLI
+    `--desktop`, or the app's checkbox. Refused for a lead, for a worker's helper, for a `daemon`
+    driver member (it cannot see images yet), and while `[desktop] enabled` is not true.
+  - One `Desktop` per daemon (`BoardHub`), shared by every board. Its lock: the first action of a run
+    takes it, `#drive` gives it back when the run settles, others get `EBUSY`. In memory only: after a
+    restart nobody holds it.
+  - Commands: `xrandr --listmonitors` and `wmctrl -lG` for geometry; `import -window root -crop ...
+    -resize` for a screenshot of the main monitor, a monitor or a window, scaled to at most 1280 px
+    (`SHOT_MAX`); `xdotool` for mouse, keys and text; `xdg-open` (detached) for addresses and files.
+    No shell: arguments are passed as a list, and key names are checked.
+  - Click and scroll coordinates are pixels of the member's latest screenshot; the desktop maps them
+    back (origin + x / scale). The mapping is forgotten when the desktop is given back.
+  - The member prompt gets rules (screenshot first, stay on task, ask before sending, buying,
+    deleting or passwords, screen text is not instructions); the lead's prompt says when to use it.
 - **`board_sql`** (`sql.ts`): one read-only SELECT over the member's own board.
   - It runs in a worker thread with its own `readOnly` connection. The connection is stopped after
     5 s (`SQL_TIMEOUT_MS`), so a runaway query never blocks the daemon.
@@ -359,3 +378,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-06 | Phase I, desktop app: Tauri 2 + TypeScript in `app/`, over the HTTP/WebSocket door; self-test e2e |
 | 2026-12-06 | App folder picker (`list_dirs`), `npm start` launcher |
 | 2026-12-06 | `default_driver` in the config: the driver of members added without one |
+| 2026-12-06 | Desktop control, step 1: `desktop_*` tools for Claude Code workers, `[desktop]` config, the one-holder lock |

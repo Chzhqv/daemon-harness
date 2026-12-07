@@ -42,7 +42,7 @@ talk to the lead, watch agents work, and read any member's diary, without a term
 | Board view: threads sidebar (**built**) | `#main`, `#general`, topic threads | `board.get` |
 | Board view: feed (**built**) | Posts live, with author, kind (when not chat) and who each post woke | `board.get`, then `board.subscribe` → `board.event` from its head |
 | Board view: composer (**built**) | Write to a thread (Ctrl+Enter sends), choose who to wake with chips (default: the lead in `#main`). `@path` in the text is attached by the daemon; a file picker is **planned** | `board.post` |
-| Members panel (**built**) | Each member: lead or worker, owner, driver (daemon or Claude Code), model, effort, working or waiting, cursor; its branch and folder when it has a worktree; an add button with a driver choice and an "own git worktree" switch; retire button | `board.get`, `member.add` (`driver`, `workspace`, `repo`), `member.retire` |
+| Members panel (**built**) | Each member: lead or worker, owner, driver (daemon or Claude Code), model, effort, working or waiting, cursor; its branch and folder when it has a worktree; an add button with a driver choice, an "own git worktree" switch and a "may use the desktop" switch; a "desktop" badge on members that have it; retire button | `board.get`, `member.add` (`driver`, `workspace`, `repo`, `desktop`), `member.retire` |
 | Member diary (**built**) | One member's runs live, in plain lines: runs started and finished, what it read, model replies, tool calls and results (click for the whole text), mid-run posts, model switches, summaries, and its total cost | `trace.subscribe` → `trace.event` from seq 0 |
 
 ## Rules the app keeps
@@ -66,3 +66,4 @@ talk to the lead, watch agents work, and read any member's diary, without a term
 | 2026-12-06 | Phase I: the app is built (Tauri 2, `app/`): every screen above except the file picker; its self-test e2e passes 8 of 8 against the real daemon |
 | 2026-12-06 | Folder picker in New board (**Browse…**), walked by the self-test (9 of 9 pass); `npm start` / `daemon-app` opens the app and starts the daemon if needed |
 | 2026-12-06 | Driver menus (New board, Add a worker) gain "Default driver", which follows `default_driver` |
+| 2026-12-06 | Members panel: "may use the desktop" switch and a "desktop" badge |
