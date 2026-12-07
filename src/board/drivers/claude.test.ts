@@ -13,6 +13,7 @@ import { startFakeModel, type FakeModel } from "../../../test/helpers/fake-model
 import { claudeDeniedTools, type ClaudeDriverConfig, type ResolvedModel } from "../../config.js";
 import { DaemonHandler, type DaemonControl } from "../../daemon/handler.js";
 import { openHttpDoor, type HttpDoor } from "../../daemon/http.js";
+import { openMemberApi, type MemberApi } from "../../daemon/member-api.js";
 import { ThreadRegistry } from "../../daemon/registry.js";
 import { MemberTokens, ownerToken } from "../../daemon/tokens.js";
 import { processStartTime } from "../../agent/tools/shell.js";
@@ -36,6 +37,7 @@ let fake: FakeModel;
 let store: BoardStore;
 let hub: BoardHub;
 let door: HttpDoor;
+let api: MemberApi;
 let work: string;
 let scenario: string;
 let log: string;
@@ -56,7 +58,7 @@ async function script(s: Record<string, unknown[][]>): Promise<void> {
   await writeFile(scenario, JSON.stringify(s));
 }
 
-async function runs(): Promise<{ member: string; args: string[]; input: string; cwd: string; hasToken: boolean; path0: string }[]> {
+async function runs(): Promise<{ member: string; args: string[]; input: string; cwd: string; hasToken: boolean; path0: string; env: string[]; tmp: string | null; strict: string | null }[]> {
   if (!existsSync(log)) return [];
   return (await readFile(log, "utf8"))
     .trim()
@@ -71,8 +73,7 @@ function curlPost(body: string, wake: string[] = []): string {
 
 /** A curl that calls one board tool as the run's member: what `daemon-board <name> '<json>'` does. */
 function curlTool(name: string, args: Record<string, unknown>): string {
-  const req = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "member.tool", params: { name, args } });
-  return `curl -s -H "Authorization: Bearer $DAEMON_TOKEN" -H "Content-Type: application/json" "$DAEMON_URL/rpc" -d '${req}'`;
+  return `curl -s --unix-socket "$DAEMON_MEMBER_SOCKET" -H "X-Daemon-Member-Token: $DAEMON_MEMBER_TOKEN" -H "Content-Type: application/json" "http://daemon/v1/tools/${name}" -d '${JSON.stringify(args)}'`;
 }
 
 /** A pretend X11: one monitor, one window, and screenshots that are written but empty. */
@@ -127,12 +128,15 @@ beforeEach(async () => {
   const tokens = new MemberTokens();
   door = await openHttpDoor({ address: "127.0.0.1:0", handler, ownerToken: ownerToken(paths.stateDir), memberTokens: tokens, log: () => {} });
   hub.memberAccess = { url: door.url, mint: (b, h) => tokens.mint(b, h) };
+  api = await openMemberApi({ socket: paths.memberSocket, board: (id) => hub.get(id), tokens, log: () => {} });
+  hub.memberSocket = { socket: api.socket, mint: (b, h) => tokens.mint(b, h) };
 });
 
 afterEach(async () => {
   await hub.interruptAll();
   hub.closeAll();
   await door.close(null);
+  await api.close();
   store.close();
   await fake.close();
   delete process.env["FAKE_CLAUDE_SCENARIO"];
@@ -178,7 +182,27 @@ describe("a Claude Code member", () => {
     const [r] = await runs();
     expect(r!.args).toEqual(expect.arrayContaining(["--model", "sonnet", "--permission-mode", "bypassPermissions"])); // the default: nobody is there to approve
     expect(r!.args[r!.args.indexOf("--append-system-prompt") + 1]).toMatch(/run without asking anyone/);
-    expect(r!.args[r!.args.indexOf("--append-system-prompt") + 1]).toMatch(/You are @w1[\s\S]*daemon-board <tool>/);
+    // The briefing names nobody (members with the same tools share it word for word); who the
+    // member is comes first in its first message.
+    const briefing = r!.args[r!.args.indexOf("--append-system-prompt") + 1]!;
+    expect(briefing).not.toMatch(/You are @w1|board b1/);
+    expect(briefing).not.toContain(work);
+    expect(briefing).toMatch(/- board_post \{thread, body, wake, kind\?[^}]*\}: /);
+    expect(briefing).toMatch(/Code Mode: call every tool, the board tools included, from inside a REPL script/);
+    expect(r!.input).toMatch(/^\[you\]\nYou are @w1, a worker on board b1\. Your working directory is .*\. You were started by the human/);
+    // The member plugin, Code Mode through --settings, and for a worker only the project's settings.
+    const plugin = r!.args[r!.args.indexOf("--plugin-dir") + 1]!;
+    expect(plugin).toBe(join(paths.stateDir, "plugins", "b1-w1"));
+    expect(JSON.parse(await readFile(join(plugin, "hooks", "hooks.json"), "utf8"))).toEqual({ modules: ["./register.tsx"] });
+    expect(JSON.parse(r!.args[r!.args.indexOf("--settings") + 1]!)).toEqual({ env: { CLAUDE_CODE_EXPERIMENTAL_CODE_MODE: "1" } });
+    expect(r!.args[r!.args.indexOf("--setting-sources") + 1]).toBe("project");
+    expect(r!.args.slice(-3)).toEqual(["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']); // none of the user's MCP servers
+    expect(r!.strict).toBe("1");
+    // Its environment: no session markers of whatever started the daemon, and a temporary folder outside the home.
+    expect(r!.env).not.toEqual(expect.arrayContaining(["CLAUDECODE"]));
+    expect(r!.env.filter((k) => /^(VITEST|npm_|DAEMON_URL$|DAEMON_TOKEN$)/.test(k))).toEqual([]);
+    expect(r!.tmp).toMatch(/daemon-harness-\d+\/b1-w1$/);
+    expect(r!.tmp!.startsWith(paths.home)).toBe(false);
     expect(r!.input).toMatch(/please say hello/);
     expect(r!.input).toMatch(/\[environment\]/);
     expect(r!.cwd).toBe(work);
@@ -474,14 +498,21 @@ describe("a Claude Code member", () => {
     expect(settles(again, "w1")).toHaveLength(1);
   });
 
-  it("needs the network door, and says how to open it", async () => {
-    hub.memberAccess = null;
+  it("needs the daemon's member socket, not the network door", async () => {
+    hub.memberAccess = null; // no [server] http: a Claude Code member runs all the same
+    await script({ w0: [[{ tool: { name: "board_post", arguments: { thread: "general", body: "no door needed", wake: [] } } }, { text: "ok" }]] });
+    b.addMember({ handle: "w0", permission: "worker", driver: "claude" });
+    b.post({ author: "human", thread: "general", body: "go", wake: ["w0"] });
+    await until(() => settles(b, "w0").length === 1, "the run");
+    expect(settles(b, "w0")[0]).toBe("done");
+    expect(b.posts().some((p) => p.author === "w0" && p.body === "no door needed")).toBe(true);
+    hub.memberSocket = null;
     b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
     b.post({ author: "human", thread: "general", body: "go", wake: ["w1"] });
     await until(() => settles(b, "w1").length === 1, "the run");
-    expect(settles(b, "w1")[0]).toMatch(/network door, which is off: the human must turn it on/);
+    expect(settles(b, "w1")[0]).toMatch(/member socket, which is not open/);
     expect(settles(b, "w1")[0]).not.toMatch(/config\.toml|\.daemon\//); // a member reads this: it names no file
-    expect(await runs()).toEqual([]);
+    expect((await runs()).filter((r) => r.member === "w1")).toEqual([]);
   });
 
   it("uses the default driver when none is named, and an explicit driver over it", () => {
@@ -531,30 +562,36 @@ describe("the spawn tool of a Claude Code member", () => {
       lead: [
         [
           // What the lead did before this was fixed: the daemon driver with a Claude Code model name.
-          { mcp: { name: "member_spawn", arguments: { handle: "w1", brief: "make a.txt", driver: "daemon", model: "haiku" }, schema: true } },
-          { mcp: { name: "member_spawn", arguments: { brief: "make a.txt", model: "haiku" } } },
+          { tool: { name: "member_spawn", arguments: { handle: "w1", brief: "make a.txt", driver: "daemon", model: "haiku" }, schema: true } },
+          { tool: { name: "member_spawn", arguments: { brief: "make a.txt", model: "haiku" } } },
           { text: "spawned" },
         ],
       ],
       w1: [[{ text: "done" }]],
+      w2: [[{ text: "done" }]],
     });
     b.post({ author: "human", thread: "main", body: "start a worker", wake: ["lead"] });
     await until(() => settles(b, "lead").length === 1, "the lead's run");
-    const [refused, spawned] = results("lead");
+    const [first, second] = results("lead");
 
-    // The schema Claude Code was given, over MCP: no driver to pick, and only Claude Code's models.
-    const schema = JSON.parse(/\[schema: (.*)\]$/s.exec(refused!)![1]!) as ReturnType<typeof spawnSchemaOf>;
+    // The schema written into its plugin: no driver to pick, and only Claude Code's models.
+    const schema = JSON.parse(/\[schema: (.*)\]$/s.exec(first!)![1]!) as ReturnType<typeof spawnSchemaOf>;
     expect(Object.keys(schema.properties).sort()).toEqual(["brief", "effort", "handle", "model", "repo", "workspace"]);
     expect(schema.properties["model"]!.enum).toEqual(["haiku", "sonnet", "opus", "fable"]);
     expect(schema.required).toEqual(["brief"]);
     expect(schema).toEqual(spawnSchemaOf("lead"));
 
-    // A model that ignores the schema is told what to do, and nothing points it at the daemon's config.
-    expect(refused).toMatch(/^EINVALID: driver "daemon" cannot be used here; leave driver out \(it is "claude"\)/);
-    expect(refused).not.toMatch(/config\.toml|\.daemon|provider/);
-    // Without a handle the worker is the next free w<n>, on the model that was asked for.
-    expect(spawned).toMatch(/^spawned @w1 \(claude\/haiku\); brief posted #\d+ in #general/);
+    // A model that names the daemon driver anyway: the plugin forwards only what the schema
+    // declares, so the argument never leaves the session and the worker runs on Claude Code.
+    expect(first).toMatch(/^spawned @w1 \(claude\/haiku\); brief posted #\d+ in #general/);
     expect(b.fold.members.get("w1")).toMatchObject({ driver: "claude", owner: "lead" });
+    // Without a handle the worker is the next free w<n>.
+    expect(second).toMatch(/^spawned @w2 \(claude\/haiku\)/);
+    // And the board itself refuses it, with a message that points nowhere near the daemon's config.
+    const refused = await boardTool(b, "lead", "member_spawn", { brief: "x", driver: "daemon" }, new AbortController().signal).catch((err: Error) => err.message);
+    expect(refused).toMatch(/^driver "daemon" cannot be used here; leave driver out \(it is "claude"\)/);
+    expect(refused).not.toMatch(/config\.toml|\.daemon|provider/);
+    await hub.interruptAll();
   });
 
   it("offers both drivers when both can run, the default first, and says which model goes with which", () => {
@@ -631,6 +668,43 @@ describe("the daemon's own files", () => {
     const all = await runs();
     expect(all.find((r) => r.member === "lead")!.args).not.toContain("--disallowedTools");
     expect(all.find((r) => r.member === "w1")!.args).toContain("--disallowedTools"); // on unless turned off
+  });
+});
+
+describe("a Claude Code member's session", () => {
+  it("is strict and lean for a worker, full for the lead, and each switch turns per role", async () => {
+    const b = hub.create({ cwd: work, leadDriver: "claude", leadModel: "haiku" });
+    await script({ lead: [[{ text: "hi" }], [{ text: "hi" }]], w1: [[{ text: "hi" }], [{ text: "hi" }]] });
+    b.addMember({ handle: "w1", permission: "worker", driver: "claude", owner: "lead" });
+    const both = async (n: number): Promise<void> => {
+      b.post({ author: "human", thread: "main", body: "go", wake: ["lead"] });
+      b.post({ author: "human", thread: "general", body: "go", wake: ["w1"] });
+      await until(() => settles(b, "lead").length === n && settles(b, "w1").length === n, `runs ${n}`);
+    };
+    await both(1);
+    const of = async (member: string, n: number): Promise<{ strict: string | null; lean: boolean; codeMode: boolean; plugin: boolean }> => {
+      const r = (await runs()).filter((x) => x.member === member)[n]!;
+      return { strict: r.strict, lean: r.args.includes("--setting-sources"), codeMode: r.args.includes("--settings"), plugin: r.args.includes("--plugin-dir") };
+    };
+    expect(await of("w1", 0)).toEqual({ strict: "1", lean: true, codeMode: true, plugin: true });
+    expect(await of("lead", 0)).toEqual({ strict: "0", lean: false, codeMode: true, plugin: true }); // the lead keeps the user's own setup
+    Object.assign(claudeConfig, { strictTools: { lead: true, worker: false }, leanSession: { lead: true, worker: false }, codeMode: false });
+    await both(2);
+    expect(await of("w1", 1)).toEqual({ strict: "0", lean: false, codeMode: false, plugin: true });
+    expect(await of("lead", 1)).toEqual({ strict: "1", lean: true, codeMode: false, plugin: true });
+  });
+
+  it("counts what a turn's unseen model calls read, from the result's exact usage", async () => {
+    // Under Code Mode a call that only runs a script has no line in the stream: the lines show
+    // 2 calls of 10 + 2 + 1 input-side tokens, the result says the turn read more.
+    const b = hub.create({ cwd: work, lead: false });
+    await script({ w1: [[{ resultUsage: { input_tokens: 26, output_tokens: 40, cache_read_input_tokens: 904, cache_creation_input_tokens: 52 } }, { bash: "true" }, { text: "done" }]] });
+    b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
+    b.post({ author: "human", thread: "general", body: "go", wake: ["w1"] });
+    await until(() => settles(b, "w1").length === 1, "the run");
+    const run = b.ledger().runs[0]!;
+    expect([run.input, run.cache_read, run.cache_write, run.output]).toEqual([26, 904, 52, 40]);
+    expect(run.calls).toBe(3); // the two seen, and one for what was not
   });
 });
 
@@ -731,7 +805,7 @@ describe("the desktop", () => {
 
     expect(lastResult("eyes")).toMatch(/Saved .*screens.*b1-eyes-1\.png: monitor 0 \(main\), 1280x720 px/);
     expect(lastResult("other")).toMatch(/EBUSY: the desktop is in use by @eyes on b1/);
-    expect(lastResult("plain")).toMatch(/EPERM: @plain was not given the desktop/);
+    expect(lastResult("plain")).toMatch(/desktop_windows is not one of your board tools \(board_post, board_read, board_sql/);
     expect(desktop.holder).toBeNull();
     const [eyesRun] = (await runs()).filter((r) => r.member === "eyes");
     expect(eyesRun!.args[eyesRun!.args.indexOf("--append-system-prompt") + 1]).toMatch(/You have the desktop[\s\S]*desktop_screenshot \{window\?/);

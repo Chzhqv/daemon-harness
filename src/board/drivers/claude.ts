@@ -67,6 +67,14 @@ export interface ClaudeRunOptions {
   model?: string;
   /** Passed as --effort; unset: Claude Code's own. */
   effort?: string;
+  /** The member plugin's folder (--plugin-dir). */
+  pluginDir?: string;
+  /** Run with Code Mode. */
+  codeMode?: boolean;
+  /** Run with the project's settings only. */
+  leanSession?: boolean;
+  /** The whole environment of the run; unset: the daemon's own with `env` added. */
+  baseEnv?: Readonly<Record<string, string>>;
   /** The session to continue. */
   sessionId?: string;
   /** What that session had cost before this run (micro-dollars): Claude Code reports a session's total. */
@@ -102,7 +110,7 @@ export function isUsageLimit(text: string): boolean {
 }
 
 export function claudeArgs(
-  o: Pick<ClaudeRunOptions, "permissionMode" | "allowedTools" | "deniedTools" | "model" | "effort" | "sessionId" | "systemPrompt" | "mcpConfig">,
+  o: Pick<ClaudeRunOptions, "permissionMode" | "allowedTools" | "deniedTools" | "model" | "effort" | "sessionId" | "systemPrompt" | "mcpConfig" | "pluginDir" | "codeMode" | "leanSession">,
 ): string[] {
   return [
     "-p",
@@ -119,6 +127,12 @@ export function claudeArgs(
     ...(o.model !== undefined ? ["--model", o.model] : []),
     ...(o.effort !== undefined ? ["--effort", o.effort] : []),
     ...(o.sessionId !== undefined ? ["--resume", o.sessionId] : []),
+    // The member plugin: the board tools, and Claude Code's own team tools gone.
+    ...(o.pluginDir !== undefined ? ["--plugin-dir", o.pluginDir] : []),
+    // Under -p, Code Mode is taken only from the env block of --settings, never from the environment.
+    ...(o.codeMode === true ? ["--settings", JSON.stringify({ env: { CLAUDE_CODE_EXPERIMENTAL_CODE_MODE: "1" } })] : []),
+    // Only the project's own settings: none of the user's plugins, skills, hooks or settings.
+    ...(o.leanSession === true ? ["--setting-sources", "project"] : []),
     "--append-system-prompt",
     o.systemPrompt,
     // Only the board's MCP server (or none): never the user's own MCP servers.
@@ -178,7 +192,7 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
         cwd: o.cwd,
         detached: true, // its own process group
         stdio: ["pipe", "pipe", "pipe"],
-        env: { ...process.env, ...o.env, [RUN_TAG_VAR]: tag },
+        env: { ...(o.baseEnv ?? process.env), ...o.env, [RUN_TAG_VAR]: tag },
       });
     } catch (err) {
       resolve({ reason: "error", error: `cannot start ${o.command}: ${err instanceof Error ? err.message : String(err)}` });
@@ -366,6 +380,7 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
           // The result's usage is exact for its turn. The rows read theirs mid-stream, so they are
           // short of output tokens; and a turn with no row at all has only the result's.
           const exact = usageOf(m["usage"]);
+          const pendingWas = pending !== null;
           const seen = pending !== null && pending.carries ? addUsage(reported, pending.usage) : reported;
           const sawInput = seen.input + seen.cache_read + seen.cache_write > 0;
           const short: Usage = {
@@ -376,13 +391,26 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
             output: Math.max(0, exact.output - seen.output),
             cost_usd_micros: added,
           };
+          // Under Code Mode a model call that only runs a script has no line of its own in the
+          // stream: what it read is in the result alone. That goes in a row of its own, so the
+          // ledger counts it as a call (one, however many such calls the turn had).
+          const unseen: Usage = {
+            ...emptyUsage(),
+            input: sawInput ? Math.max(0, exact.input - seen.input) : 0,
+            cache_read: sawInput ? Math.max(0, exact.cache_read - seen.cache_read) : 0,
+            cache_write: sawInput ? Math.max(0, exact.cache_write - seen.cache_write) : 0,
+          };
+          const hasUnseen = unseen.input + unseen.cache_read + unseen.cache_write > 0;
           if (pending !== null) {
-            pending.usage = { ...addUsage(pending.usage, short), session_cost_usd_micros: total };
-          } else if (added > 0 || short.output + short.input + short.cache_read + short.cache_write > 0) {
+            pending.usage = { ...addUsage(pending.usage, short), ...(hasUnseen ? {} : { session_cost_usd_micros: total }) };
+          } else if (!hasUnseen && (added > 0 || short.output + short.input + short.cache_read + short.cache_write > 0)) {
             // A turn with no message of its own to carry its cost: record the cost alone.
             o.sink.assistant({ model: lastModel, content: [], usage: { ...short, session_cost_usd_micros: total }, stop: "end_turn" });
           }
           flush();
+          if (hasUnseen) {
+            o.sink.assistant({ model: lastModel, content: [], usage: { ...unseen, ...(pendingWas ? {} : { output: short.output, cost_usd_micros: added }), session_cost_usd_micros: total }, stop: "end_turn" });
+          }
           reported = emptyUsage();
           track(); // Claude Code may exit soon: see what it leaves while it is still the parent
           result = { isError: m["is_error"] === true, text: typeof m["result"] === "string" ? m["result"] : String(m["subtype"] ?? ""), costMicros };

@@ -8,7 +8,8 @@
  *
  * A run holds no reference to any client connection: closing a client never stops a run.
  */
-import { rmSync } from "node:fs";
+import { mkdirSync } from "node:fs";
+import { tmpdir, userInfo } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
 import {
   CLAUDE_DEFAULT_PERMISSION_MODE,
@@ -17,11 +18,12 @@ import {
   CLAUDE_MODEL_ALIASES,
   claudeAllowedTools,
   claudeDeniedTools,
+  claudeRoleSwitch,
   EFFORTS,
   type ClaudeDriverConfig,
   type ResolvedModel,
 } from "../config.js";
-import { CLAUDE_SESSION_KIND, claudeBoardHelp, runClaude, writeMcpConfig, type ClaudeRunResult } from "./drivers/claude.js";
+import { CLAUDE_SESSION_KIND, runClaude, type ClaudeRunResult } from "./drivers/claude.js";
 import { runLoop, type RunLog, type RunResult } from "../agent/loop.js";
 import { COMPACTED_PREFIX, INTERRUPTED_TEXT } from "../agent/context.js";
 import { refsText, standingContext, STANDING_KINDS, type ProjectPlace } from "../agent/project.js";
@@ -56,7 +58,8 @@ import {
 import { BoardError } from "./errors.js";
 import { BoardFold, deliverable, type Deliverable, type FoldMember, type FoldThread } from "./fold.js";
 import { boardLedger } from "./ledger.js";
-import { boardToolSchemas, memberPrompt, memberTools, renderPost, type SpawnOffer } from "./member.js";
+import { boardToolSchemas, memberIdentity, memberPrompt, memberTools, renderPost, type SpawnOffer } from "./member.js";
+import { claudeBriefing, ENV_MEMBER_SOCKET, ENV_MEMBER_TOKEN, ENV_STRICT_TOOLS, memberBaseEnv, writeMemberPlugin } from "./drivers/claude-plugin.js";
 import { boardSql, type SqlOutcome } from "./sql.js";
 import { cleanupWorktree, createWorktree, worktreeOf, WorktreeError, type WorktreeInfo } from "./worktree.js";
 import type { BoardStore } from "./store.js";
@@ -77,6 +80,8 @@ export interface BoardDeps {
   retireGraceMs?: number;
   /** The daemon's network door, when it has one: each run gets a member token for it. */
   memberAccess?: () => MemberAccess | null;
+  /** The member API's socket, when it is open: each Claude Code run gets a member token for it. */
+  memberSocket?: () => MemberSocket | null;
   /** How Claude Code members run (`[drivers.claude]`); read at each run. */
   claude?: () => ClaudeDriverConfig;
   /** The folder holding the `daemon-board` command for Claude Code members, or null. */
@@ -104,6 +109,11 @@ export function claudeModelId(model: string | undefined): string {
  * What a run needs to reach the daemon from outside it (its shell commands, or an outside agent):
  * the URL, and a token that is good for this run only.
  */
+export interface MemberSocket {
+  socket: string;
+  mint(board: BoardId, handle: Handle): { token: string; revoke: () => void };
+}
+
 export interface MemberAccess {
   url: string;
   mint(board: BoardId, handle: Handle): { token: string; revoke: () => void };
@@ -453,7 +463,7 @@ export class BoardRuntime {
     }
     const claudeModels = worker ? this.#lowerClaudeModels(m) : [...CLAUDE_MODEL_ALIASES];
     const usable = new Set<Driver>();
-    if ((this.#deps.memberAccess?.() ?? null) !== null && claudeModels.length > 0) usable.add("claude");
+    if ((this.#deps.memberSocket?.() ?? null) !== null && claudeModels.length > 0) usable.add("claude");
     // Below a worker the daemon driver needs a default that is itself a lower tier, or a named model.
     if (daemonDefault !== null && (!worker || (mine !== null && mine > 1))) usable.add("daemon");
     const first = this.#deps.defaultDriver?.() ?? "daemon";
@@ -558,13 +568,9 @@ export class BoardRuntime {
    */
   async #driveClaude(m: FoldMember, run: number, signal: AbortSignal): Promise<RunResult> {
     const handle = m.handle;
-    const access = this.#deps.memberAccess?.() ?? null;
+    const access = this.#deps.memberSocket?.() ?? null;
     if (access === null) {
-      return {
-        reason: "error",
-        error:
-          'a Claude Code member reaches the board through the daemon\'s network door, which is off: the human must turn it on ([server] http in the daemon\'s config, see the README) and restart the daemon',
-      };
+      return { reason: "error", error: "a Claude Code member reaches the board through the daemon's member socket, which is not open: see the daemon's log" };
     }
     const cfg = this.#deps.claude?.() ?? {};
     const trace = this.#store.traceEnvelopes(this.id, handle);
@@ -593,18 +599,29 @@ export class BoardRuntime {
       if (inRun) thisRun.push(e.kind === "wake" ? e.text : `[${e.kind}]\n${e.text}`);
     }
     const alias = typeof m.options["model"] === "string" ? m.options["model"].replace(/^claude\//, "") : "default";
-    const bin = this.#deps.boardBin?.() ?? null;
+    const role = m.permission === "orchestrator" ? "lead" : "worker";
     const grant = access.mint(this.id, handle);
+    const tools = boardToolSchemas(this, handle);
+    const toolNames = tools.map((t) => t.name);
+    // The board tools as Claude Code tools, from a plugin written for this member. A run's files go
+    // to a folder of its own outside the home folder.
+    const name = `${formatBoardId(this.id)}-${handle}`;
+    const pluginDir = writeMemberPlugin(join(this.#deps.paths.stateDir, "plugins", name), tools);
+    const tmp = join(tmpdir(), `daemon-harness-${userInfo().uid}`, name);
+    mkdirSync(tmp, { recursive: true, mode: 0o700 });
+    const codeMode = cfg.codeMode ?? true;
+    const checked = (cfg.permissionMode ?? CLAUDE_DEFAULT_PERMISSION_MODE) !== "bypassPermissions";
     const env = {
-      DAEMON_URL: access.url,
-      DAEMON_TOKEN: grant.token,
+      [ENV_MEMBER_SOCKET]: access.socket,
+      [ENV_MEMBER_TOKEN]: grant.token,
+      [ENV_STRICT_TOOLS]: claudeRoleSwitch(cfg.strictTools, role) ? "1" : "0",
       DAEMON_BOARD: formatBoardId(this.id),
       DAEMON_MEMBER: handle,
+      TMPDIR: tmp,
     };
-    // The board tools as Claude Code tools (mcp__daemon__*), through a config only this run can read.
-    const mcpFile = join(this.#deps.paths.stateDir, "mcp", `${formatBoardId(this.id)}-${handle}.json`);
-    const mcpConfig = bin !== null ? writeMcpConfig(mcpFile, bin, env) : undefined;
-    const toolNames = boardToolSchemas(this, handle).map((t) => t.name);
+    // Who it is goes in its first message, not in the briefing: members with the same tools then
+    // share one system prompt, word for word.
+    const identity = `[you]\n${memberIdentity(this.fold, handle)}`;
     const append = (event: Parameters<BoardStore["appendTrace"]>[2]): void => {
       this.#store.appendTrace(this.id, handle, event);
     };
@@ -612,17 +629,20 @@ export class BoardRuntime {
       runClaude({
         command: cfg.command ?? "claude",
         permissionMode: cfg.permissionMode ?? CLAUDE_DEFAULT_PERMISSION_MODE,
-        allowedTools: claudeAllowedTools(cfg),
+        allowedTools: [...claudeAllowedTools(cfg), ...toolNames],
         // On for a lead and for a worker unless `[drivers.claude.deny_daemon_files]` turns one off.
-        deniedTools: (cfg.denyDaemonFiles?.[m.permission === "orchestrator" ? "lead" : "worker"] ?? true) ? claudeDeniedTools(this.#deps.paths) : [],
+        deniedTools: (cfg.denyDaemonFiles?.[role] ?? true) ? claudeDeniedTools(this.#deps.paths) : [],
         cwd: m.cwd,
-        env: { ...env, ...(bin !== null ? { PATH: `${bin}:${process.env["PATH"] ?? ""}` } : {}) },
+        baseEnv: memberBaseEnv(),
+        env,
+        pluginDir,
+        codeMode,
+        leanSession: claudeRoleSwitch(cfg.leanSession, role),
         ...(alias !== "default" ? { model: alias } : {}),
         ...(typeof m.options["effort"] === "string" ? { effort: m.options["effort"] } : {}),
         ...(resume !== undefined ? { sessionId: resume, sessionCostMicros: sessionCost } : {}),
-        ...(mcpConfig !== undefined ? { mcpConfig } : {}),
-        systemPrompt: `${memberPrompt(this.fold, handle, toolNames.includes("member_spawn"))}\n\n${claudeBoardHelp(toolNames, m.options["desktop"] === true, (cfg.permissionMode ?? CLAUDE_DEFAULT_PERMISSION_MODE) !== "bypassPermissions")}`,
-        input,
+        systemPrompt: `${memberPrompt(this.fold, handle, toolNames.includes("member_spawn"), "claude")}\n\n${claudeBriefing(tools, { codeMode, checked })}`,
+        input: resume === undefined ? `${identity}\n\n${input}` : input,
         processGroupsDir: this.#deps.paths.processGroupsDir,
         ...(cfg.resultGraceMs !== undefined ? { resultGraceMs: cfg.resultGraceMs } : {}),
         signal,
@@ -652,7 +672,6 @@ export class BoardRuntime {
       return { reason: r.reason, ...(r.error !== undefined ? { error: r.error } : {}), ...(r.limited === true ? { hold: true } : {}) };
     } finally {
       grant.revoke();
-      if (mcpConfig !== undefined) rmSync(mcpConfig, { force: true });
     }
   }
 

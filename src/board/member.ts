@@ -28,11 +28,27 @@ export function renderPost(p: PostView, fold: BoardFold): string {
 }
 
 /** `canSpawn`: whether this member is offered `member_spawn` (a worker on the cheapest tier is not). */
-export function memberPrompt(fold: BoardFold, handle: Handle, canSpawn = true): string {
+/** Who a member is, in one line: its handle, role, board, working directory and who started it. */
+export function memberIdentity(fold: BoardFold, handle: Handle): string {
   const m = fold.members.get(handle);
   const lead = m?.permission === "orchestrator";
+  const by = lead ? "" : ` You were started by ${m?.owner ? `@${m.owner}` : "the human"}: report to ${m?.owner ? `@${m.owner}` : "your lead"}.`;
+  return `You are @${handle}, ${lead ? "the lead" : "a worker"} on board ${formatBoardId(fold.id)}. Your working directory is ${m?.cwd ?? fold.cwd}.${by}`;
+}
+
+/**
+ * A member's briefing. For the daemon driver it starts with who the member is. For Claude Code
+ * (`driver: "claude"`) it names nobody, so that members of the same role get the same text; who the
+ * member is arrives in its first message (`memberIdentity`), and its tools are described by the driver.
+ */
+export function memberPrompt(fold: BoardFold, handle: Handle, canSpawn = true, driver: "daemon" | "claude" = "daemon"): string {
+  const m = fold.members.get(handle);
+  const lead = m?.permission === "orchestrator";
+  const named = driver === "daemon";
   const lines = [
-    `You are @${handle}, ${lead ? "the lead" : "a worker"} on board ${formatBoardId(fold.id)}: a shared workspace where a human and AI agents work together through posts in threads. Your working directory is ${m?.cwd ?? fold.cwd}.`,
+    named
+      ? `You are @${handle}, ${lead ? "the lead" : "a worker"} on board ${formatBoardId(fold.id)}: a shared workspace where a human and AI agents work together through posts in threads. Your working directory is ${m?.cwd ?? fold.cwd}.`
+      : `You are ${lead ? "the lead" : "a worker"} on a board: a shared workspace where a human and AI agents work together through posts in threads. Your first message says who you are and where you work.`,
     "",
     "How the board works:",
     "- #main is the private room of the human and the lead. #general is the shared room every member is in.",
@@ -41,8 +57,7 @@ export function memberPrompt(fold: BoardFold, handle: Handle, canSpawn = true): 
     '- A post wakes exactly the handles in its `wake` list; [] wakes nobody. Writing @name in the body only mentions; it never wakes. Waking someone in a thread adds them to it.',
     "- Post in the thread the conversation is in. Keep posts short and concrete: what you did, what you found, what you need.",
     "",
-    "You also have read, write, edit and shell for the files in your working directory, and js to run a short script that calls several tools in one step.",
-    "",
+    ...(named ? ["You also have read, write, edit and shell for the files in your working directory, and js to run a short script that calls several tools in one step.", ""] : []),
   ];
   if (lead) {
     lines.push(
@@ -57,8 +72,8 @@ export function memberPrompt(fold: BoardFold, handle: Handle, canSpawn = true): 
   } else {
     lines.push(
       "As a worker:",
-      `- You were started by ${m?.owner ? `@${m.owner}` : "the human"}. Do the task in your brief.`,
-      `- When you are done or blocked, report with board_post in the thread you were briefed in, waking @${m?.owner ?? "your lead"}. You cannot wake the human.`,
+      named ? `- You were started by ${m?.owner ? `@${m.owner}` : "the human"}. Do the task in your brief.` : "- Do the task in your brief.",
+      `- When you are done or blocked, report with board_post in the thread you were briefed in, waking ${named ? `@${m?.owner ?? "your lead"}` : "whoever started you"}. You cannot wake the human.`,
     );
     if (canSpawn) {
       lines.push("- You may split off a helper with member_spawn, but only on a cheaper model tier than your own (haiku < sonnet < opus). Helpers report to you; retire them with member_retire when they are done.");

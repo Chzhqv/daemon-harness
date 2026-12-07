@@ -13,6 +13,11 @@
  *   {"parallel": ["<cmd>", ...]}  one model call with several Bash calls: like Claude Code, one
  *                                 assistant line per call, all with the same message id and usage
  *   {"resultUsage": {...}}        the usage the final result reports (default: one message's)
+ *   {"tool": {name, arguments}}   calls one board tool the way the member plugin does: it reads the
+ *                                 tools written into the plugin named by --plugin-dir, refuses one
+ *                                 that is not there, forwards only the declared arguments to the
+ *                                 member socket with the run's token; with `schema: true` its result
+ *                                 also shows that tool's input schema, as the plugin holds it
  *   {"mcp": {name, arguments}}    calls one tool of the MCP server named in --mcp-config, like Claude Code;
  *                                 with `schema: true` its result also shows that tool's input schema,
  *                                 as the server listed it
@@ -24,6 +29,8 @@
  * `--resume gone-session` answers like Claude Code does for a session it does not have.
  */
 import { execSync, spawn } from "node:child_process";
+import { request } from "node:http";
+import { join } from "node:path";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 
 const args = process.argv.slice(2);
@@ -37,7 +44,7 @@ const member = process.env.DAEMON_MEMBER ?? "?";
 if (process.env.FAKE_CLAUDE_LOG) {
   appendFileSync(
     process.env.FAKE_CLAUDE_LOG,
-    `${JSON.stringify({ member, args, input, cwd: process.cwd(), hasToken: (process.env.DAEMON_TOKEN ?? "").startsWith("dhm_"), path0: (process.env.PATH ?? "").split(":")[0] })}\n`,
+    `${JSON.stringify({ member, args, input, cwd: process.cwd(), hasToken: (process.env.DAEMON_MEMBER_TOKEN ?? "").startsWith("dhm_"), env: Object.keys(process.env).sort(), tmp: process.env.TMPDIR ?? null, strict: process.env.DAEMON_STRICT_TOOLS ?? null, path0: (process.env.PATH ?? "").split(":")[0] })}\n`,
   );
 }
 
@@ -90,6 +97,36 @@ async function mcpCall(name, toolArgs) {
   child.stdin.end();
   return { tools: list.result.tools.map((t) => t.name), schema: list.result.tools.find((t) => t.name === name)?.inputSchema, ...res.result };
 }
+/** The board tools the plugin of this run holds. */
+function pluginTools() {
+  const dir = args[args.indexOf("--plugin-dir") + 1];
+  const module = readFileSync(join(dir, "hooks", "register.tsx"), "utf8");
+  return JSON.parse(/^const BOARD_TOOLS: ToolInfo\[\] = (.*);$/m.exec(module)[1]);
+}
+
+/** One board tool, as the plugin calls it. */
+function toolCall(name, toolArgs) {
+  const tools = pluginTools();
+  const spec = tools.find((t) => t.name === name);
+  const names = tools.map((t) => t.name);
+  if (spec === undefined) return Promise.resolve({ text: `${name} is not one of your board tools.`, isError: true, names, schema: undefined });
+  const body = JSON.stringify(Object.fromEntries(Object.keys(spec.inputSchema.properties ?? {}).filter((k) => toolArgs[k] !== undefined && toolArgs[k] !== null).map((k) => [k, toolArgs[k]])));
+  return new Promise((resolve) => {
+    const req = request(
+      { socketPath: process.env.DAEMON_MEMBER_SOCKET, method: "POST", path: `/v1/tools/${name}`, headers: { "Content-Type": "application/json", "X-Daemon-Member-Token": process.env.DAEMON_MEMBER_TOKEN ?? "" } },
+      (res) => {
+        let text = "";
+        res.on("data", (d) => (text += d));
+        res.on("end", () => {
+          const r = JSON.parse(text);
+          resolve(res.statusCode === 200 ? { text: r.text, isError: r.is_error === true, names, schema: spec.inputSchema } : { text: r.message, isError: true, names, schema: spec.inputSchema });
+        });
+      },
+    );
+    req.on("error", (err) => resolve({ text: String(err.message), isError: true, names, schema: spec.inputSchema }));
+    req.end(body);
+  });
+}
 const usage = { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 2, cache_creation_input_tokens: 1 };
 for (const step of steps) {
   id += 1;
@@ -126,6 +163,11 @@ for (const step of steps) {
     after = step.afterBackground;
   } else if (step.total !== undefined) {
     total = step.total;
+  } else if (step.tool !== undefined) {
+    const callId = `toolu_${id}`;
+    out({ type: "assistant", message: { id: `msg_${id}`, model: "claude-fake-1", content: [{ type: "tool_use", id: callId, name: step.tool.name, input: step.tool.arguments }], stop_reason: "tool_use", usage } });
+    const r = await toolCall(step.tool.name, step.tool.arguments ?? {});
+    out({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: callId, content: `${r.text}\n[tools: ${r.names.join(",")}]${step.tool.schema === true ? `\n[schema: ${JSON.stringify(r.schema)}]` : ""}`, is_error: r.isError }] } });
   } else if (step.mcp !== undefined) {
     const callId = `toolu_${id}`;
     out({ type: "assistant", message: { id: `msg_${id}`, model: "claude-fake-1", content: [{ type: "tool_use", id: callId, name: `mcp__daemon__${step.mcp.name}`, input: step.mcp.arguments }], stop_reason: "tool_use", usage } });

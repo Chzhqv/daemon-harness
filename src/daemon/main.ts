@@ -128,6 +128,7 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
       }
 
       if (memberApi !== null) {
+        if (hub !== null) hub.memberSocket = null;
         try {
           await memberApi.close();
         } catch (err) {
@@ -330,6 +331,7 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
         try {
           assertSocketPathFits(paths.memberSocket);
           memberApi = await openMemberApi({ socket: paths.memberSocket, board: (id) => boards.get(id), tokens: memberTokens, log });
+          boards.memberSocket = { socket: paths.memberSocket, mint: (board, handle) => memberTokens.mint(board, handle) };
           log(`member api on ${paths.memberSocket}`);
         } catch (err) {
           log(`member api on ${paths.memberSocket} failed: ${describe(err)}`);

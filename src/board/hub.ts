@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { ConfigError, loadConfig, modelTier, resolveModel, type ClaudeDriverConfig, type ResolvedModel } from "../config.js";
 import type { StatePaths } from "../paths.js";
 import { HUMAN, MAIN_THREAD, formatBoardId, type BoardId, type BoardInfo } from "../proto/board.js";
-import { BoardError, BoardRuntime, type Driver, type MemberAccess } from "./board.js";
+import { BoardError, BoardRuntime, type Driver, type MemberAccess, type MemberSocket } from "./board.js";
 import { writeBoardCommand } from "./drivers/claude.js";
 import { Desktop } from "../desktop/desktop.js";
 import type { BoardStore } from "./store.js";
@@ -54,6 +54,8 @@ export class BoardHub {
   readonly #resolveOption: boolean;
   /** Set by the daemon once its HTTP door is open; runs started after that get member tokens. */
   memberAccess: MemberAccess | null = null;
+  /** The member API's socket, set by the daemon once it is open; Claude Code members need it. */
+  memberSocket: MemberSocket | null = null;
 
   constructor(options: BoardHubOptions) {
     this.#store = options.store;
@@ -179,6 +181,7 @@ export class BoardHub {
       resolveModel: this.#resolve,
       modelTier: this.#tier,
       memberAccess: () => this.memberAccess,
+      memberSocket: () => this.memberSocket,
       claude: () => this.#claudeConfig(),
       boardBin: () => this.#boardBinDir(),
       defaultDriver: () => this.#defaultDriver(),
