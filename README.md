@@ -169,6 +169,9 @@ npm start                                      # or: starts the daemon if needed
 npm run e2e                                    # the window tests itself against the running daemon
 ```
 
+In the board list, **Archive** (top bar) puts the open board away; Ctrl+click picks several boards
+and Shift+click a range, then the bar above the list archives or restores them all. Esc clears.
+
 ## Local install
 
 - `~/.local/bin/daemon` is a small launcher that runs `dist/cli/main.js` with `.tools/node`. Rebuild with

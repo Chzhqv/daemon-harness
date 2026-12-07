@@ -69,7 +69,7 @@ methods as the CLI, over the network door.
 | `app/src/main.ts`, `style.css` | The screens: boards, threads, feed, composer with wake chips, members (add, retire), a member's live diary |
 | `app/src/folders.ts` | The folder picker: walk folders, filter, choose |
 | `app/src/dom.ts` | The tiny `h()` element helper the screens share |
-| `app/src/view.ts` | Pure helpers: trace events as plain lines, cost, model labels, default wake, breadcrumbs (unit-tested) |
+| `app/src/view.ts` | Pure helpers: trace events as plain lines, cost, model labels, default wake, breadcrumbs, list multi-select (unit-tested) |
 | `app/scripts/start.sh` | `npm start`: starts the daemon if needed, then the window |
 | `app/src/e2e.ts`, `app/scripts/e2e.sh` | The self-test that drives the real window against the real daemon (`DAEMON_APP_E2E=1`) |
 
@@ -385,4 +385,5 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-06 | `default_driver` in the config: the driver of members added without one |
 | 2026-12-06 | Desktop control, step 1: `desktop_*` tools for Claude Code workers, `[desktop]` config, the one-holder lock |
 | 2026-12-06 | Board archive and restore: `archived`/`restored` events, `board.archive`/`board.restore`, CLI and app |
+| 2026-12-06 | App: select several boards with Ctrl/Shift+click and archive or restore them together |
 | 2026-12-06 | App: fixed-height panels with their own scrolling; feed and diary follow the newest line |
