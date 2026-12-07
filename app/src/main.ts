@@ -566,7 +566,7 @@ function retireButton(handle: string): HTMLElement {
 
 function addMemberForm(): HTMLElement {
   const handle = h("input", { name: "handle", placeholder: "handle, e.g. tests-1", required: true, pattern: "[a-z][a-z0-9_-]{0,31}" });
-  const driver = h("select", { name: "driver" }, h("option", { value: "" }, "Default driver"), h("option", { value: "daemon" }, "daemon (OpenRouter)"), h("option", { value: "claude" }, "Claude Code"));
+  const driver = h("select", { name: "driver" }, h("option", { value: "" }, "Default driver"), h("option", { value: "daemon" }, "daemon"), h("option", { value: "claude" }, "Claude Code"));
   const model = h("input", { name: "model", placeholder: "model (blank: default)" });
   const worktree = h("input", { type: "checkbox", name: "worktree" });
   const desktop = h("input", { type: "checkbox", name: "desktop" });
@@ -671,7 +671,7 @@ function openNewBoard(): void {
   const dlg = $<HTMLDialogElement>("#new-board");
   const cwd = h("input", { name: "cwd", placeholder: "/path/to/your/project, or Browse…", required: true });
   const title = h("input", { name: "title", placeholder: "title (optional)" });
-  const lead = h("select", { name: "lead" }, h("option", { value: "" }, "Default driver"), h("option", { value: "daemon" }, "daemon (OpenRouter)"), h("option", { value: "claude" }, "Claude Code"), h("option", { value: "none" }, "no lead"));
+  const lead = h("select", { name: "lead" }, h("option", { value: "" }, "Default driver"), h("option", { value: "daemon" }, "daemon"), h("option", { value: "claude" }, "Claude Code"), h("option", { value: "none" }, "no lead"));
   const model = h("input", { name: "model", placeholder: "lead's model (blank: default)" });
   const text = h("textarea", { name: "text", rows: 3, placeholder: "First message to the lead (optional)" });
   dlg.replaceChildren(
