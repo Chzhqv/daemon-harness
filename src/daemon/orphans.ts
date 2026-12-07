@@ -1,19 +1,8 @@
-import { readdir, unlink } from "node:fs/promises";
+import { readdir, readFile, unlink } from "node:fs/promises";
 import { join } from "node:path";
-import { processStartTime } from "../agent/tools/shell.js";
+import { DEFAULT_SOURCE, parseRecord, processStartTime, recordTag, stopTree, taggedProcesses, type TreeMember } from "../agent/tools/processes.js";
 
 const RECORD = /^(\d+)-(\d+)$/;
-const POLL_MS = 20;
-
-function killGroup(pgid: number, signal: NodeJS.Signals): void {
-  try {
-    process.kill(-pgid, signal);
-  } catch {
-    // ESRCH: the group is already gone
-  }
-}
-
-const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 async function removeRecord(path: string): Promise<void> {
   try {
@@ -24,9 +13,11 @@ async function removeRecord(path: string): Promise<void> {
 }
 
 /**
- * Ends the commands a killed daemon left behind. Returns how many process groups it signalled.
- * A record whose process is gone or has a different start time is only deleted: the pid may belong
- * to someone else now, and nothing is ever signalled on the strength of a stale record.
+ * Ends the commands a killed daemon left behind. Returns how many records it signalled for.
+ * A record names a group leader (in its file name, with its start time) and, one `pid start` per
+ * line after the first, the processes seen below it, which may have left its group or its tree.
+ * A `tag <tag>` line names the environment tag every process of the run carries.
+ * A pid whose start time differs from the record's is someone else's now and is never signalled.
  */
 export async function sweepOrphans(
   dir: string,
@@ -52,21 +43,30 @@ export async function sweepOrphans(
     if (!Number.isSafeInteger(pgid) || pgid <= 1 || recorded === undefined) return 0;
     const path = join(dir, name);
 
-    if (processStartTime(pgid) !== recorded) {
+    let text = "";
+    try {
+      text = await readFile(path, "utf8");
+    } catch {
+      // unreadable: the leader alone is still known from the name
+    }
+    const leader = processStartTime(pgid) === recorded;
+    const known: TreeMember[] = parseRecord(text)
+      .filter((m) => processStartTime(m.pid) === m.start)
+      .map((m) => ({ pid: m.pid, pgid: m.pid, start: m.start }));
+    const tag = recordTag(text);
+    if (tag !== undefined) {
+      for (const t of taggedProcesses(tag)) if (!known.some((k) => k.pid === t.pid)) known.push(t);
+    }
+
+    if (!leader && known.length === 0) {
       await removeRecord(path);
       log(`stale process-group record ${name} removed, nothing signalled`);
       return 0;
     }
 
-    killGroup(pgid, "SIGTERM");
-    const deadline = Date.now() + graceMs;
-    while (processStartTime(pgid) === recorded && Date.now() < deadline) {
-      await sleep(Math.max(1, Math.min(POLL_MS, deadline - Date.now())));
-    }
-    const forced = processStartTime(pgid) === recorded;
-    killGroup(pgid, "SIGKILL"); // also takes any straggler left in the group
+    const { forced } = await stopTree(leader ? pgid : undefined, known, graceMs, DEFAULT_SOURCE);
     await removeRecord(path);
-    log(`ended orphaned process group ${pgid}${forced ? " with SIGKILL" : ""}`);
+    log(`ended orphaned process group ${pgid}${known.length > 0 ? ` and ${known.length} process(es) recorded below it` : ""}${forced ? " with SIGKILL" : ""}`);
     return 1;
   };
 

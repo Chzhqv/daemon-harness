@@ -117,6 +117,44 @@ describe("sweepOrphans", () => {
     expect(await readdir(dir)).toEqual([]);
   });
 
+  it("ends the processes a record names below its leader, though they left its group and tree", async () => {
+    const leader = startSleep();
+    const escaped = startSleep(); // a group of its own, like a `setsid` command
+    const reused = startSleep(); // recorded with another start time: someone else's pid now
+    const start = (c: ChildProcess) => processStartTime(c.pid as number) as string;
+    const name = `${leader.pid}-${start(leader)}`;
+    await writeFile(join(dir, name), `${leader.pid}\n${escaped.pid} ${start(escaped)}\n${reused.pid} ${Number(start(reused)) + 1}\n`);
+    expect(await sweepOrphans(dir, log, { graceMs: 1000 })).toBe(1);
+    await exited(leader);
+    await exited(escaped);
+    await sleepMs(100);
+    expect(processStartTime(reused.pid as number)).not.toBeNull();
+    expect(await readdir(dir)).toEqual([]);
+    expect(logs.join("\n")).toContain("1 process(es) recorded below it");
+  });
+
+  it("ends a recorded process whose leader is already gone", async () => {
+    const leader = spawn("true", [], { detached: true, stdio: "ignore" });
+    spawned.push(leader);
+    const leaderStart = processStartTime(leader.pid as number) ?? "12345";
+    await exited(leader);
+    const escaped = startSleep();
+    await writeFile(join(dir, `${leader.pid}-${leaderStart}`), `${leader.pid}\n${escaped.pid} ${processStartTime(escaped.pid as number)}\n`);
+    expect(await sweepOrphans(dir, log, { graceMs: 1000 })).toBe(1);
+    await exited(escaped);
+  });
+
+  it("ends the processes carrying a record's tag, though nobody saw them", async () => {
+    const leader = startSleep();
+    const tag = `feed${process.pid.toString(16)}`;
+    const tagged = spawn("sleep", ["30"], { detached: true, stdio: "ignore", env: { ...process.env, DAEMON_RUN_TAG: tag } });
+    spawned.push(tagged);
+    await writeFile(join(dir, `${leader.pid}-${processStartTime(leader.pid as number)}`), `${leader.pid}\ntag ${tag}\n`);
+    expect(await sweepOrphans(dir, log, { graceMs: 1000 })).toBe(1);
+    await exited(leader);
+    await exited(tagged);
+  });
+
   it("returns 0 for a missing directory", async () => {
     expect(await sweepOrphans(join(dir, "nope"), log)).toBe(0);
   });
