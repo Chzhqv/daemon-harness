@@ -3,7 +3,7 @@
  * the driver must start it with the right flags, record its steps in the trace, resume its session,
  * stop it on interrupt, and let it reach the board through the network door.
  */
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,6 +15,8 @@ import { DaemonHandler, type DaemonControl } from "../../daemon/handler.js";
 import { openHttpDoor, type HttpDoor } from "../../daemon/http.js";
 import { ThreadRegistry } from "../../daemon/registry.js";
 import { MemberTokens, ownerToken } from "../../daemon/tokens.js";
+import { processStartTime } from "../../agent/tools/shell.js";
+import { sweepOrphans } from "../../daemon/orphans.js";
 import { statePaths, type StatePaths } from "../../paths.js";
 import type { BoardRuntime } from "../board.js";
 import { BoardHub } from "../hub.js";
@@ -104,7 +106,7 @@ beforeEach(async () => {
     logMessage: () => {},
     resolveModel: (): ResolvedModel => ({ id: "fake/fake-model", provider: { id: "fake", url: fake.url }, upstream: "fake-model" }),
     modelTier: (id) => (id.includes("haiku") ? 1 : id.includes("sonnet") ? 2 : id.includes("opus") ? 3 : null),
-    claude: { command: FAKE },
+    claude: { command: FAKE, resultGraceMs: 500 },
     desktop,
   });
   const control: DaemonControl = { info: { version: "t", build: "t", pid: 1, started_ms: Date.now() }, connections: 0, stopping: false, shutdown: () => {} };
@@ -221,6 +223,134 @@ describe("a Claude Code member", () => {
     expect(settles(b, "w1")).toEqual(["interrupted"]);
     expect(store.cursor(b.id, "w1")).toBe(cursor);
     expect(existsSync(paths.processGroupsDir) ? readdirSync(paths.processGroupsDir) : []).toEqual([]);
+  });
+
+  it("settles after its result though a command it left running keeps Claude Code up, and stops that command", async () => {
+    const pidFile = join(root, "server.pid");
+    await script({ w1: [[{ background: `echo $$ > '${pidFile}'; exec sleep 20` }, { text: "the server is running" }], [{ text: "next" }]] });
+    b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
+    b.post({ author: "human", thread: "general", body: "start the server", wake: ["w1"] });
+    await until(() => settles(b, "w1").length === 1, "the run to settle", 5000);
+    expect(settles(b, "w1")).toEqual(["done"]);
+    const pid = Number(await readFile(pidFile, "utf8"));
+    await until(() => processStartTime(pid) === null, "the leftover command to end", 5000);
+
+    b.post({ author: "human", thread: "general", body: "and now", wake: ["w1"] });
+    await until(() => settles(b, "w1").length === 2, "the next run", 5000);
+  });
+
+  it("stops a server Claude Code started in its own group when the run is stopped", async () => {
+    const pidFile = join(root, "server.pid");
+    await script({ w1: [[{ background: `echo $$ > '${pidFile}'; exec sleep 30` }, { sleep: 30_000 }]] });
+    b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
+    b.post({ author: "human", thread: "general", body: "start the server", wake: ["w1"] });
+    await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim() !== "", "the server to start", 5000);
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    await hub.interruptAll();
+    expect(settles(b, "w1")).toEqual(["interrupted"]);
+    expect(processStartTime(pid)).toBeNull();
+  });
+
+  it("stops what Claude Code left running when it exits without an answer", async () => {
+    const pidFile = join(root, "server.pid");
+    await script({ w1: [[{ background: `echo $$ > '${pidFile}'; exec sleep 30` }, { sleep: 200 }, { exit: 3 }]] });
+    b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
+    b.post({ author: "human", thread: "general", body: "go", wake: ["w1"] });
+    await until(() => settles(b, "w1").length === 1, "the run to settle", 5000);
+    expect(settles(b, "w1")[0]).toMatch(/^error: .* exited with 3/);
+    expect(processStartTime(Number(readFileSync(pidFile, "utf8")))).toBeNull();
+  });
+
+  it("names its background commands in its process-group record, so a crashed daemon's sweep ends them", async () => {
+    const pidFile = join(root, "server.pid");
+    await script({ w1: [[{ background: `echo $$ > '${pidFile}'; exec sleep 30` }, { sleep: 30_000 }]] });
+    b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
+    b.post({ author: "human", thread: "general", body: "start the server", wake: ["w1"] });
+    await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim() !== "", "the server to start", 5000);
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    const recordOf = (): string | undefined => {
+      const names = existsSync(paths.processGroupsDir) ? readdirSync(paths.processGroupsDir) : [];
+      return names.find((n) => readFileSync(join(paths.processGroupsDir, n), "utf8").includes(`\n${pid} `));
+    };
+    await until(() => recordOf() !== undefined, "a record naming the server", 5000);
+    // What the next start would find if the daemon had died now.
+    const left = join(root, "left-behind");
+    await mkdir(left);
+    await writeFile(join(left, recordOf() as string), readFileSync(join(paths.processGroupsDir, recordOf() as string)));
+    expect(await sweepOrphans(left, () => {}, { graceMs: 1000 })).toBe(1);
+    await until(() => processStartTime(pid) === null, "the server to end", 5000);
+    await until(() => settles(b, "w1").length === 1, "the run to end with Claude Code", 5000);
+  });
+
+  it("stops a process that left Claude Code's tree, once it was seen below it", async () => {
+    const pidFile = join(root, "escaped.pid");
+    // setsid: a session and group of its own; when the shell exits, it is no longer below Claude Code.
+    await script({ w1: [[{ background: `setsid sleep 30 & echo $! > '${pidFile}'; sleep 2` }, { sleep: 3000 }, { text: "done" }]] });
+    b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
+    b.post({ author: "human", thread: "general", body: "go", wake: ["w1"] });
+    await until(() => settles(b, "w1").length === 1, "the run to settle", 10_000);
+    expect(settles(b, "w1")).toEqual(["done"]);
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    await until(() => processStartTime(pid) === null, "the escaped process to end", 5000);
+  });
+
+  it("stops a process that left Claude Code's tree at once, by the run's tag", async () => {
+    const pidFile = join(root, "escaped.pid");
+    await script({ w1: [[{ bash: `setsid sleep 30 > /dev/null 2>&1 & echo $! > '${pidFile}'` }, { text: "done" }]] });
+    b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
+    b.post({ author: "human", thread: "general", body: "go", wake: ["w1"] });
+    await until(() => settles(b, "w1").length === 1, "the run to settle", 10_000);
+    expect(settles(b, "w1")).toEqual(["done"]);
+    await until(() => processStartTime(Number(readFileSync(pidFile, "utf8"))) === null, "the escaped process to end", 5000);
+  });
+
+  it("gives a leftover its grace after SIGTERM, and SIGKILLs one that ignores it", async () => {
+    const marker = join(root, "said-bye");
+    const stubborn = join(root, "stubborn.pid");
+    await script({
+      w1: [
+        [
+          { background: `trap 'sleep 1; echo bye > "${marker}"; exit 0' TERM; while :; do sleep 0.1; done` },
+          { text: "polite" },
+        ],
+      ],
+      w2: [[{ background: `trap '' TERM; echo $$ > '${stubborn}'; while :; do sleep 0.1; done` }, { text: "stubborn" }]],
+    });
+    b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
+    b.addMember({ handle: "w2", permission: "worker", driver: "claude" });
+    b.post({ author: "human", thread: "general", body: "go", wake: ["w1", "w2"] });
+    await until(() => settles(b, "w1").length === 1 && settles(b, "w2").length === 1, "both runs", 10_000);
+    expect(readFileSync(marker, "utf8").trim()).toBe("bye");
+    expect(processStartTime(Number(readFileSync(stubborn, "utf8")))).toBeNull();
+  });
+
+  it("records the cost of a result that has no message of its own, so the next run does not count it again", async () => {
+    await script({ w1: [[{ total: 0.5 }, { background: "sleep 0.1" }, { afterBackground: { text: "", total: 0.8, bare: true } }, { text: "waiting" }], [{ total: 1.0 }, { text: "second" }]] });
+    b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
+    b.post({ author: "human", thread: "general", body: "go", wake: ["w1"] });
+    await until(() => settles(b, "w1").length === 1, "the run");
+    b.post({ author: "human", thread: "general", body: "again", wake: ["w1"] });
+    await until(() => settles(b, "w1").length === 2, "the second run");
+    const costs = store
+      .traceEnvelopes(b.id, "w1")
+      .map((t) => t.event)
+      .filter((e) => e.type === "assistant_message")
+      .map((e) => (e.type === "assistant_message" ? e.usage.cost_usd_micros : 0));
+    expect(costs).toEqual([0, 500_000, 300_000, 200_000]);
+  });
+
+  it("keeps a turn Claude Code starts after its result, and counts its cost once", async () => {
+    await script({ w1: [[{ total: 0.5 }, { background: "sleep 0.1" }, { afterBackground: { text: "it finished", total: 0.8 } }, { text: "waiting for it" }]] });
+    b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
+    b.post({ author: "human", thread: "general", body: "go", wake: ["w1"] });
+    await until(() => settles(b, "w1").length === 1, "the run");
+    expect(settles(b, "w1")).toEqual(["done"]);
+    const costs = store
+      .traceEnvelopes(b.id, "w1")
+      .map((t) => t.event)
+      .filter((e) => e.type === "assistant_message")
+      .map((e) => (e.type === "assistant_message" ? e.usage.cost_usd_micros : 0));
+    expect(costs).toEqual([0, 500_000, 300_000]); // the background call's own message, then the two turns
   });
 
   it("settles with an error when Claude Code fails, or exits without an answer", async () => {

@@ -11,6 +11,10 @@
  *   {"exit": <code>}              exits without a result
  *   {"total": <usd>}              the session's total cost the final result reports (default 0.0123)
  *   {"mcp": {name, arguments}}    calls one tool of the MCP server named in --mcp-config, like Claude Code
+ *   {"background": "<command>"}   starts it in its own process group; like Claude Code, this process
+ *                                 then stays up after its result for as long as the command runs
+ *   {"afterBackground": {text, total, bare?}}  once that command ends, one more turn with its own
+ *                                 result; `bare`: a result with no assistant message before it
  * FAKE_CLAUDE_LOG names a file that gets one JSON line per run: its args, input and some env.
  * `--resume gone-session` answers like Claude Code does for a session it does not have.
  */
@@ -50,6 +54,8 @@ out({ type: "system", subtype: "init", model: "claude-fake-1", cwd: process.cwd(
 let id = 0;
 let last = "";
 let total = 0.0123;
+let background;
+let after;
 
 /** Starts the "daemon" server from --mcp-config, initializes it and calls one tool. */
 async function mcpCall(name, toolArgs) {
@@ -96,6 +102,14 @@ for (const step of steps) {
       text = `${err.stdout ?? ""}${err.stderr ?? ""}`;
     }
     out({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: callId, content: text, is_error: isError }] } });
+  } else if (step.background !== undefined) {
+    // Like Claude Code: the call, then a result saying it runs in the background.
+    const callId = `toolu_${id}`;
+    out({ type: "assistant", message: { id: `msg_${id}`, model: "claude-fake-1", content: [{ type: "tool_use", id: callId, name: "Bash", input: { command: step.background, run_in_background: true } }], stop_reason: "tool_use", usage } });
+    background = spawn("/bin/sh", ["-c", step.background], { detached: true, stdio: "ignore" });
+    out({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: callId, content: `Command running in background with ID: b${id}`, is_error: false }] } });
+  } else if (step.afterBackground !== undefined) {
+    after = step.afterBackground;
   } else if (step.total !== undefined) {
     total = step.total;
   } else if (step.mcp !== undefined) {
@@ -114,3 +128,10 @@ for (const step of steps) {
   }
 }
 out({ type: "result", subtype: "success", is_error: false, result: last, total_cost_usd: total, usage });
+if (background !== undefined && after !== undefined) {
+  background.on("exit", () => {
+    out({ type: "system", subtype: "init", model: "claude-fake-1", cwd: process.cwd() });
+    if (after.bare !== true) out({ type: "assistant", message: { id: "msg_after", model: "claude-fake-1", content: [{ type: "text", text: after.text }], stop_reason: "end_turn", usage } });
+    out({ type: "result", subtype: "success", is_error: false, result: after.text, total_cost_usd: after.total, usage });
+  });
+}
