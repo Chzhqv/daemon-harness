@@ -1,9 +1,9 @@
 /**
  * Phase H: Claude Code members. A fake `claude` (test/helpers/fake-claude.mjs) speaks stream-json;
  * the driver must start it with the right flags, record its steps in the trace, resume its session,
- * stop it on interrupt, and let it reach the board through the network door.
+ * stop it on interrupt, and let it reach the board through the member plugin and the member socket.
  */
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,13 +23,11 @@ import type { BoardLedger } from "../../proto/board.js";
 import type { BoardRuntime } from "../board.js";
 import { BoardHub } from "../hub.js";
 import { BoardStore } from "../store.js";
-import { claudeArgs, writeBoardCommand } from "./claude.js";
+import { claudeArgs } from "./claude.js";
 import { boardTool, boardToolSchemas, memberPrompt } from "../member.js";
 import { Desktop, type DesktopRunner } from "../../desktop/desktop.js";
 
 const FAKE = fileURLToPath(new URL("../../../test/helpers/fake-claude.mjs", import.meta.url));
-/** The built CLI (test/setup/build.ts builds it before any test): the board's MCP server runs from it. */
-const CLI = fileURLToPath(new URL("../../../dist/cli/main.js", import.meta.url));
 
 let root: string;
 let paths: StatePaths;
@@ -58,7 +56,7 @@ async function script(s: Record<string, unknown[][]>): Promise<void> {
   await writeFile(scenario, JSON.stringify(s));
 }
 
-async function runs(): Promise<{ member: string; args: string[]; input: string; cwd: string; hasToken: boolean; path0: string; env: string[]; tmp: string | null; strict: string | null }[]> {
+async function runs(): Promise<{ member: string; args: string[]; input: string; cwd: string; hasToken: boolean; env: string[]; tmp: string | null; strict: string | null }[]> {
   if (!existsSync(log)) return [];
   return (await readFile(log, "utf8"))
     .trim()
@@ -66,12 +64,12 @@ async function runs(): Promise<{ member: string; args: string[]; input: string; 
     .map((l) => JSON.parse(l));
 }
 
-/** A curl that posts as the run's member through the door: what `daemon-board board_post` does. */
+/** A curl that posts as the run's member through the member socket. */
 function curlPost(body: string, wake: string[] = []): string {
   return curlTool("board_post", { thread: "general", body, wake });
 }
 
-/** A curl that calls one board tool as the run's member: what `daemon-board <name> '<json>'` does. */
+/** A curl that calls one board tool as the run's member, on the member socket. */
 function curlTool(name: string, args: Record<string, unknown>): string {
   return `curl -s --unix-socket "$DAEMON_MEMBER_SOCKET" -H "X-Daemon-Member-Token: $DAEMON_MEMBER_TOKEN" -H "Content-Type: application/json" "http://daemon/v1/tools/${name}" -d '${JSON.stringify(args)}'`;
 }
@@ -120,7 +118,6 @@ beforeEach(async () => {
     },
     modelTier: (id) => (id.includes("haiku") ? 1 : id.includes("sonnet") ? 2 : /opus|fable/.test(id) ? 3 : null),
     claude: claudeConfig,
-    cli: CLI,
     desktop,
   });
   const control: DaemonControl = { info: { version: "t", build: "t", pid: 1, started_ms: Date.now() }, connections: 0, stopping: false, shutdown: () => {} };
@@ -146,21 +143,15 @@ afterEach(async () => {
 
 describe("claudeArgs", () => {
   it("asks for stream-json, the permission mode, the tools, the model, the session and no MCP servers", () => {
-    const a = claudeArgs({ permissionMode: "acceptEdits", allowedTools: ["Read", "Bash(daemon-board:*)"], model: "sonnet", sessionId: "s1", systemPrompt: "P" });
+    const a = claudeArgs({ permissionMode: "acceptEdits", allowedTools: ["Read", "Bash(curl:*)"], model: "sonnet", sessionId: "s1", systemPrompt: "P" });
     expect(a.slice(0, 7)).toEqual(["-p", "--output-format", "stream-json", "--input-format", "stream-json", "--verbose", "--permission-mode"]);
     expect(a).toContain("acceptEdits");
-    expect(a[a.indexOf("--allowedTools") + 1]).toBe("Read,Bash(daemon-board:*)");
+    expect(a[a.indexOf("--allowedTools") + 1]).toBe("Read,Bash(curl:*)");
     expect(a[a.indexOf("--model") + 1]).toBe("sonnet");
     expect(a[a.indexOf("--resume") + 1]).toBe("s1");
     expect(a[a.indexOf("--append-system-prompt") + 1]).toBe("P");
     expect(a.slice(-3)).toEqual(["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']);
     expect(claudeArgs({ permissionMode: "default", allowedTools: [], systemPrompt: "P" })).not.toContain("--model");
-  });
-
-  it("writes an executable daemon-board that runs member-tool", async () => {
-    const path = writeBoardCommand(join(root, "bin"), "/usr/bin/node", "/opt/it's/cli/main.js");
-    expect(statSync(path).mode & 0o777).toBe(0o755);
-    expect(await readFile(path, "utf8")).toBe(`#!/bin/sh\nexec '/usr/bin/node' '/opt/it'\\''s/cli/main.js' member-tool "$@"\n`);
   });
 });
 
@@ -650,8 +641,8 @@ describe("the daemon's own files", () => {
     expect(denied).toContain(`Read(/${home}/.daemon/**)`);
     expect(denied).toContain(`Bash(*${home}/.daemon/*)`);
     expect(denied).toContain(`Bash(*${paths.stateDir}/token*)`);
-    // Its own board command lives in the state folder too, and no rule may catch it.
-    expect(denied.some((d) => `Bash(${run!.path0}/daemon-board board_read)`.includes(d.slice(6, -2)))).toBe(false);
+    // Its plugin and the member socket live in the state folder too, and no rule names them.
+    expect(denied.filter((d) => /plugins|member\.sock/.test(d))).toEqual([]);
     const prompt = run!.args[run!.args.indexOf("--append-system-prompt") + 1]!;
     expect(prompt).toMatch(/The daemon's own files \(its config, token and database\) are not yours to read/);
     expect(prompt).not.toMatch(/config\.toml/);

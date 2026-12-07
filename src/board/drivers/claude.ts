@@ -7,9 +7,9 @@
  *   keeps its own history; the session id is recorded as a `context` row of kind "claude_session".
  * - Its stream-json output becomes the member's trace: `assistant_message` and `tool_result` rows, in
  *   the same shapes as a daemon member's, with the run's cost from the final `result`.
- * - Board tools are Claude Code tools: a small MCP server (`daemon member-mcp`, as `daemon-mcp`) offers
- *   them as `mcp__daemon__board_post` and so on, and calls `member.tool` on the daemon's network door
- *   with the run's member token. The shell command `daemon-board <tool> '<json>'` does the same.
+ * - Board tools are Claude Code tools: the member plugin (`claude-plugin.ts`, `--plugin-dir`) adds
+ *   them to the session under their own names and sends each call to the daemon's member socket
+ *   with the run's member token.
  * - Claude Code reports the whole session's cost when a run ends; the run's own cost is that total less
  *   the total the run started from, and the total is kept in the usage as `session_cost_usd_micros`.
  * - Tokens are counted once per model call. Claude Code prints one `assistant` line per content block,
@@ -452,42 +452,6 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
       finish({ reason: "done" });
     });
   });
-}
-
-/** The wrapper Claude Code's shell calls for board tools; written once per daemon into `<dir>/daemon-board`. */
-export function writeBoardCommand(dir: string, node: string, cli: string): string {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const path = join(dir, "daemon-board");
-  const q = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
-  writeFileSync(path, `#!/bin/sh\nexec ${q(node)} ${q(cli)} member-tool "$@"\n`, { mode: 0o755 });
-  return path;
-}
-
-/** The part of a Claude Code member's system prompt that explains its board command. */
-export function claudeBoardHelp(tools: readonly string[], desktop = false, checked = false): string {
-  const lines = [
-    "You are a member of a daemon board, and you run as Claude Code.",
-    // The names only: each tool's own schema says what it takes, for this member.
-    `Your board tools are the mcp__daemon__* tools: ${tools.filter((t) => !t.startsWith("desktop_")).join(", ")}. Call them directly; a long, multi-line body is fine.`,
-    "Only if those tools are missing, use the shell command `daemon-board <tool> '<json args>'` instead.",
-    "Nobody reads your final reply: anything the board should know, post it with board_post, and wake whoever must act on it.",
-    "Your run ends with your final reply, and anything you left running (a server, a background command) is stopped soon after. So wait for the commands you need before you reply, and never say a server of yours is still running.",
-  ];
-  if (checked) {
-    lines.push(
-      "Shell commands: some are allowed without asking and the rest are refused, since nobody is there to approve them. So run one simple command per call from your working directory: no `cd other/dir && ...`, no `(...)` subshells, no `;` chains, and use relative paths like `.venv/bin/pytest`. Write files only inside your working directory (not /tmp). If a command is refused, do not retry variations of it: do without it, or ask on the board.",
-    );
-  } else {
-    lines.push("Shell commands run without asking anyone, so take care: work inside your working directory, and ask on the board before deleting anything you did not create.");
-  }
-  lines.push("The daemon's own files (its config, token and database) are not yours to read: if a board tool refuses something, its message says what to do instead.");
-  if (desktop) {
-    lines.push(
-      "Desktop tools, also mcp__daemon__* tools: desktop_screenshot {window?, monitor?, delay_ms?} (prints the PNG's path: open it with your Read tool to see it); desktop_windows {}; desktop_focus {window}; desktop_click {x, y, button?, double?}; desktop_scroll {x, y, direction, amount?}; desktop_type {text}; desktop_key {keys}; desktop_open {target, args?}.",
-      "Example: desktop_open {target: \"https://example.com\"}, then desktop_screenshot {delay_ms: 2000}, then Read the printed path.",
-    );
-  }
-  return lines.join("\n");
 }
 
 export type { Content };

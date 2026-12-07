@@ -84,8 +84,6 @@ export interface BoardDeps {
   memberSocket?: () => MemberSocket | null;
   /** How Claude Code members run (`[drivers.claude]`); read at each run. */
   claude?: () => ClaudeDriverConfig;
-  /** The folder holding the `daemon-board` command for Claude Code members, or null. */
-  boardBin?: () => string | null;
   /** The driver of a member added without one (`default_driver`); "daemon" when unset. */
   defaultDriver?: () => Driver;
   /** The machine's desktop, shared by every board, configured from `[desktop]`. */

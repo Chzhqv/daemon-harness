@@ -1,6 +1,6 @@
 /**
- * Builds `dist/` once, before any test file runs. Tests start the built CLI (`dist/cli/main.js`), and
- * so do the runs they drive (`daemon-board`, `daemon-mcp`). Test files used to build it themselves,
+ * Builds `dist/` once, before any test file runs. Tests start the built CLI (`dist/cli/main.js`).
+ * Test files used to build it themselves,
  * several at once, while other files were running it: a file read half-written could fail a test
  * that had nothing to do with the change.
  */

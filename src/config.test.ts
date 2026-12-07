@@ -74,8 +74,8 @@ allowed_tools = ["Bash"]
 `);
     expect(loadConfig(paths).claude).toEqual({ command: "/opt/claude", permissionMode: "bypassPermissions", allowedTools: ["Bash"] });
     // A configured list is added to, never cut: the board tools and curl always stay.
-    expect(claudeAllowedTools({ allowedTools: ["Bash", "Bash(curl:*)"] })).toEqual(["Bash", "Bash(curl:*)", "mcp__daemon", "Bash(daemon-board:*)"]);
-    expect(claudeAllowedTools({})).toEqual(expect.arrayContaining(["Read", "Bash(curl:*)", "mcp__daemon"]));
+    expect(claudeAllowedTools({ allowedTools: ["Bash", "Bash(curl:*)"] })).toEqual(["Bash", "Bash(curl:*)"]);
+    expect(claudeAllowedTools({})).toEqual(expect.arrayContaining(["Read", "Bash(curl:*)"]));
     await writeConfig(`
 [drivers.claude]
 permission_mode = "yolo"

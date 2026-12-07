@@ -2,14 +2,12 @@
  * Every board of the daemon. Boards are loaded and recovered at startup, before any client connects;
  * after recovery each board schedules, so members whose runs were cut short are woken again.
  */
-import { existsSync, statSync } from "node:fs";
-import { dirname, isAbsolute, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { statSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
 import { ConfigError, loadConfig, modelTier, resolveModel, type ClaudeDriverConfig, type ResolvedModel } from "../config.js";
 import type { StatePaths } from "../paths.js";
 import { HUMAN, MAIN_THREAD, formatBoardId, type BoardId, type BoardInfo } from "../proto/board.js";
 import { BoardError, BoardRuntime, type Driver, type MemberAccess, type MemberSocket } from "./board.js";
-import { writeBoardCommand } from "./drivers/claude.js";
 import { Desktop } from "../desktop/desktop.js";
 import type { BoardStore } from "./store.js";
 
@@ -29,14 +27,6 @@ export interface BoardHubOptions {
   defaultDriver?: Driver;
   /** For tests: a desktop already configured (with a fake runner), instead of `[desktop]`. */
   desktop?: Desktop;
-  /** For tests, which run from the sources: the built CLI that `daemon-board` and `daemon-mcp` start. */
-  cli?: string;
-}
-
-/** The CLI next to this module (dist/cli/main.js), which `daemon-board` runs; null when not built. */
-function builtCli(): string | null {
-  const cli = fileURLToPath(new URL("../cli/main.js", import.meta.url));
-  return existsSync(cli) ? cli : null;
 }
 
 function describe(err: unknown): string {
@@ -66,7 +56,6 @@ export class BoardHub {
     this.#tier = options.modelTier ?? ((id) => this.#tierFromConfig(id));
     this.#retireGraceMs = options.retireGraceMs;
     this.#claude = options.claude;
-    this.#cli = options.cli;
     this.#defaultDriverOption = options.defaultDriver;
     this.#desktopOption = options.desktop;
     this.#desk = options.desktop ?? new Desktop({ screensDir: join(this.#paths.stateDir, "screens") });
@@ -108,8 +97,6 @@ export class BoardHub {
   }
 
   readonly #claude: ClaudeDriverConfig | undefined;
-  readonly #cli: string | undefined;
-  #boardBin: string | null | undefined;
 
   #claudeConfig(): ClaudeDriverConfig {
     if (this.#claude !== undefined) return this.#claude;
@@ -118,19 +105,6 @@ export class BoardHub {
     } catch {
       return {};
     }
-  }
-
-  /** Writes `<stateDir>/bin/daemon-board` once, pointing at this daemon's CLI. */
-  #boardBinDir(): string | null {
-    if (this.#boardBin !== undefined) return this.#boardBin;
-    const cli = this.#cli ?? builtCli();
-    try {
-      this.#boardBin = cli === null ? null : dirname(writeBoardCommand(join(this.#paths.stateDir, "bin"), process.execPath, cli));
-    } catch (err) {
-      this.#logMessage(`could not write the daemon-board command: ${describe(err)}`);
-      this.#boardBin = null;
-    }
-    return this.#boardBin;
   }
 
   /** One value of the config, read now; undefined when the config cannot be read. */
@@ -183,7 +157,6 @@ export class BoardHub {
       memberAccess: () => this.memberAccess,
       memberSocket: () => this.memberSocket,
       claude: () => this.#claudeConfig(),
-      boardBin: () => this.#boardBinDir(),
       defaultDriver: () => this.#defaultDriver(),
       desktop: () => this.#desktop(),
       defaultWorkerModel: () => this.#fromConfig((c) => c.defaultWorkerModel),

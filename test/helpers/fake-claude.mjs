@@ -41,7 +41,7 @@ const member = process.env.DAEMON_MEMBER ?? "?";
 if (process.env.FAKE_CLAUDE_LOG) {
   appendFileSync(
     process.env.FAKE_CLAUDE_LOG,
-    `${JSON.stringify({ member, args, input, cwd: process.cwd(), hasToken: (process.env.DAEMON_MEMBER_TOKEN ?? "").startsWith("dhm_"), env: Object.keys(process.env).sort(), tmp: process.env.TMPDIR ?? null, strict: process.env.DAEMON_STRICT_TOOLS ?? null, path0: (process.env.PATH ?? "").split(":")[0] })}\n`,
+    `${JSON.stringify({ member, args, input, cwd: process.cwd(), hasToken: (process.env.DAEMON_MEMBER_TOKEN ?? "").startsWith("dhm_"), env: Object.keys(process.env).sort(), tmp: process.env.TMPDIR ?? null, strict: process.env.DAEMON_STRICT_TOOLS ?? null })}\n`,
   );
 }
 
