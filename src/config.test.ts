@@ -175,6 +175,17 @@ worker = false
     expect([claudeRoleSwitch(undefined, "lead"), claudeRoleSwitch(undefined, "worker")]).toEqual([false, true]);
   });
 
+  it("loads an old config that still names the MCP tools, or a key that is gone", async () => {
+    await writeConfig(`
+[drivers.claude]
+mcp_server = "daemon-mcp"
+allowed_tools = ["Read", "mcp__daemon", "Bash(daemon-board:*)"]
+`);
+    const c = loadConfig(paths).claude!;
+    expect(c).toEqual({ allowedTools: ["Read", "mcp__daemon", "Bash(daemon-board:*)"] }); // the unknown key is dropped
+    expect(claudeAllowedTools(c)).toEqual(["Read", "mcp__daemon", "Bash(daemon-board:*)", "Bash(curl:*)"]); // old names allow nothing that exists
+  });
+
   it("reads default_driver, and refuses an unknown one", async () => {
     await writeConfig(`default_driver = "claude"`);
     expect(loadConfig(paths).defaultDriver).toBe("claude");
