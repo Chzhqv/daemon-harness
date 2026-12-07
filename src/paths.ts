@@ -5,6 +5,7 @@ export interface StatePaths {
   home: string;
   stateDir: string; // <home>/.local/state/daemon-harness
   socket: string; // <stateDir>/daemon.sock
+  memberSocket: string; // <stateDir>/member.sock: the member API (HTTP and JSON), for a member's own process
   log: string; // <stateDir>/daemon.log
   threadsDir: string; // <stateDir>/threads
   db: string; // <stateDir>/daemon.db: boards, members, posts and traces
@@ -25,6 +26,7 @@ export function statePaths(home: string = homedir()): StatePaths {
     home,
     stateDir,
     socket: join(stateDir, "daemon.sock"),
+    memberSocket: join(stateDir, "member.sock"),
     log: join(stateDir, "daemon.log"),
     threadsDir: join(stateDir, "threads"),
     db: join(stateDir, "daemon.db"),
