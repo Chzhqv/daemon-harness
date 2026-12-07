@@ -213,7 +213,8 @@ describe("shellTool process-group record", () => {
   it("is removed after a spawn failure", async () => {
     await run("true").catch(() => {});
     await run("true", { workdir: "nope" }).catch(() => {});
-    expect(await readdir(ctx.processGroupsDir)).toEqual([]);
+    // No folder is fine too: a command that has already exited (a zombie) gets no record at all.
+    expect(await readdir(ctx.processGroupsDir).catch(() => [])).toEqual([]);
   });
 
   it("is created with mode 0700", async () => {
