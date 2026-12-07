@@ -80,6 +80,15 @@ permission_mode = "yolo"
     expect(() => loadConfig(paths)).toThrow(/drivers.claude.permission_mode is not valid/);
   });
 
+  it("reads default_driver, and refuses an unknown one", async () => {
+    await writeConfig(`default_driver = "claude"`);
+    expect(loadConfig(paths).defaultDriver).toBe("claude");
+    await writeConfig(`default_model = "x/y"`);
+    expect(loadConfig(paths).defaultDriver).toBeUndefined();
+    await writeConfig(`default_driver = "gpt"`);
+    expect(() => loadConfig(paths)).toThrow(/default_driver is not valid/);
+  });
+
   it("returns an empty config for an empty file", async () => {
     await writeConfig("");
     const config = loadConfig(paths);

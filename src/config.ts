@@ -28,6 +28,8 @@ export interface Config {
   serverHttp?: string;
   /** `[drivers.claude]`: how Claude Code members are run. */
   claude?: ClaudeDriverConfig;
+  /** `default_driver`: what runs a member when none is named ("daemon" when unset). */
+  defaultDriver?: "daemon" | "claude";
 }
 
 export interface ClaudeDriverConfig {
@@ -90,6 +92,7 @@ const FileSchema = z.object({
   tiers: z.record(z.string().min(1), z.number().int().min(0)).optional(),
   providers: z.record(z.string(), ProviderSchema).optional(),
   server: z.object({ http: z.string().min(1).optional() }).optional(),
+  default_driver: z.enum(["daemon", "claude"]).optional(),
   drivers: z
     .object({
       claude: z
@@ -144,6 +147,7 @@ export function loadConfig(paths: StatePaths): Config {
   if (result.data.default_model !== undefined) config.defaultModel = result.data.default_model;
   if (result.data.fallback_model !== undefined) config.fallbackModel = result.data.fallback_model;
   if (result.data.server?.http !== undefined) config.serverHttp = result.data.server.http;
+  if (result.data.default_driver !== undefined) config.defaultDriver = result.data.default_driver;
   const claude = result.data.drivers?.claude;
   if (claude !== undefined) {
     config.claude = {
