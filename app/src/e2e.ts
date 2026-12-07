@@ -8,6 +8,7 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import type { Connection, Daemon, LinkState } from "./api.ts";
+import { baseName, crumbs } from "./view.ts";
 
 interface Ctx {
   daemon: Daemon;
@@ -79,11 +80,52 @@ export async function runSelfTest(ctx: Ctx): Promise<void> {
     await waitFor("the board list", () => el("[data-e2e=boards]")?.childElementCount);
   });
 
-  const created = await step("New board dialog creates a board and opens it", async () => {
-    if (ctx.conn.e2e_cwd === null) throw new Error("DAEMON_APP_E2E_CWD is not set");
+  const at = (path: string) => () => el("[data-e2e=folder-path]")?.textContent === path;
+
+  const picked = await step("Browse… walks the folders by clicking and fills in the chosen one", async () => {
+    const target = ctx.conn.e2e_cwd;
+    if (target === null) throw new Error("DAEMON_APP_E2E_CWD is not set");
     click("[data-e2e=new-board]");
     await waitFor("the dialog", () => el<HTMLDialogElement>("#new-board")?.open);
-    fill("#new-board [name=cwd]", ctx.conn.e2e_cwd);
+    click("[data-e2e=browse]");
+    await waitFor("the picker to open at home", () => el<HTMLDialogElement>("#folder-picker")?.open && el("[data-e2e=folder-list] .folder"));
+    // To the top, then down one folder at a time, as a person would.
+    click('[data-crumb="/"]');
+    await waitFor("the top folder", at("/"));
+    for (const hop of crumbs(target).slice(1)) {
+      if (hop.name.startsWith(".") && !el<HTMLInputElement>("[data-e2e=folder-hidden]")!.checked) {
+        click("[data-e2e=folder-hidden]");
+        await waitFor(`${hop.name} to show`, () => el(`[data-dir="${CSS.escape(hop.path)}"]`));
+      }
+      click(`[data-dir="${CSS.escape(hop.path)}"]`);
+      await waitFor(hop.path, at(hop.path));
+    }
+    // Inside: projects are marked, dot-folders show only on request.
+    const names = () => [...document.querySelectorAll("[data-e2e=folder-list] .folder .name")].map((n) => n.textContent);
+    if (names().join(",") !== "alpha,Beta") throw new Error(`expected alpha,Beta; saw ${names().join(",")}`);
+    if (el(`[data-dir="${CSS.escape(`${target}/alpha`)}"] .git`) === null) throw new Error("alpha is not marked as a git project");
+    if (el(`[data-dir="${CSS.escape(`${target}/Beta`)}"] .git`) !== null) throw new Error("Beta is marked as git");
+    click("[data-e2e=folder-hidden]");
+    await waitFor(".secret to show", () => names().includes(".secret"));
+    click("[data-e2e=folder-hidden]");
+    await waitFor(".secret to hide", () => !names().includes(".secret"));
+    // Filter + Enter goes in; Up comes back.
+    fill("[data-e2e=folder-filter]", "alp");
+    el("[data-e2e=folder-filter]")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await waitFor("alpha", at(`${target}/alpha`));
+    click("[data-e2e=folder-up]");
+    await waitFor("back up", at(target));
+    click("[data-e2e=folder-choose]");
+    await waitFor("the picker to close", () => !el<HTMLDialogElement>("#folder-picker")?.open);
+    const field = () => el<HTMLInputElement>("#new-board [name=cwd]")!.value;
+    await waitFor("the folder field to be filled", () => field() === target, 3_000).catch(() => {
+      throw new Error(`the folder field says "${field()}"`);
+    });
+    if (el<HTMLInputElement>("#new-board [name=title]")!.value !== baseName(target)) throw new Error("the title was not filled from the folder name");
+  });
+  if (!picked) return report(ok, lines);
+
+  const created = await step("New board dialog creates a board and opens it", async () => {
     fill("#new-board [name=title]", tag);
     fill("#new-board [name=lead]", "none");
     click("[data-e2e=create-board]");
@@ -104,6 +146,8 @@ export async function runSelfTest(ctx: Ctx): Promise<void> {
 
   await step("the members panel adds a worker", async () => {
     fill("[data-e2e=add-member] [name=handle]", "w1");
+    // Pinned to the daemon driver: one small OpenRouter call, whatever the default driver is.
+    fill("[data-e2e=add-member] [name=driver]", "daemon");
     click("[data-e2e=add-member] [type=submit]");
     await waitFor("@w1 in the members panel", () => el('[data-member="w1"]'));
   });

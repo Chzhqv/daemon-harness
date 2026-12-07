@@ -16,7 +16,8 @@ OUT=$WORK/app.out
 [ -x "$APP" ] || { echo "build the app first: npm run tauri build -- --debug --no-bundle"; exit 2; }
 $CLI daemon status >/dev/null 2>&1 || { echo "start the daemon first: daemon daemon run"; exit 2; }
 
-mkdir -p "$WORK/proj"
+# Folders for the picker check: a git project, a plain folder, a hidden one.
+mkdir -p "$WORK/proj/alpha/.git" "$WORK/proj/Beta" "$WORK/proj/.secret"
 # X11 so the window can be screenshotted with xwd on a Wayland desktop.
 GDK_BACKEND=x11 DAEMON_APP_E2E=1 DAEMON_APP_E2E_CWD="$WORK/proj" "$APP" > "$OUT" 2> "$WORK/app.err" &
 PID=$!
@@ -31,7 +32,7 @@ for _ in $(seq 1 120); do
   [ -n "$BOARD" ] && break
   sleep 0.5
 done
-[ -n "$BOARD" ] || { echo "the app made no board"; kill $PID; exit 1; }
+[ -n "$BOARD" ] || { kill $PID 2>/dev/null || true; wait $PID 2>/dev/null || true; cat "$OUT"; echo "the app made no board"; exit 1; }
 sleep 1
 $CLI post "$BOARD" --wake none -- "hello from the cli" >/dev/null
 
