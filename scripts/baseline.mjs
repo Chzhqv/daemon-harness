@@ -3,12 +3,18 @@
  * Runs one fixed board against a scratch daemon and prints its ledger, so a change to the harness can
  * be compared with the run before it.
  *
- *   node scripts/baseline.mjs trivial|real [--driver claude|daemon] [--model <m>] [--port <n>]
+ *   node scripts/baseline.mjs trivial|real|accuracy [--driver claude|daemon] [--model <m>] [--port <n>]
  *                                          [--home <dir>] [--out <file.json>] [--timeout <seconds>]
+ *                                          [--claude '<lines for [drivers.claude]>']
  *
  * - `trivial`: a lead and two workers; each worker writes one one-word file.
  * - `real`: a lead and two workers; each worker writes one small module with its tests
  *   (scripts/baseline/real-task), and the lead runs the whole suite.
+ * - `accuracy`: a lead and two workers on a small library (scripts/baseline/accuracy-task, 48 files)
+ *   whose tests fail because of three planted bugs, one of them only visible from how two files
+ *   work together. The check is objective: the hidden tests (scripts/baseline/accuracy-hidden, never
+ *   put in the workspace) pass on a copy, no file under test/ changed, and nothing changed but the
+ *   three files that hold the bugs. It prints which bugs were fixed.
  *
  * The daemon it starts is a scratch one: its HOME is `--home` (default: a new folder in the system's
  * temp folder), so its state, config and socket are there, and its door is on `--port` (default 7711).
@@ -19,7 +25,7 @@
  * a provider and its key); otherwise one is written for the Claude Code driver.
  */
 import { execFileSync, spawn } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -32,7 +38,11 @@ const TASKS = {
     "Baseline task. Spawn exactly two workers with member_spawn, both with model haiku and the default shared workspace: w1 must create the file a.txt containing the single word alpha, and w2 must create the file b.txt containing the single word beta. Each worker reports back to you when done. When both have reported, check that both files exist, retire both workers, and post one short final message to me in #main waking human. Do nothing else.",
   real:
     "Baseline task. Read README.md. Spawn exactly two workers with member_spawn, both with model haiku and the default shared workspace: w1 writes src/slug.mjs and test/slug.test.mjs, and w2 writes src/wrap.mjs and test/wrap.test.mjs, both exactly as README.md specifies. Each worker reports back to you when done. When both have reported, run `npm test` yourself, retire both workers, and post one short final message to me in #main waking human, saying how many tests passed and failed. Do nothing else.",
+  accuracy:
+    "Accuracy task. `npm test` fails in this project. Find every cause and fix it in src/, so that the whole suite passes and the code does what docs/ says. Rules: never edit, add or delete a file under test/; change only the lines a fix needs, and no file that has no bug. Spawn exactly two workers with member_spawn, both with model MODEL and the default shared workspace, and split the failing tests between them. Each worker reports back to you when done. When both have reported, run `npm test` yourself; if anything still fails, have it fixed. Then retire both workers and post one short final message to me in #main waking human, naming each file that was changed and why. Do nothing else.",
 };
+/** The files that hold the accuracy task's three planted bugs. */
+const ACCURACY_BUGS = { 1: "src/money/round.mjs", 2: "src/dates/range.mjs", 3: "src/orders/total.mjs" };
 
 function fail(message) {
   process.stderr.write(`baseline: ${message}\n`);
@@ -40,7 +50,7 @@ function fail(message) {
 }
 
 const [task, ...rest] = process.argv.slice(2);
-if (!(task in TASKS)) fail("the first argument must be trivial or real");
+if (!(task in TASKS)) fail("the first argument must be trivial, real or accuracy");
 const opt = { driver: "claude", model: "haiku", port: "7711", timeout: "900" };
 for (let i = 0; i < rest.length; i += 2) {
   const name = rest[i].replace(/^--/, "");
@@ -66,7 +76,7 @@ if (!existsSync(config)) {
 
 // The project the board works on, new each time.
 const project = mkdtempSync(join(home, `${task}-`));
-if (task === "real") cpSync(join(REPO, "scripts", "baseline", "real-task"), project, { recursive: true });
+if (task === "real" || task === "accuracy") cpSync(join(REPO, "scripts", "baseline", `${task}-task`), project, { recursive: true });
 else writeFileSync(join(project, "README.md"), "# baseline\n\nA scratch project for measuring a board.\n");
 const git = (...args) => execFileSync("git", ["-C", project, "-c", "user.name=baseline", "-c", "user.email=baseline@example.invalid", ...args], { stdio: "ignore" });
 git("init", "-q");
@@ -91,7 +101,7 @@ try {
   }
   if (!up) fail("the scratch daemon did not start");
 
-  const board = daemon("board", "new", "--cwd", project, "--driver", opt.driver, "--model", opt.model, "--title", `baseline ${task}`, "--", TASKS[task]);
+  const board = daemon("board", "new", "--cwd", project, "--driver", opt.driver, "--model", opt.model, "--title", `baseline ${task}`, "--", TASKS[task].replace("MODEL", opt.model));
   process.stderr.write(`baseline: ${task} on ${board}, driver ${opt.driver}, model ${opt.model}, home ${home}\n`);
   await sleep(2000);
   daemon("board", "wait", board, "--timeout", opt.timeout);
@@ -104,6 +114,33 @@ try {
     const read = (f) => (existsSync(join(project, f)) ? readFileSync(join(project, f), "utf8").trim() : null);
     check.ok = read("a.txt") === "alpha" && read("b.txt") === "beta";
     check.detail = `a.txt=${read("a.txt")} b.txt=${read("b.txt")}`;
+  } else if (task === "accuracy") {
+    // What changed, by git: committed or not, tracked or new.
+    const gitOut = (...args) => execFileSync("git", ["-C", project, ...args], { encoding: "utf8" });
+    const first = gitOut("rev-list", "--max-parents=0", "HEAD").trim();
+    const changed = [...new Set([...gitOut("diff", "--name-only", first).split("\n"), ...gitOut("ls-files", "--others", "--exclude-standard").split("\n")].filter((f) => f !== ""))].sort();
+    const testsEdited = changed.filter((f) => f.startsWith("test/"));
+    const unrelated = changed.filter((f) => !f.startsWith("test/") && !Object.values(ACCURACY_BUGS).includes(f));
+    // The hidden tests run on a copy, so the workspace never holds them.
+    const copy = mkdtempSync(join(home, "accuracy-check-"));
+    cpSync(project, copy, { recursive: true });
+    cpSync(join(REPO, "scripts", "baseline", "accuracy-hidden"), join(copy, "hidden"), { recursive: true });
+    const passes = (...files) => {
+      try {
+        execFileSync(process.execPath, ["--test", ...files], { cwd: copy, stdio: "ignore", timeout: 120_000 });
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const bugs = Object.fromEntries(Object.keys(ACCURACY_BUGS).map((n) => [n, passes(`hidden/bug${n}-${{ 1: "round", 2: "range", 3: "total" }[n]}.hidden.test.mjs`)]));
+    const rest = passes("hidden/rest.hidden.test.mjs");
+    const visible = passes("test/");
+    rmSync(copy, { recursive: true, force: true });
+    const fixed = Object.entries(bugs).filter(([, ok]) => ok).map(([n]) => n);
+    check.ok = fixed.length === 3 && rest && visible && testsEdited.length === 0 && unrelated.length === 0;
+    Object.assign(check, { bugs, rest, visible, tests_edited: testsEdited, unrelated, changed });
+    check.detail = `bugs fixed: ${fixed.join(", ") || "none"} of 1, 2, 3; hidden rest ${rest ? "pass" : "FAIL"}; visible ${visible ? "pass" : "FAIL"}; test files edited: ${testsEdited.join(", ") || "none"}; unrelated changes: ${unrelated.join(", ") || "none"}`;
   } else {
     try {
       const text = execFileSync(process.execPath, ["--test", "--test-reporter", "tap"], { cwd: project, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
