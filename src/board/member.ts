@@ -103,6 +103,13 @@ const SPAWN_SCHEMA = {
       brief: { type: "string", description: "The complete task: goal, files, constraints, and when to report back." },
       model: { type: "string", description: "Model id; omit for the default model. A worker may only pick a lower tier than its own." },
       effort: { type: "string", enum: ["minimal", "low", "medium", "high", "xhigh", "max"], description: "Reasoning effort; omit for the model's default." },
+      workspace: {
+        type: "string",
+        enum: ["shared", "worktree"],
+        description:
+          'Where it works. "shared" (default): your directory. "worktree": its own git checkout on its own branch daemon/b<board>/<handle>, so workers editing the same repository never overwrite each other. It must commit its work; you then merge its branch (git merge daemon/b<board>/<handle>) before retiring it.',
+      },
+      repo: { type: "string", description: 'With workspace "worktree": the repository folder, relative to the board directory, when it is not the board directory itself.' },
     },
     ["handle", "brief"],
   ),
@@ -142,6 +149,8 @@ const SpawnArgs = z.object({
   brief: z.string(),
   model: z.string().optional(),
   effort: z.string().optional(),
+  workspace: z.enum(["shared", "worktree"]).optional(),
+  repo: z.string().optional(),
 });
 const RetireArgs = z.object({ handle: z.string() });
 const SkillArgs = z.object({ name: z.string() });
@@ -182,15 +191,20 @@ export function memberTools(board: BoardRuntime, handle: Handle): ToolSet {
       case "member_spawn": {
         const a = parse(SpawnArgs, args);
         if (!isMemberHandle(a.handle)) throw new BoardError("EINVALID", `"${a.handle}" is not a valid handle`);
-        board.addMember({
+        const added = await board.spawnMember({
           handle: a.handle,
           permission: "worker",
           owner: handle,
           ...(a.model ? { model: a.model } : {}),
           ...(a.effort ? { effort: a.effort } : {}),
+          ...(a.workspace ? { workspace: a.workspace } : {}),
+          ...(a.repo ? { repo: a.repo } : {}),
         });
-        const r = board.post({ author: handle, thread: "general", body: a.brief, wake: [a.handle] });
-        return { text: `spawned @${a.handle}; brief posted #${r.seq} in #general`, isError: false };
+        const wt = board.worktreeOf(a.handle);
+        const brief = wt === null ? a.brief : `${a.brief}\n\n[worktree] You work in ${added.cwd}, on branch \`${wt.branch}\`. Commit your work there before you report.`;
+        const r = board.post({ author: handle, thread: "general", body: brief, wake: [a.handle] });
+        const where = wt === null ? "" : `; it works on branch ${wt.branch} at ${wt.path}`;
+        return { text: `spawned @${a.handle}${where}; brief posted #${r.seq} in #general`, isError: false };
       }
       case "board_sql": {
         const a = parse(SqlArgs, args);
