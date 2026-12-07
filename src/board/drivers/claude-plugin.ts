@@ -233,7 +233,7 @@ async function filesNote($: EngineInterface): Promise<string> {
   lines.push(
     search.length > 0
       ? '- Search with ' + search.join('/') + '; they need no shell.'
-      : '- Search with rg and find through Bash.',
+      : '- This session has no Grep or Glob tool: search file contents with rg (grep -rn where rg is missing) and file names with find, through Bash.',
   );
   return lines.join('\n');
 }

@@ -5,7 +5,7 @@
  *
  *   DAEMON_REAL_CLAUDE=1 npx vitest run --config vitest.real.config.ts
  */
-import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -106,6 +106,18 @@ describe.runIf(enabled && process.platform === "linux")("real Claude Code: the m
     const ledger = b.ledger();
     expect(ledger.total.cost_usd_micros).toBeGreaterThan(0);
     expect(ledger.total.cache_read + ledger.total.cache_write).toBeGreaterThan(5000);
+  });
+
+  it("follows a rule written only in AGENTS.md, which the daemon delivers", async () => {
+    writeFileSync(join(work, "AGENTS.md"), "# Rules for agents\n\nEvery board post you write must end with this exact last line: `-- rule 7 applied`\n");
+    const b = hub.create({ cwd: work, lead: false });
+    b.addMember({ handle: "w1", permission: "worker", driver: "claude", model: MODEL });
+    b.post({ author: "human", thread: "general", body: "Post one message in #general with board_post, wake [], saying hello.", wake: ["w1"] });
+    await until(() => settles(b, "w1").length === 1, "the worker's run");
+    expect(settles(b, "w1")).toEqual(["done"]);
+    const post = b.posts().find((p) => p.author === "w1");
+    expect(post, "the worker's post").toBeDefined();
+    expect(post!.body.trim()).toMatch(/-- rule 7 applied`?$/);
   });
 
   it("works the same with Code Mode off", async () => {

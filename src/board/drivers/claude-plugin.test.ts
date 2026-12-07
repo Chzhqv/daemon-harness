@@ -55,6 +55,9 @@ describe("the member plugin", () => {
     expect(module).toMatch(/\.catch\(\(\) => \(\{\s*deny: 'Claude Code subagents are off for board members\.',\s*\}\)\)/);
     expect(module).toMatch(/on\('command\.run', \{ command: BLOCKED_COMMANDS \}/);
     expect(module).not.toContain("command.list"); // never asked of a plugin under --print
+    // The files line is built from the tools the session really has: no Grep or Glob, so rg and find.
+    expect(module).toContain("(await $.tool.list()).map((t) => t.name)");
+    expect(module).toContain("This session has no Grep or Glob tool: search file contents with rg (grep -rn where rg is missing) and file names with find, through Bash.");
     // A board tool call forwards only the declared arguments, to the member socket, with the token.
     expect(module).toContain("body: pick(raw, declared(spec))");
     expect(module).toContain("headers['X-Daemon-Member-Token'] = env.token");
