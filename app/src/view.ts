@@ -74,6 +74,9 @@ export function traceLines(event: Raw): TraceLine[] {
     case "model_switched":
       return [at({ kind: "note", text: `${String(event["from"])} failed; switched to ${String(event["to"])}`, full: String(event["error"]) })];
     case "run_settled": {
+      if (typeof event["held_through"] === "number") {
+        return [at({ kind: "error", text: `Run ${String(run)} stopped at a usage limit; on hold until someone wakes it`, full: String(event["error"] ?? "") })];
+      }
       const reason = String(event["reason"]);
       const err = event["error"] ? `: ${String(event["error"])}` : "";
       return [at({ kind: reason === "done" ? "run" : "error", text: `Run ${String(run)} ${reason === "done" ? "finished" : reason}${err}` })];

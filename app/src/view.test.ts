@@ -8,6 +8,7 @@ describe("traceLines", () => {
     expect(traceLines({ type: "run_started", run: 3, trigger: { kind: "resumed", seq: 7, from: "lead" } })[0]!.text).toMatch(/resumed after an interruption/);
     expect(traceLines({ type: "run_settled", run: 2, reason: "done" })[0]).toMatchObject({ kind: "run", text: "Run 2 finished" });
     expect(traceLines({ type: "run_settled", run: 2, reason: "error", error: "boom" })[0]).toMatchObject({ kind: "error", text: "Run 2 error: boom" });
+    expect(traceLines({ type: "run_settled", run: 4, reason: "error", error: "You've hit your limit", held_through: 30 })[0]).toMatchObject({ kind: "error", text: "Run 4 stopped at a usage limit; on hold until someone wakes it", full: "You've hit your limit" });
   });
 
   it("shows tool calls by name, results, and keeps the whole text for a click", () => {
