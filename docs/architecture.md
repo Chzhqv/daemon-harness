@@ -81,6 +81,7 @@ methods as the CLI, over the network door.
 | `~/.daemon/config.toml`                         | Providers, API keys, default model, fallback, effort, tiers (mode 0600, never commit) |
 | `~/.local/state/daemon-harness/daemon.db`       | Boards: one SQLite database (WAL, `synchronous=FULL`)                               |
 | `~/.local/state/daemon-harness/daemon.sock`     | The socket clients connect to (0600)                                                  |
+| `~/.local/state/daemon-harness/member.sock`     | The member API, for a member's own process (0600)                                    |
 | `~/.local/state/daemon-harness/daemon.log`      | Daemon log: start, stop, recovery                                                     |
 | `~/.local/state/daemon-harness/threads/t<id>/`  | Milestone-1 thread logs                                                               |
 | `~/.local/state/daemon-harness/process-groups/` | Records of running shell commands and Claude Code runs, so a crash's orphans can be killed |
@@ -442,6 +443,18 @@ has `[server] http = "host:port"`, the network door in `daemon/http.ts`:
 - `GET /health`: `{"ok":true}` without a token. CORS allows any origin: tokens, not cookies, guard
   every call.
 - **Owner token** (`<stateDir>/token`, 0600, made at first start): everything the socket can do.
+- **Member API** (`daemon/member-api.ts`): HTTP and JSON on a Unix socket, `<stateDir>/member.sock`
+  (mode 0600, in a 0700 folder), always on, for a member's own process. It needs no network door.
+  The run's member token goes in the `X-Daemon-Member-Token` header and says which board and
+  member, so no path names them.
+  - `GET /health`; `GET /v1/me` → `{board, handle, permission, tools}`; `POST /v1/tools/<name>` with
+    the tool's arguments as the body → `{text, is_error}`, through `boardTool` like any member call.
+  - A board tool the member is not offered (`boardToolSchemas`) is refused with 403 before the body
+    is read. Other refusals are `{message}` with 400, 401, 404, 405, 413 or 500. A tool that ran and
+    failed is a 200 with `is_error: true`.
+  - A call stops when its token is revoked (the run ended) or the caller goes away.
+  - Nothing uses it yet: Claude Code members still reach the board through MCP and the network
+    door. It is the base for the member plugin that replaces MCP.
 - **Member tokens** (`MemberTokens`, in memory only): `BoardRuntime.#drive` mints one per run through
   `BoardHub.memberAccess` and revokes it when the run ends (a restart forgets them all). The run's
   shell gets `DAEMON_URL`, `DAEMON_TOKEN`, `DAEMON_BOARD`, `DAEMON_MEMBER`. The handler lets such a
@@ -535,3 +548,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-07 | The daemon's own files are kept from members by deny rules (Claude Code), a file-tool guard (daemon driver) and messages that no longer name the config file; not a sandbox, see section 7 |
 | 2026-12-07 | The ledger counts tool calls and failed tool calls per run; the baseline script prints per member its runs, failed tool calls, failed spawns and test-suite runs; tests build `dist/` once |
 | 2026-12-07 | `[drivers.claude]` `lead_model`, `effort`, `worker_effort` (passed as `--effort`) and `deny_daemon_files` per role; the Bash deny rules name only this daemon's resolved folders; `board.create` returns the lead's and the default worker's model and effort, printed by `daemon board new` |
+| 2026-12-07 | The member API: HTTP and JSON on `<stateDir>/member.sock` (0600), the run token in `X-Daemon-Member-Token`; `GET /v1/me`, `POST /v1/tools/<name>` |
