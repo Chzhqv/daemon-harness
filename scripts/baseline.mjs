@@ -174,13 +174,15 @@ try {
         failed.push(calls.get(e.call_id) ?? "?");
       }
     }
-    members[m.handle] = { runs: m.runs, failed_calls: failed, failed_spawns: failed.filter((n) => n.endsWith("member_spawn")).length, test_runs: testRuns };
+    // The kinds of failure come from the ledger: a command that exited non-zero, one that could not
+    // run or was killed or timed out, and a board or file tool that was refused or called wrongly.
+    members[m.handle] = { runs: m.runs, failed_calls: failed, failed_exit: m.failed_exit, failed_killed: m.failed_killed, failed_refused: m.failed_refused, failed_spawns: failed.filter((n) => n.endsWith("member_spawn")).length, test_runs: testRuns };
   }
   writeFileSync(out, `${JSON.stringify({ task, driver: opt.driver, model: opt.model, check, posts, members, ledger }, null, 2)}\n`);
 
   process.stdout.write(`${daemon("board", "cost", board)}\n`);
   for (const [handle, m] of Object.entries(members)) {
-    process.stdout.write(`@${handle}: ${m.runs} run${m.runs === 1 ? "" : "s"}, ${m.failed_calls.length} failed tool call${m.failed_calls.length === 1 ? "" : "s"}${m.failed_calls.length > 0 ? ` (${m.failed_calls.join(", ")})` : ""}, ${m.failed_spawns} failed spawn${m.failed_spawns === 1 ? "" : "s"}, ${m.test_runs} test-suite run${m.test_runs === 1 ? "" : "s"}\n`);
+    process.stdout.write(`@${handle}: ${m.runs} run${m.runs === 1 ? "" : "s"}, failed tool calls: ${m.failed_exit} exited non-zero, ${m.failed_killed} killed or not run, ${m.failed_refused} refused${m.failed_calls.length > 0 ? ` (${m.failed_calls.join(", ")})` : ""}, ${m.failed_spawns} failed spawn${m.failed_spawns === 1 ? "" : "s"}, ${m.test_runs} test-suite run${m.test_runs === 1 ? "" : "s"}\n`);
   }
   process.stdout.write(`task check: ${check.ok ? "ok" : "FAILED"} (${check.detail})\nledger: ${out}\n`);
   code = check.ok ? 0 : 1;

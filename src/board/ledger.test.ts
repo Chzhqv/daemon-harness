@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import type { TraceEnvelope, TraceEvent } from "../proto/board.js";
 import type { Usage } from "../proto/events.js";
 import { renderLedger } from "../cli/board.js";
-import { boardLedger, memberRuns } from "./ledger.js";
+import { boardLedger, failureKind, memberRuns, onlyReads, startsWithCd } from "./ledger.js";
 
 const usage = (input: number, cache_write: number, cache_read: number, output: number, cost = 0): Usage => ({
   input,
@@ -54,6 +54,70 @@ describe("the board ledger", () => {
     ]);
     expect(l.runs.map((r) => [r.tool_calls, r.failed_calls])).toEqual([[2, 1], [0, 0]]);
     expect(l.total).toMatchObject({ runs: 2, calls: 3, tool_calls: 2, failed_calls: 1, input: 7, cache_write: 160, cache_read: 2600, output: 21, cost_usd_micros: 650, duration_ms: 1100, errors: 1 });
+  });
+
+  it("splits failed calls by kind, and counts how the shell was used", () => {
+    const call = (id: string, name: string, args: Record<string, unknown>): TraceEvent => ({
+      type: "assistant_message",
+      run: 1,
+      model: "claude/haiku",
+      content: [{ type: "tool_call", id, code: `$daemon-native ${JSON.stringify({ name, args })}` }],
+      usage: usage(0, 0, 0, 0),
+      stop: "tool_use",
+    });
+    const result = (id: string, text: string, is_error: boolean, ms = 5): TraceEvent => ({ type: "tool_result", call_id: id, cell: 0, content: [{ type: "text", text }], is_error, ms });
+    const w1 = trace("w1", [
+      [1000, started(1)],
+      [1010, call("a", "Bash", { command: "cd /work && cat README.md | head -5" })],
+      [1020, result("a", "# readme", false)],
+      [1030, call("b", "Bash", { command: "npm test" })],
+      [1040, result("b", "Exit code 1\n1 failing", true)],
+      [1050, call("c", "Bash", { command: "npm test" })], // the same command again
+      [1060, result("c", "Command timed out after 2m 0s", true, 120_000)],
+      [1070, call("d", "board_post", {})],
+      [1080, result("d", "EINVALID: thread is needed", true)],
+      [1090, call("e", "Edit", { file_path: "a", old_string: "x", new_string: "y" })],
+      [1100, result("e", "<tool_use_error>String to replace not found</tool_use_error>", true)],
+      [2000, { type: "run_settled", run: 1, reason: "done", cursor: 1 }],
+    ]);
+    // A daemon-driver member: its shell says `exit 3`, and it repeats the other member's command.
+    const w2 = trace("w2", [
+      [3000, started(1)],
+      [3010, call("f", "shell", { command: "npm test" })],
+      [3020, result("f", "exit 3\nstderr:\nboom", true)],
+      [3030, call("g", "shell", { command: "sleep 300" })],
+      [3040, result("g", "exit none (killed after 200 ms), timedOut: true", true)],
+      // Calls made from one Code Mode script: recorded together when it ends, 90 s after the row before.
+      [93_040, call("h", "Bash", { command: "ls src && rg -n TODO src" })],
+      [93_040, result("h", "src", false, 0)],
+      [93_040, call("i", "Bash", { command: "sed -i s/a/b/ src/x.mjs" })],
+      [93_040, result("i", "", false, 0)],
+      [94_000, { type: "run_settled", run: 1, reason: "done", cursor: 1 }],
+    ]);
+    const l = boardLedger(1, [{ handle: "w1", driver: "claude", trace: w1 }, { handle: "w2", driver: "daemon", trace: w2 }]);
+    const kinds = (t: { failed_calls: number; failed_exit: number; failed_killed: number; failed_refused: number }): number[] => [t.failed_calls, t.failed_exit, t.failed_killed, t.failed_refused];
+    const shell = (t: { shell_calls: number; shell_reads: number; shell_cd: number; shell_long: number; shell_repeats: number }): number[] => [t.shell_calls, t.shell_reads, t.shell_cd, t.shell_long, t.shell_repeats];
+    expect(l.runs.map(kinds)).toEqual([[4, 1, 1, 2], [2, 1, 1, 0]]);
+    expect(l.runs.map(shell)).toEqual([[3, 1, 1, 1, 1], [4, 1, 0, 1, 1]]);
+    expect(kinds(l.total)).toEqual([6, 2, 2, 2]);
+    expect(shell(l.total)).toEqual([7, 2, 1, 2, 2]);
+    // Alone, the second member has not seen `npm test` before.
+    expect(memberRuns({ handle: "w2", driver: "daemon", trace: w2 })[0]!.shell_repeats).toBe(0);
+    expect(renderLedger(l).at(-1)).toBe("shell: 7 commands; 2 only read or search; 1 start with cd; 2 ran over 60 s; 2 repeat an earlier one");
+  });
+
+  it("knows a command that only reads, one that starts with cd, and how a call failed", () => {
+    for (const c of ["cat a", "cd src && rg -n foo . | head -20", "ls -la; find . -name '*.ts'", "sed -n 1,20p a.ts", "grep -rn x src 2>/dev/null", "tail -5 log > /dev/null"]) expect(onlyReads(c), c).toBe(true);
+    for (const c of ["npm test", "cat a > b", "sed -i s/a/b/ f", "find . -delete", "ls && rm -rf x", "cd src", "echo hi | cat", "find . -exec rm {} ;"]) expect(onlyReads(c), c).toBe(false);
+    expect(startsWithCd("cd '/a b/c' && npm test")).toBe(true);
+    expect(startsWithCd("cd /a/b; ls")).toBe(false);
+    expect(startsWithCd("npm test && cd x")).toBe(false);
+    expect(failureKind("Bash", "Exit code 2\nls: cannot access")).toBe("failed_exit");
+    expect(failureKind("shell", "exit 127\nstderr:")).toBe("failed_exit");
+    expect(failureKind("shell", "exit none (killed)")).toBe("failed_killed");
+    expect(failureKind("Bash", "Command timed out after 2m")).toBe("failed_killed");
+    expect(failureKind("Read", "File does not exist.")).toBe("failed_refused");
+    expect(failureKind(null, "anything")).toBe("failed_refused");
   });
 
   it("shows an open run as running, an interrupted one with what it spent, a resumed and a held one", () => {
@@ -116,7 +180,8 @@ describe("the board ledger", () => {
     ]);
     expect(l.total).toMatchObject({ runs: 5, calls: 15, input: 30, cache_write: 57449, cache_read: 396639, cost_usd_micros: 16857 });
     const table = renderLedger(l);
-    expect(table[0]).toMatch(/^member\s+run\s+model\s+calls\s+tools\s+failed\s+input\s+cache write\s+cache read\s+output\s+cost\s+time\s+outcome$/);
-    expect(table.at(-1)).toMatch(/^b1\s+all\s+15\s+0\s+0\s+30\s+57,449\s+396,639\s+\d+\s+\$0\.0169\s+[\d.]+s\s+5 runs$/);
+    expect(table[0]).toMatch(/^member\s+run\s+model\s+calls\s+tools\s+exit\s+killed\s+refused\s+input\s+cache write\s+cache read\s+output\s+cost\s+time\s+outcome$/);
+    expect(table.at(-1)).toMatch(/^shell: 0 commands; 0 only read or search; 0 start with cd; 0 ran over 60 s; 0 repeat an earlier one$/);
+    expect(table.at(-2)).toMatch(/^b1\s+all\s+15\s+0\s+0\s+0\s+0\s+30\s+57,449\s+396,639\s+\d+\s+\$0\.0169\s+[\d.]+s\s+5 runs$/);
   });
 });

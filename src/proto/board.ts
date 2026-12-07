@@ -302,6 +302,29 @@ export interface BoardInfo {
 
 const Count = z.number().int().nonnegative();
 
+/**
+ * The failed calls by kind (they add up to `failed_calls`), and what the shell was used for. Absent in
+ * a ledger written before these were counted.
+ */
+const ShellCountsShape = {
+  /** A shell command that ran and exited non-zero. */
+  failed_exit: Count.default(0),
+  /** A shell command that could not run, was killed or timed out. */
+  failed_killed: Count.default(0),
+  /** A board, file or other tool that was refused or called wrongly. */
+  failed_refused: Count.default(0),
+  /** Shell commands. */
+  shell_calls: Count.default(0),
+  /** Shell commands that only read or search: cat, sed, head, tail, rg, grep, find, ls. */
+  shell_reads: Count.default(0),
+  /** Shell commands that start with `cd <dir> &&`. */
+  shell_cd: Count.default(0),
+  /** Shell commands that ran longer than 60 s. */
+  shell_long: Count.default(0),
+  /** Shell commands identical to an earlier one on the same board. */
+  shell_repeats: Count.default(0),
+};
+
 const LedgerTotalsShape = {
   runs: Count,
   /** Model calls. */
@@ -309,6 +332,7 @@ const LedgerTotalsShape = {
   /** Tool calls that were answered, and how many of those answers were errors. */
   tool_calls: Count,
   failed_calls: Count,
+  ...ShellCountsShape,
   /** Input tokens that were neither read from nor written to the cache. */
   input: Count,
   cache_read: Count,
@@ -334,6 +358,7 @@ export const LedgerRunSchema = z.looseObject({
   calls: Count,
   tool_calls: Count,
   failed_calls: Count,
+  ...ShellCountsShape,
   input: Count,
   cache_read: Count,
   cache_write: Count,

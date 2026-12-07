@@ -148,13 +148,20 @@ const thousands = (n: number): string => n.toLocaleString("en-US");
 const dollars = (micros: number): string => `$${(micros / 1_000_000).toFixed(4)}`;
 const seconds = (ms: number | null): string => (ms === null ? "-" : `${(ms / 1000).toFixed(1)}s`);
 
-/** The ledger as a table: one line per run, one per member, and the board's total. */
+/**
+ * The ledger as a table: one line per run, one per member, and the board's total, then one line on
+ * how the shell was used. Failed tool calls are in three columns: `exit` (a command that ran and
+ * exited non-zero), `killed` (one that could not run, was killed or timed out) and `refused` (a
+ * board, file or other tool that was refused or called wrongly).
+ */
 export function renderLedger(l: BoardLedger): string[] {
-  const head = ["member", "run", "model", "calls", "tools", "failed", "input", "cache write", "cache read", "output", "cost", "time", "outcome"];
-  const tokens = (t: { calls: number; tool_calls: number; failed_calls: number; input: number; cache_write: number; cache_read: number; output: number; cost_usd_micros: number }): string[] => [
+  const head = ["member", "run", "model", "calls", "tools", "exit", "killed", "refused", "input", "cache write", "cache read", "output", "cost", "time", "outcome"];
+  const tokens = (t: { calls: number; tool_calls: number; failed_exit: number; failed_killed: number; failed_refused: number; input: number; cache_write: number; cache_read: number; output: number; cost_usd_micros: number }): string[] => [
     thousands(t.calls),
     thousands(t.tool_calls),
-    thousands(t.failed_calls),
+    thousands(t.failed_exit),
+    thousands(t.failed_killed),
+    thousands(t.failed_refused),
     thousands(t.input),
     thousands(t.cache_write),
     thousands(t.cache_read),
@@ -178,9 +185,10 @@ export function renderLedger(l: BoardLedger): string[] {
     ...(t.resumed > 0 ? [`${t.resumed} resumed`] : []),
   ];
   rows.push([formatBoardId(l.board), "all", "", ...tokens(t), seconds(t.duration_ms), [`${t.runs} run${t.runs === 1 ? "" : "s"}`, ...odd].join(", ")]);
-  const numeric = new Set([1, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+  const numeric = new Set([1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
   const width = head.map((_, i) => Math.max(...rows.map((r) => r[i]!.length)));
-  return rows.map((r) => r.map((c, i) => (numeric.has(i) ? c.padStart(width[i]!) : c.padEnd(width[i]!))).join("  ").trimEnd());
+  const table = rows.map((r) => r.map((c, i) => (numeric.has(i) ? c.padStart(width[i]!) : c.padEnd(width[i]!))).join("  ").trimEnd());
+  return [...table, `shell: ${thousands(t.shell_calls)} commands; ${thousands(t.shell_reads)} only read or search; ${thousands(t.shell_cd)} start with cd; ${thousands(t.shell_long)} ran over 60 s; ${thousands(t.shell_repeats)} repeat an earlier one`];
 }
 
 /** `daemon board cost`: where a board's tokens, money and time went. */
