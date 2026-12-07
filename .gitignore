@@ -5,3 +5,5 @@ dist
 coverage
 *.tsbuildinfo
 research
+app/src-tauri/target
+app/src-tauri/gen

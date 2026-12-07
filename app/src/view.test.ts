@@ -1,0 +1,52 @@
+/** Phase I: the app's pure helpers (what the diary and panels show). */
+import { describe, expect, it } from "vitest";
+import { costOf, defaultWake, modelLabel, money, oneLine, traceLines } from "./view.ts";
+
+describe("traceLines", () => {
+  it("tells a run's story in plain words", () => {
+    expect(traceLines({ type: "run_started", run: 2, trigger: { kind: "notified", seq: 7, from: "lead" } })).toEqual([{ kind: "run", text: "Run 2 started: woken by @lead (post #7)", run: 2 }]);
+    expect(traceLines({ type: "run_started", run: 3, trigger: { kind: "resumed", seq: 7, from: "lead" } })[0]!.text).toMatch(/resumed after an interruption/);
+    expect(traceLines({ type: "run_settled", run: 2, reason: "done" })[0]).toMatchObject({ kind: "run", text: "Run 2 finished" });
+    expect(traceLines({ type: "run_settled", run: 2, reason: "error", error: "boom" })[0]).toMatchObject({ kind: "error", text: "Run 2 error: boom" });
+  });
+
+  it("shows tool calls by name, results, and keeps the whole text for a click", () => {
+    const call = traceLines({
+      type: "assistant_message",
+      run: 1,
+      content: [
+        { type: "text", text: "Let me look." },
+        { type: "tool_call", id: "c1", code: '$daemon-native {"name":"shell","args":{"command":"ls"}}' },
+      ],
+    });
+    expect(call.map((l) => [l.kind, l.text])).toEqual([
+      ["model", "Let me look."],
+      ["call", '→ shell {"command":"ls"}'],
+    ]);
+    const long = "x".repeat(500);
+    const result = traceLines({ type: "tool_result", content: [{ type: "text", text: long }], is_error: false, ms: 12 })[0]!;
+    expect(result.kind).toBe("result");
+    expect(result.text.length).toBeLessThan(170);
+    expect(result.full).toBe(long);
+    expect(traceLines({ type: "tool_result", content: [{ type: "text", text: "EPERM: no" }], is_error: true, ms: 1 })[0]!.kind).toBe("error");
+    expect(traceLines({ type: "context", kind: "wake", text: "New posts" })[0]!.text).toBe("Read the new posts: New posts");
+  });
+});
+
+describe("panels", () => {
+  it("sums cost, names models, and picks the default wake", () => {
+    expect(costOf([{ type: "assistant_message", usage: { cost_usd_micros: 1500 } }, { type: "compacted", usage: { cost_usd_micros: 500 } }, { type: "tool_result" }])).toBeCloseTo(0.002);
+    expect(money(0)).toBe("$0");
+    expect(money(0.0052)).toBe("$0.0052");
+    expect(money(1.5)).toBe("$1.50");
+    expect(modelLabel("claude", "claude/sonnet")).toBe("Claude Code · sonnet");
+    expect(modelLabel("daemon", "openrouter/anthropic/claude-haiku-5.5")).toBe("anthropic/claude-haiku-5.5");
+    const members = [
+      { handle: "lead", permission: "orchestrator", status: { state: "waiting" } },
+      { handle: "w1", permission: "worker", status: { state: "waiting" } },
+    ];
+    expect(defaultWake("main", members)).toEqual(["lead"]);
+    expect(defaultWake("general", members)).toEqual([]);
+    expect(oneLine("a\n\n  b", 10)).toBe("a b");
+  });
+});
