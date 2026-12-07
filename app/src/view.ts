@@ -138,3 +138,19 @@ export function filterFolders<T extends { name: string }>(folders: readonly T[],
 export function baseName(path: string): string {
   return path.split("/").filter((p) => p !== "").pop() ?? path;
 }
+
+/**
+ * Multi-select in a list, like a file manager: Ctrl (or Cmd) toggles one item, Shift adds the run
+ * from the anchor (the last item clicked) to this one. `order` is the list as shown.
+ */
+export function selectClick(selected: ReadonlySet<number>, order: readonly number[], id: number, mode: "toggle" | "range", anchor: number | null): Set<number> {
+  const next = new Set(selected);
+  if (mode === "range" && anchor !== null && order.includes(anchor) && order.includes(id)) {
+    const [a, b] = [order.indexOf(anchor), order.indexOf(id)].sort((x, y) => x - y);
+    for (const x of order.slice(a, b! + 1)) next.add(x);
+    return next;
+  }
+  if (next.has(id)) next.delete(id);
+  else next.add(id);
+  return next;
+}

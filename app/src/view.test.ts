@@ -1,6 +1,6 @@
 /** Phase I: the app's pure helpers (what the diary and panels show). */
 import { describe, expect, it } from "vitest";
-import { baseName, costOf, crumbs, defaultWake, filterFolders, modelLabel, money, oneLine, traceLines } from "./view.ts";
+import { baseName, costOf, crumbs, defaultWake, filterFolders, modelLabel, money, oneLine, selectClick, traceLines } from "./view.ts";
 
 describe("traceLines", () => {
   it("tells a run's story in plain words", () => {
@@ -64,5 +64,20 @@ describe("folder picker helpers", () => {
     expect(filterFolders(folders, "ALP").map((f) => f.name)).toEqual(["Alpha", "alphabet"]);
     expect(filterFolders(folders, "  ")).toHaveLength(3);
     expect(baseName("/home/me/code/")).toBe("code");
+  });
+});
+
+describe("multi-select", () => {
+  it("toggles with Ctrl and adds a range with Shift", () => {
+    const order = [5, 4, 3, 2, 1];
+    let sel = selectClick(new Set(), order, 4, "toggle", null);
+    expect([...sel]).toEqual([4]);
+    sel = selectClick(sel, order, 2, "toggle", 4);
+    expect([...sel].sort()).toEqual([2, 4]);
+    sel = selectClick(sel, order, 4, "toggle", 2);
+    expect([...sel]).toEqual([2]);
+    expect([...selectClick(new Set([5]), order, 2, "range", 5)].sort()).toEqual([2, 3, 4, 5]);
+    expect([...selectClick(new Set(), order, 5, "range", 3)].sort()).toEqual([3, 4, 5]); // upwards too
+    expect([...selectClick(new Set(), order, 3, "range", null)]).toEqual([3]); // no anchor: a toggle
   });
 });
