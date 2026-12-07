@@ -8,6 +8,7 @@
  *
  * A run holds no reference to any client connection: closing a client never stops a run.
  */
+import { resolve as resolvePath } from "node:path";
 import { EFFORTS, type ResolvedModel } from "../config.js";
 import { runLoop, type RunLog, type RunResult } from "../agent/loop.js";
 import { COMPACTED_PREFIX, INTERRUPTED_TEXT } from "../agent/context.js";
@@ -42,6 +43,7 @@ import {
 import { BoardFold, deliverable, type Deliverable, type FoldMember, type FoldThread } from "./fold.js";
 import { memberPrompt, memberTools, renderPost } from "./member.js";
 import { boardSql, type SqlOutcome } from "./sql.js";
+import { cleanupWorktree, createWorktree, worktreeOf, WorktreeError, type WorktreeInfo } from "./worktree.js";
 import type { BoardStore } from "./store.js";
 
 export type BoardErrorCode = "ENOTFOUND" | "EPERM" | "EINVALID";
@@ -234,6 +236,10 @@ export class BoardRuntime {
     model?: string;
     effort?: string;
     owner?: Handle | null;
+    /** Where the member works; default the board's cwd. */
+    cwd?: string;
+    /** The worktree the member works in, recorded in its options. */
+    worktree?: WorktreeInfo;
   }): MemberInfo {
     const { handle, permission } = params;
     if (!isMemberHandle(handle)) {
@@ -264,13 +270,88 @@ export class BoardRuntime {
         driver: "daemon",
         permission,
         owner,
-        cwd: this.fold.cwd,
-        options: { model: model.id, ...(params.effort !== undefined ? { effort: params.effort } : {}) },
+        cwd: params.cwd ?? this.fold.cwd,
+        options: {
+          model: model.id,
+          ...(params.effort !== undefined ? { effort: params.effort } : {}),
+          ...(params.worktree !== undefined ? { worktree: { ...params.worktree } } : {}),
+        },
       },
     ];
     if (permission === "orchestrator") events.push({ type: "thread_participants_added", thread: MAIN_THREAD, handles: [handle] });
     this.#commit(events);
     return this.members().find((m) => m.handle === handle)!;
+  }
+
+  /**
+   * Adds a member, first giving it its own git worktree when `workspace` is "worktree". `repo` names a
+   * repository folder inside the board's directory, for a board whose directory holds several.
+   */
+  async spawnMember(
+    params: Parameters<BoardRuntime["addMember"]>[0] & { workspace?: "shared" | "worktree"; repo?: string },
+  ): Promise<MemberInfo> {
+    const { workspace, repo, ...rest } = params;
+    if (workspace !== "worktree") return this.addMember(rest);
+    if (!isMemberHandle(rest.handle) || this.fold.members.has(rest.handle)) return this.addMember(rest); // its own refusal
+    const from = repo === undefined ? this.fold.cwd : resolvePath(this.fold.cwd, repo);
+    let wt: WorktreeInfo & { cwd: string };
+    try {
+      wt = await createWorktree({ from, stateDir: this.#deps.paths.stateDir, board: this.id, handle: rest.handle });
+    } catch (err) {
+      if (err instanceof WorktreeError) throw new BoardError("EINVALID", err.message);
+      throw err;
+    }
+    const { cwd, ...info } = wt;
+    try {
+      return this.addMember({ ...rest, cwd, worktree: info });
+    } catch (err) {
+      await cleanupWorktree(info); // nothing was done in it yet
+      throw err;
+    }
+  }
+
+  /** The worktree a member works in, or null. */
+  worktreeOf(handle: Handle): WorktreeInfo | null {
+    return worktreeOf(this.fold.members.get(handle)?.options ?? {});
+  }
+
+  /**
+   * Removes the worktrees of retired members when nothing would be lost (clean and merged). Called
+   * after a retire and at start-up. Returns what was kept and why.
+   */
+  async tidyWorktrees(handles?: readonly Handle[]): Promise<{ handle: Handle; worktree: WorktreeInfo; reason: string }[]> {
+    const kept: { handle: Handle; worktree: WorktreeInfo; reason: string }[] = [];
+    for (const m of this.fold.members.values()) {
+      if (m.retired === null || (handles !== undefined && !handles.includes(m.handle))) continue;
+      const w = worktreeOf(m.options);
+      if (w === null) continue;
+      const r = await cleanupWorktree(w);
+      if (!r.removed) kept.push({ handle: m.handle, worktree: w, reason: r.reason });
+    }
+    return kept;
+  }
+
+  async #tidyAfterRetire(order: readonly Handle[], by: Handle): Promise<void> {
+    let kept: Awaited<ReturnType<BoardRuntime["tidyWorktrees"]>>;
+    try {
+      kept = await this.tidyWorktrees(order);
+    } catch (err) {
+      this.#deps.logMessage(`${formatBoardId(this.id)}: could not tidy worktrees: ${describe(err)}`);
+      return;
+    }
+    if (kept.length === 0 || this.#stopping) return;
+    const lines = kept.map((k) => `- @${k.handle}: branch \`${k.worktree.branch}\` at ${k.worktree.path} is kept: ${k.reason}`);
+    const wake = by !== HUMAN && by !== SYSTEM && this.fold.members.get(by)?.retired === null ? [by] : [];
+    try {
+      this.post({
+        author: SYSTEM,
+        thread: GENERAL_THREAD,
+        body: ["[worktree] Retired members' work is still on disk:", ...lines, "Merge or discard it; a merged, clean worktree is removed at the next retire or daemon start."].join("\n"),
+        wake,
+      });
+    } catch (err) {
+      this.#deps.logMessage(`${formatBoardId(this.id)}: could not post the worktree note: ${describe(err)}`);
+    }
   }
 
   /** A worker may start only workers on a strictly lower tier than its own model. */
@@ -405,6 +486,7 @@ export class BoardRuntime {
       );
       const events: BoardEvent[] = order.map((h) => ({ type: "member_retired", handle: h, by, reason: reasons.get(h) ?? "done" }));
       this.#commit(events);
+      await this.#tidyAfterRetire(order, by);
     } finally {
       for (const h of order) this.#retiring.delete(h);
     }

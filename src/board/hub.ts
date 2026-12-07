@@ -102,6 +102,19 @@ export class BoardHub {
   /** Wakes whoever has something pending on every board. */
   startAll(): void {
     for (const b of this.#boards.values()) b.schedule();
+    void this.tidyWorktrees();
+  }
+
+  /** Removes the merged, clean worktrees of members retired while the daemon was down or busy. */
+  async tidyWorktrees(): Promise<void> {
+    for (const b of this.#boards.values()) {
+      try {
+        const kept = await b.tidyWorktrees();
+        for (const k of kept) this.#logMessage(`board ${b.id}: kept the worktree of @${k.handle}: ${k.reason}`);
+      } catch (err) {
+        this.#logMessage(`board ${b.id}: could not tidy worktrees: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
   }
 
   create(params: { cwd: string; title?: string | null; leadModel?: string; lead?: boolean; text?: string }): BoardRuntime {
