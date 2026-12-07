@@ -232,6 +232,75 @@ describe("a Claude Code member", () => {
     expect(settles(b, "w2")[0]).toMatch(/^error: .*fake-claude.mjs exited with 3 before finishing: fake claude: exiting early/);
   });
 
+  it("counts each run's own cost, though Claude Code reports the whole session's", async () => {
+    await script({ w1: [[{ total: 0.5 }, { text: "one" }], [{ total: 0.8 }, { text: "two" }]] });
+    b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
+    b.post({ author: "human", thread: "general", body: "first", wake: ["w1"] });
+    await until(() => settles(b, "w1").length === 1, "run 1");
+    b.post({ author: "human", thread: "general", body: "second", wake: ["w1"] });
+    await until(() => settles(b, "w1").length === 2, "run 2");
+    const usage = store
+      .traceEnvelopes(b.id, "w1")
+      .map((t) => t.event)
+      .filter((e) => e.type === "assistant_message")
+      .map((e) => (e.type === "assistant_message" ? [e.usage.cost_usd_micros, e.usage["session_cost_usd_micros"]] : []));
+    expect(usage).toEqual([
+      [500_000, 500_000],
+      [300_000, 800_000], // 0.8 for the session, of which 0.5 was run 1
+    ]);
+  });
+
+  it("goes on from a session whose cost was kept the old way: the last run's cost was the total", async () => {
+    await script({ w1: [[{ total: 4.2 }, { text: "more" }]] });
+    b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
+    store.appendTrace(b.id, "w1", { type: "context", kind: "claude_session", text: "old-session" });
+    store.appendTrace(b.id, "w1", { type: "assistant_message", run: 1, model: "claude/x", content: [{ type: "text", text: "x" }], usage: { input: 1, output: 1, cache_read: 0, cache_write: 0, reasoning: 0, cost_usd_micros: 4_103_000 }, stop: "end_turn" });
+    b.post({ author: "human", thread: "general", body: "go on", wake: ["w1"] });
+    await until(() => settles(b, "w1").length === 1, "the run");
+    const last = store.traceEnvelopes(b.id, "w1").map((t) => t.event).filter((e) => e.type === "assistant_message").pop();
+    expect(last).toMatchObject({ usage: { cost_usd_micros: 97_000, session_cost_usd_micros: 4_200_000 } });
+  });
+
+  it("holds a member stopped by a usage limit: its posts stay, nobody is woken, and only a new wake runs it", async () => {
+    await script({ w1: [[{ error: "You've hit your 5-hour limit · resets 11:50pm (America/New_York)" }], [{ text: "back" }]] });
+    b.addMember({ handle: "lead", permission: "orchestrator" });
+    b.addMember({ handle: "w1", permission: "worker", driver: "claude", owner: "lead" });
+    const cursor = store.cursor(b.id, "w1");
+    b.post({ author: "human", thread: "general", body: "the task", wake: ["w1"] });
+    await until(() => settles(b, "w1").length === 1, "the limited run");
+    expect(settles(b, "w1")[0]).toMatch(/^error: claude: You've hit your 5-hour limit/);
+    expect(store.cursor(b.id, "w1")).toBe(cursor);
+    const notice = b.posts({}).find((p) => p.author === "system")!;
+    expect(notice.body).toMatch(/@w1 run 1 stopped at a usage limit[\s\S]*on hold/);
+    expect(notice.wake).toEqual([]); // not the lead: it would hit the same limit
+
+    // Nothing runs it again: not a schedule, not a post that does not wake it.
+    b.schedule();
+    b.post({ author: "human", thread: "general", body: "just chatting", wake: [] });
+    await new Promise((r) => setTimeout(r, 200));
+    expect(settles(b, "w1")).toHaveLength(1);
+
+    b.post({ author: "human", thread: "general", body: "go on", wake: ["w1"] });
+    await until(() => settles(b, "w1").length === 2, "the run after the new wake");
+    expect(settles(b, "w1")[1]).toBe("done");
+    const [, again] = await runs();
+    expect(again!.input).toMatch(/the task[\s\S]*go on/); // the held post is delivered with the new one
+  });
+
+  it("keeps holding after a restart", async () => {
+    await script({ w1: [[{ error: "Claude AI usage limit reached|1765000000" }]] });
+    b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
+    b.post({ author: "human", thread: "general", body: "task", wake: ["w1"] });
+    await until(() => settles(b, "w1").length === 1, "the limited run");
+    hub.closeAll();
+    hub.loadAll();
+    hub.startAll();
+    const again = hub.get(b.id);
+    again.schedule();
+    await new Promise((r) => setTimeout(r, 200));
+    expect(settles(again, "w1")).toHaveLength(1);
+  });
+
   it("needs the network door, and says how to open it", async () => {
     hub.memberAccess = null;
     b.addMember({ handle: "w1", permission: "worker", driver: "claude" });

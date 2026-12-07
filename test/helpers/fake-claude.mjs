@@ -9,10 +9,12 @@
  *   {"sleep": <ms>}               waits
  *   {"error": "..."}              ends with an error result
  *   {"exit": <code>}              exits without a result
+ *   {"total": <usd>}              the session's total cost the final result reports (default 0.0123)
+ *   {"mcp": {name, arguments}}    calls one tool of the MCP server named in --mcp-config, like Claude Code
  * FAKE_CLAUDE_LOG names a file that gets one JSON line per run: its args, input and some env.
  * `--resume gone-session` answers like Claude Code does for a session it does not have.
  */
-import { execSync } from "node:child_process";
+import { execSync, spawn } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 
 const args = process.argv.slice(2);
@@ -47,6 +49,35 @@ const steps = (scenario[member] ?? [])[n] ?? [{ text: "nothing scripted" }];
 out({ type: "system", subtype: "init", model: "claude-fake-1", cwd: process.cwd() });
 let id = 0;
 let last = "";
+let total = 0.0123;
+
+/** Starts the "daemon" server from --mcp-config, initializes it and calls one tool. */
+async function mcpCall(name, toolArgs) {
+  const at = args.indexOf("--mcp-config");
+  const raw = args[at + 1];
+  const config = JSON.parse(raw.trim().startsWith("{") ? raw : readFileSync(raw, "utf8"));
+  const server = config.mcpServers.daemon;
+  const child = spawn(server.command, server.args ?? [], { env: { ...process.env, ...(server.env ?? {}) }, stdio: ["pipe", "pipe", "inherit"] });
+  const send = (m) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...m })}\n`);
+  let buf = "";
+  const answers = new Map();
+  child.stdout.on("data", (d) => {
+    buf += d;
+    let nl;
+    while ((nl = buf.indexOf("\n")) >= 0) {
+      const m = JSON.parse(buf.slice(0, nl));
+      buf = buf.slice(nl + 1);
+      answers.get(m.id)?.(m);
+    }
+  });
+  const ask = (rid, method, params) => new Promise((r) => { answers.set(rid, r); send({ id: rid, method, params }); });
+  await ask(1, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake", version: "1" } });
+  send({ method: "notifications/initialized" });
+  const list = await ask(2, "tools/list", {});
+  const res = await ask(3, "tools/call", { name, arguments: toolArgs });
+  child.stdin.end();
+  return { tools: list.result.tools.map((t) => t.name), ...res.result };
+}
 const usage = { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 2, cache_creation_input_tokens: 1 };
 for (const step of steps) {
   id += 1;
@@ -65,6 +96,13 @@ for (const step of steps) {
       text = `${err.stdout ?? ""}${err.stderr ?? ""}`;
     }
     out({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: callId, content: text, is_error: isError }] } });
+  } else if (step.total !== undefined) {
+    total = step.total;
+  } else if (step.mcp !== undefined) {
+    const callId = `toolu_${id}`;
+    out({ type: "assistant", message: { id: `msg_${id}`, model: "claude-fake-1", content: [{ type: "tool_use", id: callId, name: `mcp__daemon__${step.mcp.name}`, input: step.mcp.arguments }], stop_reason: "tool_use", usage } });
+    const r = await mcpCall(step.mcp.name, step.mcp.arguments);
+    out({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: callId, content: `${r.content[0].text}\n[tools: ${r.tools.join(",")}]`, is_error: r.isError === true } ] } });
   } else if (step.sleep !== undefined) {
     await new Promise((r) => setTimeout(r, step.sleep));
   } else if (step.error !== undefined) {
@@ -75,4 +113,4 @@ for (const step of steps) {
     process.exit(step.exit);
   }
 }
-out({ type: "result", subtype: "success", is_error: false, result: last, total_cost_usd: 0.0123, usage });
+out({ type: "result", subtype: "success", is_error: false, result: last, total_cost_usd: total, usage });

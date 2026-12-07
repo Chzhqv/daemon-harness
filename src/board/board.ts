@@ -8,9 +8,10 @@
  *
  * A run holds no reference to any client connection: closing a client never stops a run.
  */
-import { resolve as resolvePath } from "node:path";
+import { rmSync } from "node:fs";
+import { join, resolve as resolvePath } from "node:path";
 import { claudeAllowedTools, EFFORTS, type ClaudeDriverConfig, type ResolvedModel } from "../config.js";
-import { CLAUDE_SESSION_KIND, claudeBoardHelp, runClaude, type ClaudeRunResult } from "./drivers/claude.js";
+import { CLAUDE_SESSION_KIND, claudeBoardHelp, runClaude, writeMcpConfig, type ClaudeRunResult } from "./drivers/claude.js";
 import { runLoop, type RunLog, type RunResult } from "../agent/loop.js";
 import { COMPACTED_PREFIX, INTERRUPTED_TEXT } from "../agent/context.js";
 import { refsText, standingContext, STANDING_KINDS, type ProjectPlace } from "../agent/project.js";
@@ -135,6 +136,12 @@ export class BoardRuntime {
   readonly fold: BoardFold;
   readonly #deps: BoardDeps;
   readonly #log: BoardEnvelope[] = [];
+  /**
+   * Members on hold after a usage limit: the board seq they were held at. Such a member keeps its
+   * unread posts (its cursor did not move) but runs again only for a wake after that seq. Read from
+   * the trace's last `run_settled` the first time it is needed; 0: not held.
+   */
+  readonly #held = new Map<Handle, number>();
   readonly #working = new Map<Handle, Working>();
   /** Members being retired: never woken again, even while their stopped run settles. */
   readonly #retiring = new Set<Handle>();
@@ -435,15 +442,24 @@ export class BoardRuntime {
     const cfg = this.#deps.claude?.() ?? {};
     const trace = this.#store.traceEnvelopes(this.id, handle);
     let sessionId: string | undefined;
+    // What the session has cost so far: Claude Code reports a session's total, not a run's.
+    let sessionCost = 0;
     let inRun = false;
     const thisRun: string[] = [];
     const latest = new Map<string, string>();
     for (const t of trace) {
       const e = t.event;
       if (e.type === "run_started") inRun = e.run === run;
+      if (e.type === "assistant_message") {
+        const total = e.usage["session_cost_usd_micros"];
+        // Before the total was kept, the cost on a run's last message was the session's total.
+        if (typeof total === "number") sessionCost = total;
+        else if (e.usage.cost_usd_micros > 0) sessionCost = e.usage.cost_usd_micros;
+      }
       if (e.type !== "context") continue;
       if (e.kind === CLAUDE_SESSION_KIND) {
         sessionId = e.text;
+        sessionCost = 0;
         continue;
       }
       if (e.kind !== "wake") latest.set(e.kind, e.text);
@@ -452,6 +468,15 @@ export class BoardRuntime {
     const alias = typeof m.options["model"] === "string" ? m.options["model"].replace(/^claude\//, "") : "default";
     const bin = this.#deps.boardBin?.() ?? null;
     const grant = access.mint(this.id, handle);
+    const env = {
+      DAEMON_URL: access.url,
+      DAEMON_TOKEN: grant.token,
+      DAEMON_BOARD: formatBoardId(this.id),
+      DAEMON_MEMBER: handle,
+    };
+    // The board tools as Claude Code tools (mcp__daemon__*), through a config only this run can read.
+    const mcpFile = join(this.#deps.paths.stateDir, "mcp", `${formatBoardId(this.id)}-${handle}.json`);
+    const mcpConfig = bin !== null ? writeMcpConfig(mcpFile, bin, { ...env, ...(m.options["desktop"] === true ? { DAEMON_DESKTOP: "1" } : {}) }) : undefined;
     const append = (event: Parameters<BoardStore["appendTrace"]>[2]): void => {
       this.#store.appendTrace(this.id, handle, event);
     };
@@ -461,15 +486,10 @@ export class BoardRuntime {
         permissionMode: cfg.permissionMode ?? "acceptEdits",
         allowedTools: claudeAllowedTools(cfg),
         cwd: m.cwd,
-        env: {
-          DAEMON_URL: access.url,
-          DAEMON_TOKEN: grant.token,
-          DAEMON_BOARD: formatBoardId(this.id),
-          DAEMON_MEMBER: handle,
-          ...(bin !== null ? { PATH: `${bin}:${process.env["PATH"] ?? ""}` } : {}),
-        },
+        env: { ...env, ...(bin !== null ? { PATH: `${bin}:${process.env["PATH"] ?? ""}` } : {}) },
         ...(alias !== "default" ? { model: alias } : {}),
-        ...(resume !== undefined ? { sessionId: resume } : {}),
+        ...(resume !== undefined ? { sessionId: resume, sessionCostMicros: sessionCost } : {}),
+        ...(mcpConfig !== undefined ? { mcpConfig } : {}),
         systemPrompt: `${memberPrompt(this.fold, handle)}\n\n${claudeBoardHelp(m.options["desktop"] === true)}`,
         input,
         processGroupsDir: this.#deps.paths.processGroupsDir,
@@ -496,9 +516,10 @@ export class BoardRuntime {
         const standing = [...latest].filter(([k]) => STANDING_KINDS.includes(k as never)).map(([k, t]) => `[${k}]\n${t}`);
         r = await once(undefined, [...standing, ...wake].join("\n\n"));
       }
-      return { reason: r.reason, ...(r.error !== undefined ? { error: r.error } : {}) };
+      return { reason: r.reason, ...(r.error !== undefined ? { error: r.error } : {}), ...(r.limited === true ? { hold: true } : {}) };
     } finally {
       grant.revoke();
+      if (mcpConfig !== undefined) rmSync(mcpConfig, { force: true });
     }
   }
 
@@ -730,16 +751,31 @@ export class BoardRuntime {
 
   #firstPending(handle: Handle): Deliverable | null {
     const cursor = this.#store.cursor(this.id, handle);
+    const held = this.#heldThrough(handle);
     for (const env of this.#log) {
-      if (env.seq <= cursor) continue;
+      if (env.seq <= Math.max(cursor, held)) continue;
       const d = deliverable(handle, env, this.fold);
       if (d !== null) return d;
     }
     return null;
   }
 
+  /** The board seq `handle` is held at after a usage limit, or 0. */
+  #heldThrough(handle: Handle): number {
+    let held = this.#held.get(handle);
+    if (held === undefined) {
+      held = 0;
+      for (const t of this.#store.traceEnvelopes(this.id, handle)) {
+        if (t.event.type === "run_settled") held = typeof t.event["held_through"] === "number" ? t.event["held_through"] : 0;
+      }
+      this.#held.set(handle, held);
+    }
+    return held;
+  }
+
   #start(m: FoldMember, first: Deliverable): void {
     const handle = m.handle;
+    this.#held.set(handle, 0);
     const from = this.#store.cursor(this.id, handle);
     const to = this.fold.head;
     const trace = this.#store.traceEnvelopes(this.id, handle);
@@ -857,7 +893,7 @@ export class BoardRuntime {
 
   async #drive(m: FoldMember, run: number, working: Working, first: Deliverable): Promise<void> {
     const handle = m.handle;
-    let result: RunResult;
+    let result: RunResult & { hold?: boolean };
     try {
       result = m.driver === "claude" ? await this.#driveClaude(m, run, working.controller.signal) : await this.#driveNative(m, run, working);
     } catch (err) {
@@ -871,6 +907,10 @@ export class BoardRuntime {
       if (result.reason === "interrupted") {
         // The cursor stays: the posts of this run are delivered again on the next wake.
         this.#store.appendTrace(this.id, handle, { type: "run_settled", run, reason: "interrupted" });
+      } else if (result.hold === true) {
+        // A usage limit: the cursor stays, so the posts are not lost, but it waits for a new wake.
+        this.#store.appendTrace(this.id, handle, { type: "run_settled", run, reason: "error", error: result.error ?? "usage limit", held_through: to });
+        this.#held.set(handle, to);
       } else {
         this.#store.appendTrace(
           this.id,
@@ -885,7 +925,9 @@ export class BoardRuntime {
       this.#deps.logMessage(`${formatBoardId(this.id)} @${handle}: could not record how run ${run} settled: ${describe(err)}`);
     }
 
-    if (
+    if (result.hold === true && !this.#stopping && this.fold.members.get(handle)?.retired === null) {
+      this.#holdNotice(m, run, result.error ?? "usage limit", first);
+    } else if (
       result.reason === "error" &&
       !this.#stopping &&
       !this.#retiring.has(handle) &&
@@ -894,6 +936,24 @@ export class BoardRuntime {
       this.#health(m, run, result.error ?? "unknown error", first);
     }
     this.schedule();
+  }
+
+  /**
+   * A run stopped by a usage limit: a system post that wakes nobody. Waking the owner would only run
+   * it into the same limit (and wake its owner in turn).
+   */
+  #holdNotice(m: FoldMember, run: number, error: string, first: Deliverable): void {
+    const thread = m.permission === "orchestrator" ? MAIN_THREAD : first.thread;
+    try {
+      this.post({
+        author: SYSTEM,
+        thread,
+        body: `[health] @${m.handle} run ${run} stopped at a usage limit: ${error}\n@${m.handle} is on hold and keeps its unread posts. Wake it again once the limit resets, and it picks up where it stopped.`,
+        wake: [],
+      });
+    } catch (err) {
+      this.#deps.logMessage(`${formatBoardId(this.id)}: hold notice for @${m.handle} failed: ${describe(err)}`);
+    }
   }
 
   /** A failed run: one system post waking only the member's owner (the human for a lead). */
