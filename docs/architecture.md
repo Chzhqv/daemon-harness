@@ -66,6 +66,7 @@ Rules everything else follows:
 | `~/.local/state/daemon-harness/daemon.log`      | Daemon log: start, stop, recovery                                                     |
 | `~/.local/state/daemon-harness/threads/t<id>/`  | Milestone-1 thread logs                                                               |
 | `~/.local/state/daemon-harness/process-groups/` | Records of running shell commands, so a crash's orphans can be killed                 |
+| `~/.local/state/daemon-harness/worktrees/`      | Git worktrees of members spawned with `workspace: "worktree"`: `b<board>/<handle>`   |
 | `~/.daemon/skills/`, `~/.daemon/memory/`      | The user's own skills and memory, read into agent context                             |
 
 ## 4. The database (`daemon.db`)
@@ -158,6 +159,18 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     run stops the script and every tool call it started.
   - The trace gets one `tool_result`: the return value, the console output, and the list of inner
     calls.
+- **Worktrees** (`board/worktree.ts`): `member_spawn {workspace: "worktree", repo?}` (RPC
+  `member.add`, CLI `--worktree`) runs `git worktree add -b daemon/b<board>/<handle>` from the
+  repository's HEAD into `<stateDir>/worktrees/b<board>/<handle>`.
+  - The member's `cwd` is that folder (or the same subfolder inside it), and
+    `member_added.options.worktree` records `{repo, branch, path, base}`. Everything it runs, shell
+    and `js` included, happens there. Its brief gets a line saying where it works.
+  - If adding the member fails after the worktree was made, the worktree is removed again.
+  - On retire (`BoardRuntime.tidyWorktrees`), a worktree is removed with its branch only when it has
+    no uncommitted changes and the branch is merged into the main checkout's HEAD. Otherwise both are
+    kept and a `[worktree]` system post in #general says where and why, waking the retirer.
+  - `BoardHub.startAll` tries again for every retired member, so merging later is enough.
+  - All git calls are asynchronous (`execFile`), so a slow git never blocks the daemon.
 - **`board_sql`** (`sql.ts`): one read-only SELECT over the member's own board.
   - It runs in a worker thread with its own `readOnly` connection. The connection is stopped after
     5 s (`SQL_TIMEOUT_MS`), so a runaway query never blocks the daemon.
@@ -239,7 +252,7 @@ daemon daemon run | status [--json] | stop [--force]
 daemon board new [--cwd <dir>] [--model <id>] [--title <t>] [--no-lead] [--] ["<first message>"]
 daemon board list | show <board> | watch <board> | wait <board>
 daemon post <board> [--thread <slug>] [--wake <h,h|none>] [--] "<text>"
-daemon member add <board> <handle> [--model <id>] [--lead] [--owner <handle>]
+daemon member add <board> <handle> [--model <id>] [--lead] [--owner <handle>] [--worktree [--repo <dir>]]
 daemon member retire <board> <handle>
 daemon trace <board> <handle> [--follow] [--json]
 daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     (milestone-1 threads)
@@ -266,3 +279,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-06 | Phase C, mid-run inbox: posts reach a working member between model calls (`inbox` rows); retire waits up to 30 s for a run to finish |
 | 2026-12-06 | Phase D, `board_sql`: read-only, board-scoped SQL for every member, in a worker thread with a 5 s limit |
 | 2026-12-06 | Phase E, `js` tool: scripts that call the member's tools, in QuickJS on a worker thread |
+| 2026-12-06 | Phase F, worktrees: `workspace: "worktree"` gives a worker its own git checkout and branch; removed on retire when clean and merged |

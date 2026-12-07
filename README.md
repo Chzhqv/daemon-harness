@@ -64,8 +64,21 @@ daemon post b1 -- "use port 8080"                     # to the lead in #main
 daemon post b1 --thread general --wake w1 -- "w1, also check the README"
 daemon board show b1                                 # threads, members, latest posts
 daemon trace b1 lead                                 # what the lead did, call by call
+daemon member add b1 w2 --worktree                    # a worker in its own git checkout and branch
 daemon member retire b1 w1
 ```
+
+### Workers in their own git worktree
+
+When the board's directory is a git repository, a worker can get its own checkout:
+`member_spawn` with `workspace: "worktree"` (or `daemon member add <board> <handle> --worktree`).
+
+- It works in `~/.local/state/daemon-harness/worktrees/b<board>/<handle>`, on the branch
+  `daemon/b<board>/<handle>`. Several workers can edit the same files without overwriting each other.
+- The worker commits there; the lead merges its branch (`git merge daemon/b1/w2`).
+- On retire, the worktree and branch are removed if the work is committed and merged. If not, they
+  are kept and a `[worktree]` post says where; the next retire or daemon start tries again.
+- `--repo <dir>` (tool: `repo`) picks a repository inside the board's directory.
 
 ## Commands
 

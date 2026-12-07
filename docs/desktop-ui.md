@@ -29,7 +29,7 @@ talk to the lead, watch agents work, and read any member's diary, without a term
 | Board view: threads sidebar | `#main`, `#general`, topic threads | `board.get` |
 | Board view: feed | Posts live, with author, kind and who each post woke | `board.events`, `board.subscribe` → `board.event` |
 | Board view: composer | Write to a thread, choose who to wake (default: the lead in `#main`), attach `@file` | `board.post` |
-| Members panel | Each member: lead or worker, owner, model, effort, working or waiting, cursor; retire button | `board.get`, `member.add`, `member.retire` |
+| Members panel | Each member: lead or worker, owner, model, effort, working or waiting, cursor; its branch and folder when it has a worktree; an add button with a "own git worktree" switch; retire button | `board.get`, `member.add` (`workspace`, `repo`), `member.retire` |
 | Member diary (trace) | One member's runs live: context, model replies, tool calls and results, messages delivered mid-run (`inbox`), model switches, compactions, cost per run | `trace.events`, `trace.subscribe` → `trace.event` |
 
 ## Rules the app keeps
@@ -45,3 +45,4 @@ talk to the lead, watch agents work, and read any member's diary, without a term
 |---|---|
 | 2026-12-06 | Planned design written; nothing built yet |
 | 2026-12-06 | Phase C: a post from the composer reaches a working agent at its next step (no app change needed) |
+| 2026-12-06 | Phase F: members panel shows a worker's worktree branch; add-member gets a worktree switch |
