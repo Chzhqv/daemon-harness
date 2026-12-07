@@ -24,6 +24,8 @@ export interface BoardHubOptions {
   retireGraceMs?: number;
   /** For tests: the Claude Code driver settings, instead of `[drivers.claude]` in the config. */
   claude?: ClaudeDriverConfig;
+  /** For tests: the default driver, instead of `default_driver` in the config. */
+  defaultDriver?: Driver;
 }
 
 /** The CLI next to this module (dist/cli/main.js), which `daemon-board` runs; null when not built. */
@@ -55,6 +57,19 @@ export class BoardHub {
     this.#tier = options.modelTier ?? ((id) => this.#tierFromConfig(id));
     this.#retireGraceMs = options.retireGraceMs;
     this.#claude = options.claude;
+    this.#defaultDriverOption = options.defaultDriver;
+  }
+
+  readonly #defaultDriverOption: Driver | undefined;
+
+  /** `default_driver` from the config, read each time, so a change needs no restart. */
+  #defaultDriver(): Driver {
+    if (this.#defaultDriverOption !== undefined) return this.#defaultDriverOption;
+    try {
+      return loadConfig(this.#paths).defaultDriver ?? "daemon";
+    } catch {
+      return "daemon";
+    }
   }
 
   readonly #claude: ClaudeDriverConfig | undefined;
@@ -119,6 +134,7 @@ export class BoardHub {
       memberAccess: () => this.memberAccess,
       claude: () => this.#claudeConfig(),
       boardBin: () => this.#boardBinDir(),
+      defaultDriver: () => this.#defaultDriver(),
       ...(this.#retireGraceMs !== undefined ? { retireGraceMs: this.#retireGraceMs } : {}),
     });
   }
@@ -169,7 +185,7 @@ export class BoardHub {
     }
     if (!isDir) throw new BoardError("EINVALID", `cwd is not an existing directory: ${cwd}`);
     const withLead = params.lead ?? true;
-    if (withLead && params.leadDriver !== "claude") {
+    if (withLead && (params.leadDriver ?? this.#defaultDriver()) !== "claude") {
       // Refuse before anything is written, so a bad model leaves no half-made board behind.
       try {
         this.#resolve(params.leadModel);

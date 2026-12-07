@@ -115,7 +115,7 @@ const SPAWN_SCHEMA = {
         type: "string",
         enum: ["daemon", "claude"],
         description:
-          '"daemon" (default): a member like you. "claude": Claude Code runs it (model: an alias such as sonnet or haiku, or omit for its default); good for longer coding work in a repository.',
+          '"daemon": a member like you. "claude": Claude Code runs it (model: an alias such as sonnet or haiku, or omit for its default); good for longer coding work in a repository. Omit to use the configured default driver.',
       },
     },
     ["handle", "brief"],

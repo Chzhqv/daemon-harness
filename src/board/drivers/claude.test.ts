@@ -220,6 +220,26 @@ describe("a Claude Code member", () => {
     expect(await runs()).toEqual([]);
   });
 
+  it("uses the default driver when none is named, and an explicit driver over it", () => {
+    const h2 = new BoardHub({
+      store,
+      paths,
+      logMessage: () => {},
+      resolveModel: (): ResolvedModel => ({ id: "fake/fake-model", provider: { id: "fake", url: fake.url }, upstream: "fake-model" }),
+      modelTier: () => null,
+      claude: { command: FAKE },
+      defaultDriver: "claude",
+    });
+    const b = h2.create({ cwd: work });
+    const lead = b.fold.members.get("lead")!;
+    expect([lead.driver, lead.options["model"]]).toEqual(["claude", "claude/default"]);
+    b.addMember({ handle: "w1", permission: "worker" });
+    b.addMember({ handle: "w2", permission: "worker", driver: "daemon" });
+    expect(b.fold.members.get("w1")!.driver).toBe("claude");
+    expect([b.fold.members.get("w2")!.driver, b.fold.members.get("w2")!.options["model"]]).toEqual(["daemon", "fake/fake-model"]);
+    h2.closeAll();
+  });
+
   it("keeps the tier rule: a worker spawns only a lower tier of Claude Code", () => {
     b.addMember({ handle: "boss", permission: "worker", driver: "claude", model: "sonnet" });
     expect(() => b.addMember({ handle: "c1", permission: "worker", driver: "claude", model: "opus", owner: "boss" })).toThrow(/lower-tier/);

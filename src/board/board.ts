@@ -66,6 +66,8 @@ export interface BoardDeps {
   claude?: () => ClaudeDriverConfig;
   /** The folder holding the `daemon-board` command for Claude Code members, or null. */
   boardBin?: () => string | null;
+  /** The driver of a member added without one (`default_driver`); "daemon" when unset. */
+  defaultDriver?: () => Driver;
 }
 
 export type Driver = "daemon" | "claude";
@@ -251,7 +253,7 @@ export class BoardRuntime {
     model?: string;
     effort?: string;
     owner?: Handle | null;
-    /** "daemon" (default): the daemon's own model loop. "claude": Claude Code, via `claude -p`. */
+    /** "daemon": the daemon's own model loop. "claude": Claude Code, via `claude -p`. Unset: the default driver. */
     driver?: Driver;
     /** Where the member works; default the board's cwd. */
     cwd?: string;
@@ -270,7 +272,7 @@ export class BoardRuntime {
     }
     const owner = params.owner ?? null;
     const ownerMember = owner !== null ? this.#activeMember(owner) : null;
-    const driver = params.driver ?? "daemon";
+    const driver = params.driver ?? this.#deps.defaultDriver?.() ?? "daemon";
     if (!DRIVERS.includes(driver)) throw new BoardError("EINVALID", `driver "${String(driver)}" is not one of ${DRIVERS.join(", ")}`);
     // A Claude Code member's model is Claude Code's to resolve (an alias like sonnet, or an id).
     let model: { id: string };
