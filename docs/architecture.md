@@ -385,3 +385,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-06 | `default_driver` in the config: the driver of members added without one |
 | 2026-12-06 | Desktop control, step 1: `desktop_*` tools for Claude Code workers, `[desktop]` config, the one-holder lock |
 | 2026-12-06 | Board archive and restore: `archived`/`restored` events, `board.archive`/`board.restore`, CLI and app |
+| 2026-12-06 | App: fixed-height panels with their own scrolling; feed and diary follow the newest line |
