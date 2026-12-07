@@ -68,6 +68,29 @@ daemon member add b1 w2 --worktree                    # a worker in its own git 
 daemon member retire b1 w1
 ```
 
+### Claude Code members
+
+A member can be run by [Claude Code](https://claude.com/claude-code) instead of the daemon's own loop:
+`daemon board new --driver claude --model sonnet ...` for a Claude Code lead,
+`daemon member add b1 w1 --driver claude --model haiku`, or `member_spawn` with `driver: "claude"`.
+
+- It needs the `claude` CLI, logged in, and the network door (`[server] http`, see below): Claude Code
+  reaches the board with the shell command `daemon-board <tool> '<json>'`, which the daemon puts on its
+  `PATH` together with a token for that run.
+- Each run is one `claude -p` in the member's folder; the next run resumes the same Claude Code
+  session. Its steps and cost show up in `daemon trace` like any member's.
+- What it may do without asking is set in `~/.daemon/config.toml`:
+
+  ```toml
+  [drivers.claude]
+  command = "claude"                 # default
+  permission_mode = "acceptEdits"    # default; "bypassPermissions" lets it run any command
+  allowed_tools = ["Read", "Edit", "Write", "Glob", "Grep", "Bash(daemon-board:*)"]   # default
+  ```
+
+  Claude Code's own settings (`~/.claude/settings.json`) and its mode's built-in approvals apply too,
+  so treat this as a default, not a sandbox.
+
 ### Workers in their own git worktree
 
 When the board's directory is a git repository, a worker can get its own checkout:

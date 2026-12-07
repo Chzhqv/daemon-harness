@@ -44,6 +44,7 @@ Rules everything else follows:
 |             | `fold.ts`                                                        | **BoardFold**: pure replay of board events into "who is where", plus `deliverable()`        |
 |             | `board.ts`                                                       | **BoardRuntime**: rules for post, spawn, retire, wake; starts and settles runs; moves cursors |
 |             | `member.ts`                                                      | What a member is told (`memberPrompt`) and its board tools (`memberTools`)                      |
+|             | `drivers/claude.ts`, `errors.ts`                                 | The Claude Code driver (`claude -p` per run); `BoardError`, kept apart to avoid an import cycle |
 |             | `hub.ts`                                                         | **BoardHub**: every loaded board; model resolution from config                                |
 | | `sql.ts` | **board_sql**: read-only SQL over one board, in a worker thread with a time limit |
 |             | `subscription.ts`                                                | **LogPump**: gapless live streaming of events to clients                                      |
@@ -173,6 +174,35 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     kept and a `[worktree]` system post in #general says where and why, waking the retirer.
   - `BoardHub.startAll` tries again for every retired member, so merging later is enough.
   - All git calls are asynchronous (`execFile`), so a slow git never blocks the daemon.
+- **Drivers.** `member_added.driver` says who runs a member: `"daemon"` (the daemon's own model loop,
+  `#driveNative`) or `"claude"` (Claude Code, `#driveClaude` → `drivers/claude.ts`). It is set by
+  `member_spawn {driver}`, RPC `member.add`/`board.create` `driver`, or CLI `--driver claude`.
+  - A Claude Code member's model is recorded as `claude/<alias or id>` (`claude/default`: Claude
+    Code picks). The tier rule still applies (`claude/haiku` is tier 1).
+  - Each run is one `claude -p --output-format stream-json --input-format stream-json --verbose
+    --permission-mode <mode> --allowedTools <list> [--model <m>] [--resume <session>]
+    --append-system-prompt <member prompt + board help> --strict-mcp-config`, in the member's cwd,
+    in its own process group (recorded in `process-groups/` like a shell command).
+  - Input: the `context` rows written at this run's start (the wake, plus project context that
+    changed), as one user message. The session id is recorded as a `context` row of kind
+    `claude_session`; the next run passes `--resume` with it. If Claude Code no longer has that
+    session, the run starts a new one with the whole standing context.
+  - Output: each `assistant` message becomes an `assistant_message` (tool calls in the native
+    `$daemon-native` shape, model `claude/<model>`), each `tool_result` a `tool_result`; the run's
+    `total_cost_usd` is added to its last message. Subagent steps are skipped (their result arrives
+    as a tool result).
+  - Board tools: the run's env has `DAEMON_URL`, `DAEMON_TOKEN` (a member token) and `PATH` with
+    `<stateDir>/bin` first, where the hub writes `daemon-board` (`exec node dist/cli/main.js
+    member-tool "$@"`). So Claude Code needs the network door; without `[server] http` the run
+    settles `error` with a message saying how to turn it on.
+  - Permissions (`[drivers.claude]`): `permission_mode` (default `acceptEdits`) and `allowed_tools`
+    (default `Read, Edit, Write, Glob, Grep, Bash(daemon-board:*)`). Claude Code's own settings and
+    the mode's built-in approvals apply on top; this is not a sandbox. `bypassPermissions` lets it
+    run anything, like a daemon member's `shell`.
+  - Stop: SIGTERM to the group, SIGKILL after 2 s; the run settles `interrupted` and the cursor stays.
+    A crash's leftover `claude` is killed by the orphan sweep at the next start, and the next run
+    resumes the session with the "previous run was interrupted" wake.
+  - Posts that arrive during a Claude Code run wait for its next run (no mid-run inbox).
 - **`board_sql`** (`sql.ts`): one read-only SELECT over the member's own board.
   - It runs in a worker thread with its own `readOnly` connection. The connection is stopped after
     5 s (`SQL_TIMEOUT_MS`), so a runaway query never blocks the daemon.
@@ -271,10 +301,11 @@ has `[server] http = "host:port"`, the network door in `daemon/http.ts`:
 
 ```
 daemon daemon run | status [--json] | stop [--force]
-daemon board new [--cwd <dir>] [--model <id>] [--title <t>] [--no-lead] [--] ["<first message>"]
+daemon board new [--cwd <dir>] [--model <id>] [--driver daemon|claude] [--title <t>] [--no-lead] [--] ["<first message>"]
 daemon board list | show <board> | watch <board> | wait <board>
 daemon post <board> [--thread <slug>] [--wake <h,h|none>] [--] "<text>"
-daemon member add <board> <handle> [--model <id>] [--lead] [--owner <handle>] [--worktree [--repo <dir>]]
+daemon member add <board> <handle> [--model <id>] [--driver daemon|claude] [--lead] [--owner <handle>] [--worktree [--repo <dir>]]
+daemon member-tool <tool> ['<json>'|-]       # inside a run: one board tool as that member (daemon-board)
 daemon member retire <board> <handle>
 daemon trace <board> <handle> [--follow] [--json]
 daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     (milestone-1 threads)
@@ -303,3 +334,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-06 | Phase E, `js` tool: scripts that call the member's tools, in QuickJS on a worker thread |
 | 2026-12-06 | Phase F, worktrees: `workspace: "worktree"` gives a worker its own git checkout and branch; removed on retire when clean and merged |
 | 2026-12-06 | Phase G, network door: `[server] http`, `POST /rpc` and `/ws` with an owner token; per-run member tokens and `member.tool` |
+| 2026-12-06 | Phase H, Claude Code driver: `driver: "claude"` members run as `claude -p`, reach the board with `daemon-board`, resume their session; `BoardError` moved to `errors.ts` |

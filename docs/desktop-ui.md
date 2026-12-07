@@ -26,11 +26,11 @@ talk to the lead, watch agents work, and read any member's diary, without a term
 | Screen | Shows | Daemon methods it uses (they exist today) |
 |---|---|---|
 | Board list | Every board: id, title, folder, how many members are working | `board.list`, `daemon.status` |
-| New board | Folder picker, model picker, optional first message to the lead | `board.create` |
+| New board | Folder picker, lead driver (daemon or Claude Code) and model picker, optional first message to the lead | `board.create` (`driver`) |
 | Board view: threads sidebar | `#main`, `#general`, topic threads | `board.get` |
 | Board view: feed | Posts live, with author, kind and who each post woke | `board.events`, `board.subscribe` → `board.event` |
 | Board view: composer | Write to a thread, choose who to wake (default: the lead in `#main`), attach `@file` | `board.post` |
-| Members panel | Each member: lead or worker, owner, model, effort, working or waiting, cursor; its branch and folder when it has a worktree; an add button with a "own git worktree" switch; retire button | `board.get`, `member.add` (`workspace`, `repo`), `member.retire` |
+| Members panel | Each member: lead or worker, owner, driver (daemon or Claude Code), model, effort, working or waiting, cursor; its branch and folder when it has a worktree; an add button with a driver choice and an "own git worktree" switch; retire button | `board.get`, `member.add` (`driver`, `workspace`, `repo`), `member.retire` |
 | Member diary (trace) | One member's runs live: context, model replies, tool calls and results, messages delivered mid-run (`inbox`), model switches, compactions, cost per run | `trace.events`, `trace.subscribe` → `trace.event` |
 
 ## Rules the app keeps
@@ -48,3 +48,4 @@ talk to the lead, watch agents work, and read any member's diary, without a term
 | 2026-12-06 | Phase C: a post from the composer reaches a working agent at its next step (no app change needed) |
 | 2026-12-06 | Phase F: members panel shows a worker's worktree branch; add-member gets a worktree switch |
 | 2026-12-06 | Phase G: the HTTP/WebSocket door the app talks to exists; a WebSocket client got live `board.event`s in the e2e |
+| 2026-12-06 | Phase H: members can be Claude Code (`driver`); the new-board and add-member forms get a driver choice |
