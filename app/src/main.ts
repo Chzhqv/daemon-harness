@@ -1,0 +1,518 @@
+/**
+ * The daemon desktop app: boards on the left, the live feed and a composer in the middle, members (or
+ * one member's diary) on the right. Every change goes through the daemon's RPC methods; every view is
+ * fed by the daemon's live events.
+ */
+import "./style.css";
+import { Daemon, loadConnection, RpcError, type BoardGet, type BoardInfo, type Connection, type LinkState, type LiveNote, type MemberInfo, type PostView } from "./api.ts";
+import { clock, costOf, defaultWake, modelLabel, money, traceLines } from "./view.ts";
+
+// ------------------------------------------------------------ a tiny DOM helper
+
+type Child = Node | string | null | undefined | false;
+function h<K extends keyof HTMLElementTagNameMap>(tag: K, props: Record<string, unknown> = {}, ...children: Child[]): HTMLElementTagNameMap[K] {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k.startsWith("on") && typeof v === "function") el.addEventListener(k.slice(2), v as EventListener);
+    else if (k === "class") el.className = String(v);
+    else if (k === "dataset") Object.assign(el.dataset, v);
+    else if (k in el && typeof v !== "string") (el as unknown as Record<string, unknown>)[k] = v;
+    else el.setAttribute(k, String(v));
+  }
+  for (const c of children) if (c !== null && c !== undefined && c !== false) el.append(c);
+  return el;
+}
+const $ = <T extends HTMLElement>(sel: string): T => document.querySelector<T>(sel)!;
+
+// ------------------------------------------------------------ state
+
+interface State {
+  boards: BoardInfo[];
+  boardId: number | null;
+  data: BoardGet | null;
+  /** Every post of the open board, by seq. */
+  posts: Map<number, PostView>;
+  thread: string;
+  /** The member whose diary is open, or null for the members list. */
+  diary: string | null;
+  wake: Set<string>;
+  link: LinkState;
+}
+
+const state: State = { boards: [], boardId: null, data: null, posts: new Map(), thread: "main", diary: null, wake: new Set(), link: "connecting" };
+let daemon: Daemon;
+let boardLive: { close(): void } | null = null;
+let diaryLive: { close(): void } | null = null;
+let refreshTimer: number | undefined;
+
+function toast(message: string, kind: "error" | "info" = "error"): void {
+  const t = h("div", { class: `toast ${kind}`, role: "status" }, message);
+  $("#toasts").append(t);
+  setTimeout(() => t.remove(), kind === "error" ? 8000 : 3000);
+}
+
+async function guard<T>(what: string, fn: () => Promise<T>): Promise<T | undefined> {
+  try {
+    return await fn();
+  } catch (err) {
+    toast(`${what}: ${err instanceof Error ? err.message : String(err)}`);
+    return undefined;
+  }
+}
+
+// ------------------------------------------------------------ layout
+
+function layout(): void {
+  document.body.replaceChildren(
+    h(
+      "div",
+      { id: "app" },
+      h(
+        "header",
+        { class: "top" },
+        h("span", { class: "brand" }, "daemon"),
+        h("span", { id: "link", class: "link connecting", title: "connection to the daemon" }),
+        h("span", { id: "board-title", class: "board-title" }),
+        h("span", { id: "board-cwd", class: "board-cwd" }),
+      ),
+      h(
+        "aside",
+        { class: "left" },
+        h("div", { class: "section-head" }, h("span", {}, "Boards"), h("button", { class: "small", dataset: { e2e: "new-board" }, onclick: openNewBoard }, "+ New")),
+        h("nav", { id: "boards", dataset: { e2e: "boards" } }),
+        h("div", { class: "section-head" }, h("span", {}, "Threads")),
+        h("nav", { id: "threads" }),
+      ),
+      h(
+        "main",
+        { class: "center" },
+        h("div", { id: "feed", class: "feed", dataset: { e2e: "feed" } }),
+        h(
+          "form",
+          { id: "composer", class: "composer", onsubmit: (e: Event) => (e.preventDefault(), void send()) },
+          h("textarea", {
+            id: "compose-text",
+            rows: 3,
+            placeholder: "Write to this thread… (Ctrl+Enter sends)",
+            onkeydown: (e: KeyboardEvent) => {
+              if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) (e.preventDefault(), void send());
+            },
+          }),
+          h("div", { class: "composer-row" }, h("span", { class: "muted" }, "Wakes:"), h("span", { id: "wake-chips", class: "chips" }), h("button", { type: "submit", class: "primary", dataset: { e2e: "send" } }, "Send")),
+        ),
+      ),
+      h("aside", { id: "right", class: "right" }),
+    ),
+    h("div", { id: "toasts" }),
+    h("dialog", { id: "new-board" }),
+  );
+}
+
+function showLink(s: LinkState): void {
+  state.link = s;
+  const el = document.getElementById("link");
+  if (el === null) return;
+  el.className = `link ${s}`;
+  el.title = s === "open" ? "live" : s === "connecting" ? "connecting…" : "disconnected: reconnecting";
+}
+
+// ------------------------------------------------------------ boards
+
+async function loadBoards(): Promise<void> {
+  const r = await daemon.call<{ boards: BoardInfo[] }>("board.list");
+  state.boards = r.boards.sort((a, b) => b.updated_ms - a.updated_ms);
+  renderBoards();
+}
+
+function renderBoards(): void {
+  const nav = $("#boards");
+  if (state.boards.length === 0) {
+    nav.replaceChildren(h("p", { class: "empty" }, "No boards yet. Make one with + New."));
+    return;
+  }
+  nav.replaceChildren(
+    ...state.boards.map((b) =>
+      h(
+        "button",
+        { class: `board-item ${b.id === state.boardId ? "active" : ""}`, dataset: { board: String(b.id) }, onclick: () => void openBoard(b.id) },
+        h("span", { class: "board-name" }, b.title ?? `b${b.id}`),
+        h("span", { class: "muted" }, `b${b.id}`),
+        b.working > 0 ? h("span", { class: "badge working", title: "members working now" }, `${b.working} working`) : null,
+      ),
+    ),
+  );
+}
+
+async function openBoard(id: number): Promise<void> {
+  boardLive?.close();
+  closeDiary();
+  state.boardId = id;
+  state.posts.clear();
+  state.thread = "main";
+  const data = await guard("Opening the board", () => daemon.call<BoardGet>("board.get", { board: id, posts: 500 }));
+  if (data === undefined) return;
+  state.data = data;
+  for (const p of data.posts) state.posts.set(p.seq, p);
+  resetWake();
+  renderBoards();
+  renderBoard();
+  // Live from where board.get stopped: nothing missed in between, nothing twice.
+  boardLive = daemon.live("board.subscribe", { board: id }, data.board.head_seq, onBoardNote);
+  clearInterval(refreshTimer);
+  refreshTimer = window.setInterval(() => void refresh(), 2000);
+}
+
+/** Members' working/waiting state is not a board event, so it is read every few seconds. */
+async function refresh(): Promise<void> {
+  if (state.boardId === null) return;
+  try {
+    const id = state.boardId;
+    const [data, list] = await Promise.all([daemon.call<BoardGet>("board.get", { board: id, posts: 0 }), daemon.call<{ boards: BoardInfo[] }>("board.list")]);
+    if (id !== state.boardId || state.data === null) return;
+    state.data = { ...state.data, board: data.board, members: data.members, threads: data.threads };
+    state.boards = list.boards.sort((a, b) => b.updated_ms - a.updated_ms);
+    renderBoards();
+    renderThreads();
+    if (state.diary === null) renderMembers();
+    renderWakeChips();
+  } catch {
+    // the link dot shows trouble; the next tick tries again
+  }
+}
+
+function onBoardNote(note: LiveNote): void {
+  const e = note.event;
+  if (e.type === "posted") {
+    const post: PostView = { seq: note.seq, thread: Number(e["thread"]), at_ms: note.at_ms, author: String(e["author"]), kind: String(e["kind"]), body: String(e["body"]), wake: (e["wake"] as string[]) ?? [] };
+    state.posts.set(post.seq, post);
+    if (post.thread === currentThread()?.id) appendPost(post);
+  } else {
+    void refresh();
+  }
+}
+
+function currentThread() {
+  return state.data?.threads.find((t) => t.slug === state.thread);
+}
+
+function renderBoard(): void {
+  const d = state.data;
+  if (d === null) return;
+  $("#board-title").textContent = d.board.title ?? `b${d.board.id}`;
+  $("#board-cwd").textContent = d.board.cwd;
+  renderThreads();
+  renderFeed();
+  renderWakeChips();
+  renderMembers();
+}
+
+function renderThreads(): void {
+  const d = state.data;
+  if (d === null) return;
+  $("#threads").replaceChildren(
+    ...d.threads.map((t) =>
+      h(
+        "button",
+        {
+          class: `thread-item ${t.slug === state.thread ? "active" : ""}`,
+          dataset: { thread: t.slug },
+          onclick: () => {
+            state.thread = t.slug;
+            resetWake();
+            renderThreads();
+            renderFeed();
+            renderWakeChips();
+          },
+        },
+        `#${t.slug}`,
+        t.title ? h("span", { class: "muted" }, t.title) : null,
+      ),
+    ),
+  );
+}
+
+// ------------------------------------------------------------ feed and composer
+
+function postEl(p: PostView): HTMLElement {
+  return h(
+    "article",
+    { class: `post ${p.author === "human" ? "mine" : ""} ${p.author === "system" ? "system" : ""}`, dataset: { seq: String(p.seq), author: p.author } },
+    h(
+      "div",
+      { class: "post-head" },
+      h("span", { class: "author" }, `@${p.author}`),
+      p.kind !== "chat" ? h("span", { class: `badge kind-${p.kind}` }, p.kind) : null,
+      p.wake.length > 0 ? h("span", { class: "wakes" }, `→ ${p.wake.map((w) => `@${w}`).join(" ")}`) : null,
+      h("span", { class: "time muted" }, `#${p.seq} · ${clock(p.at_ms)}`),
+    ),
+    h("div", { class: "body" }, p.body),
+  );
+}
+
+function renderFeed(): void {
+  const t = currentThread();
+  const feed = $("#feed");
+  const posts = [...state.posts.values()].filter((p) => p.thread === t?.id).sort((a, b) => a.seq - b.seq);
+  feed.replaceChildren(...(posts.length === 0 ? [h("p", { class: "empty" }, `Nothing in #${state.thread} yet.`)] : posts.map(postEl)));
+  feed.scrollTop = feed.scrollHeight;
+}
+
+function appendPost(p: PostView): void {
+  const feed = $("#feed");
+  if (feed.querySelector(`[data-seq="${p.seq}"]`) !== null) return;
+  feed.querySelector(".empty")?.remove();
+  const atBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 80;
+  feed.append(postEl(p));
+  if (atBottom || p.author === "human") feed.scrollTop = feed.scrollHeight;
+}
+
+function resetWake(): void {
+  state.wake = new Set(defaultWake(state.thread, state.data?.members ?? []));
+}
+
+function renderWakeChips(): void {
+  const members = (state.data?.members ?? []).filter((m) => m.status.state !== "retired");
+  $("#wake-chips").replaceChildren(
+    ...(members.length === 0
+      ? [h("span", { class: "muted" }, "nobody (no members)")]
+      : members.map((m) =>
+          h(
+            "button",
+            {
+              type: "button",
+              class: `chip ${state.wake.has(m.handle) ? "on" : ""}`,
+              dataset: { wake: m.handle },
+              onclick: () => {
+                if (state.wake.has(m.handle)) state.wake.delete(m.handle);
+                else state.wake.add(m.handle);
+                renderWakeChips();
+              },
+            },
+            `@${m.handle}`,
+          ),
+        )),
+  );
+}
+
+async function send(): Promise<void> {
+  const box = $<HTMLTextAreaElement>("#compose-text");
+  const body = box.value.trim();
+  if (body === "" || state.boardId === null) return;
+  const ok = await guard("Posting", () => daemon.call("board.post", { board: state.boardId, thread: state.thread, body, wake: [...state.wake] }));
+  if (ok !== undefined) box.value = "";
+}
+
+// ------------------------------------------------------------ members
+
+function stateDot(m: MemberInfo): HTMLElement {
+  const s = m.status.state;
+  return h("span", { class: `dot ${s}`, title: s });
+}
+
+function renderMembers(): void {
+  const d = state.data;
+  const right = $("#right");
+  if (d === null) {
+    right.replaceChildren(h("p", { class: "empty" }, "Open a board to see its members."));
+    return;
+  }
+  const cards = d.members.map((m) => {
+    const wt = m.options["worktree"] as { branch?: string } | undefined;
+    const retired = m.status.state === "retired";
+    return h(
+      "div",
+      { class: `member ${retired ? "retired" : ""}`, dataset: { member: m.handle, state: m.status.state } },
+      h("div", { class: "member-head" }, stateDot(m), h("span", { class: "author" }, `@${m.handle}`), h("span", { class: "badge" }, m.permission === "orchestrator" ? "lead" : "worker"), h("span", { class: "muted state" }, m.status.state)),
+      h("div", { class: "muted small" }, modelLabel(m.driver, m.options["model"])),
+      m.owner ? h("div", { class: "muted small" }, `started by @${m.owner}`) : null,
+      wt?.branch ? h("div", { class: "muted small" }, `branch ${wt.branch}`) : null,
+      h(
+        "div",
+        { class: "member-actions" },
+        h("button", { class: "small", dataset: { diary: m.handle }, onclick: () => openDiary(m.handle) }, "Diary"),
+        retired ? null : retireButton(m.handle),
+      ),
+    );
+  });
+  right.replaceChildren(h("div", { class: "section-head" }, h("span", {}, "Members")), h("div", { class: "members" }, ...cards), addMemberForm());
+}
+
+/** Two clicks to retire, so a slip does not stop an agent. */
+function retireButton(handle: string): HTMLElement {
+  const b = h("button", { class: "small danger", dataset: { retire: handle } }, "Retire");
+  let armed = false;
+  b.addEventListener("click", () => {
+    if (!armed) {
+      armed = true;
+      b.textContent = "Sure?";
+      setTimeout(() => {
+        armed = false;
+        b.textContent = "Retire";
+      }, 4000);
+      return;
+    }
+    b.disabled = true;
+    void guard("Retiring", () => daemon.call("member.retire", { board: state.boardId, handle })).then(() => refresh());
+  });
+  return b;
+}
+
+function addMemberForm(): HTMLElement {
+  const handle = h("input", { name: "handle", placeholder: "handle, e.g. tests-1", required: true, pattern: "[a-z][a-z0-9_-]{0,31}" });
+  const driver = h("select", { name: "driver" }, h("option", { value: "daemon" }, "daemon"), h("option", { value: "claude" }, "Claude Code"));
+  const model = h("input", { name: "model", placeholder: "model (blank: default)" });
+  const worktree = h("input", { type: "checkbox", name: "worktree" });
+  return h(
+    "form",
+    {
+      class: "add-member",
+      dataset: { e2e: "add-member" },
+      onsubmit: (e: Event) => {
+        e.preventDefault();
+        void guard("Adding the member", () =>
+          daemon.call("member.add", {
+            board: state.boardId,
+            handle: handle.value.trim(),
+            driver: driver.value,
+            ...(model.value.trim() !== "" ? { model: model.value.trim() } : {}),
+            ...(worktree.checked ? { workspace: "worktree" } : {}),
+          }),
+        ).then((r) => {
+          if (r !== undefined) handle.value = "";
+          return refresh();
+        });
+      },
+    },
+    h("div", { class: "section-head" }, h("span", {}, "Add a worker")),
+    handle,
+    h("div", { class: "row" }, driver, model),
+    h("label", { class: "check" }, worktree, " its own git worktree"),
+    h("button", { type: "submit", class: "small primary" }, "Add"),
+  );
+}
+
+// ------------------------------------------------------------ a member's diary
+
+function closeDiary(): void {
+  diaryLive?.close();
+  diaryLive = null;
+  state.diary = null;
+}
+
+function openDiary(handle: string): void {
+  if (state.boardId === null) return;
+  closeDiary();
+  state.diary = handle;
+  const events: Record<string, unknown>[] = [];
+  const list = h("div", { class: "trace", dataset: { e2e: "trace" } });
+  const cost = h("span", { class: "muted" }, "$0");
+  $("#right").replaceChildren(
+    h(
+      "div",
+      { class: "section-head" },
+      h("button", { class: "small", dataset: { e2e: "diary-back" }, onclick: () => (closeDiary(), renderMembers()) }, "← Members"),
+      h("span", {}, `@${handle}'s diary`),
+      cost,
+    ),
+    list,
+  );
+  list.append(h("p", { class: "empty" }, "No runs yet."));
+  // From the start of its trace: the diary shows everything, then follows live.
+  diaryLive = daemon.live("trace.subscribe", { board: state.boardId, handle }, 0, (note) => {
+    list.querySelector(".empty")?.remove();
+    events.push(note.event);
+    const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+    for (const l of traceLines(note.event)) {
+      const line = h("div", { class: `tl ${l.kind}`, title: l.full ?? "" }, l.text);
+      if (l.full !== undefined && l.full.length > l.text.length) {
+        // Click shows the whole text; click again folds it.
+        line.addEventListener("click", () => {
+          const open = line.classList.toggle("open");
+          line.textContent = open ? (l.full ?? l.text) : l.text;
+        });
+      }
+      list.append(line);
+    }
+    cost.textContent = money(costOf(events));
+    if (atBottom) list.scrollTop = list.scrollHeight;
+  });
+}
+
+// ------------------------------------------------------------ new board
+
+function openNewBoard(): void {
+  const dlg = $<HTMLDialogElement>("#new-board");
+  const cwd = h("input", { name: "cwd", placeholder: "/path/to/your/project", required: true });
+  const title = h("input", { name: "title", placeholder: "title (optional)" });
+  const lead = h("select", { name: "lead" }, h("option", { value: "daemon" }, "daemon"), h("option", { value: "claude" }, "Claude Code"), h("option", { value: "none" }, "no lead"));
+  const model = h("input", { name: "model", placeholder: "lead's model (blank: default)" });
+  const text = h("textarea", { name: "text", rows: 3, placeholder: "First message to the lead (optional)" });
+  dlg.replaceChildren(
+    h(
+      "form",
+      {
+        method: "dialog",
+        class: "dialog",
+        onsubmit: (e: Event) => {
+          e.preventDefault();
+          const withLead = lead.value !== "none";
+          void guard("Creating the board", () =>
+            daemon.call<{ board: BoardInfo }>("board.create", {
+              cwd: cwd.value.trim(),
+              lead: withLead,
+              ...(withLead ? { driver: lead.value } : {}),
+              ...(title.value.trim() !== "" ? { title: title.value.trim() } : {}),
+              ...(withLead && model.value.trim() !== "" ? { model: model.value.trim() } : {}),
+              ...(withLead && text.value.trim() !== "" ? { text: text.value.trim() } : {}),
+            }),
+          ).then(async (r) => {
+            if (r === undefined) return;
+            dlg.close();
+            await loadBoards();
+            await openBoard(r.board.id);
+          });
+        },
+      },
+      h("h2", {}, "New board"),
+      h("label", {}, "Project folder", cwd),
+      h("label", {}, "Title", title),
+      h("div", { class: "row" }, h("label", {}, "Lead", lead), h("label", {}, "Model", model)),
+      h("label", {}, "First message", text),
+      h("div", { class: "row end" }, h("button", { type: "button", onclick: () => dlg.close() }, "Cancel"), h("button", { type: "submit", class: "primary", dataset: { e2e: "create-board" } }, "Create")),
+    ),
+  );
+  dlg.showModal();
+  cwd.focus();
+}
+
+// ------------------------------------------------------------ start
+
+async function start(): Promise<void> {
+  let conn: Connection;
+  try {
+    conn = await loadConnection();
+  } catch (err) {
+    document.body.replaceChildren(h("div", { class: "fatal" }, h("h1", {}, "Cannot reach the daemon"), h("pre", {}, String(err))));
+    return;
+  }
+  daemon = new Daemon(conn);
+  daemon.onLink = showLink;
+  layout();
+  renderMembers();
+  try {
+    await loadBoards();
+  } catch (err) {
+    const message = err instanceof RpcError ? err.message : `Is the daemon running? (${err instanceof Error ? err.message : String(err)})\n\nStart it with: daemon daemon run`;
+    document.body.replaceChildren(h("div", { class: "fatal" }, h("h1", {}, "Cannot reach the daemon"), h("pre", {}, message)));
+    return;
+  }
+  if (state.boards[0] !== undefined && !conn.e2e) await openBoard(state.boards[0].id);
+  else renderFeed();
+  if (conn.e2e) {
+    const { runSelfTest } = await import("./e2e.ts");
+    await runSelfTest({ daemon, conn, state: () => ({ boardId: state.boardId, link: state.link }) });
+  }
+}
+
+void start();
