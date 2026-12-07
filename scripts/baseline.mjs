@@ -1,0 +1,130 @@
+#!/usr/bin/env node
+/**
+ * Runs one fixed board against a scratch daemon and prints its ledger, so a change to the harness can
+ * be compared with the run before it.
+ *
+ *   node scripts/baseline.mjs trivial|real [--driver claude|daemon] [--model <m>] [--port <n>]
+ *                                          [--home <dir>] [--out <file.json>] [--timeout <seconds>]
+ *
+ * - `trivial`: a lead and two workers; each worker writes one one-word file.
+ * - `real`: a lead and two workers; each worker writes one small module with its tests
+ *   (scripts/baseline/real-task), and the lead runs the whole suite.
+ *
+ * The daemon it starts is a scratch one: its HOME is `--home` (default: a new folder in the system's
+ * temp folder), so its state, config and socket are there, and its door is on `--port` (default 7711).
+ * It refuses your real home and port 7700. Claude Code itself still runs with your real home, since
+ * its login lives there. Needs `npm run build` first. Costs a few cents with haiku.
+ *
+ * A config already at `<home>/.daemon/config.toml` is used as it is (the daemon driver needs one with
+ * a provider and its key); otherwise one is written for the Claude Code driver.
+ */
+import { execFileSync, spawn } from "node:child_process";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const CLI = join(REPO, "dist", "cli", "main.js");
+
+const TASKS = {
+  trivial:
+    "Baseline task. Spawn exactly two workers with member_spawn, both with model haiku and the default shared workspace: w1 must create the file a.txt containing the single word alpha, and w2 must create the file b.txt containing the single word beta. Each worker reports back to you when done. When both have reported, check that both files exist, retire both workers, and post one short final message to me in #main waking human. Do nothing else.",
+  real:
+    "Baseline task. Read README.md. Spawn exactly two workers with member_spawn, both with model haiku and the default shared workspace: w1 writes src/slug.mjs and test/slug.test.mjs, and w2 writes src/wrap.mjs and test/wrap.test.mjs, both exactly as README.md specifies. Each worker reports back to you when done. When both have reported, run `npm test` yourself, retire both workers, and post one short final message to me in #main waking human, saying how many tests passed and failed. Do nothing else.",
+};
+
+function fail(message) {
+  process.stderr.write(`baseline: ${message}\n`);
+  process.exit(2);
+}
+
+const [task, ...rest] = process.argv.slice(2);
+if (!(task in TASKS)) fail("the first argument must be trivial or real");
+const opt = { driver: "claude", model: "haiku", port: "7711", timeout: "900" };
+for (let i = 0; i < rest.length; i += 2) {
+  const name = rest[i].replace(/^--/, "");
+  if (!["driver", "model", "port", "home", "out", "timeout"].includes(name) || rest[i + 1] === undefined) fail(`unknown or incomplete option ${rest[i]}`);
+  opt[name] = rest[i + 1];
+}
+if (!existsSync(CLI)) fail("dist/cli/main.js is missing: run npm run build first");
+if (opt.port === "7700") fail("port 7700 is the real daemon's: pick another");
+const home = resolve(opt.home ?? mkdtempSync(join(tmpdir(), "daemon-baseline-")));
+if (home === resolve(homedir())) fail("--home must not be your real home");
+if (Number(process.versions.node.split(".")[0]) < 26) fail("needs Node 26: put .tools/node/bin first on PATH");
+
+// The scratch home: a config, and a wrapper that gives Claude Code its real home back.
+mkdirSync(join(home, ".daemon"), { recursive: true });
+mkdirSync(join(home, "bin"), { recursive: true });
+const wrapper = join(home, "bin", "claude-real");
+writeFileSync(wrapper, `#!/bin/sh\nHOME='${homedir()}' exec claude "$@"\n`, { mode: 0o755 });
+const config = join(home, ".daemon", "config.toml");
+if (!existsSync(config)) {
+  if (opt.driver !== "claude") fail(`the daemon driver needs a provider and its key: write ${config} yourself (with [server] http = "127.0.0.1:${opt.port}")`);
+  writeFileSync(config, `default_driver = "claude"\n\n[server]\nhttp = "127.0.0.1:${opt.port}"\n\n[drivers.claude]\ncommand = "${wrapper}"\n`, { mode: 0o600 });
+}
+
+// The project the board works on, new each time.
+const project = mkdtempSync(join(home, `${task}-`));
+if (task === "real") cpSync(join(REPO, "scripts", "baseline", "real-task"), project, { recursive: true });
+else writeFileSync(join(project, "README.md"), "# baseline\n\nA scratch project for measuring a board.\n");
+const git = (...args) => execFileSync("git", ["-C", project, "-c", "user.name=baseline", "-c", "user.email=baseline@example.invalid", ...args], { stdio: "ignore" });
+git("init", "-q");
+git("add", ".");
+git("commit", "-qm", "init");
+
+const env = { ...process.env, HOME: home };
+const daemon = (...args) => execFileSync(process.execPath, [CLI, ...args], { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const server = spawn(process.execPath, [CLI, "daemon", "run"], { env, stdio: "ignore" });
+let code = 1;
+try {
+  let up = false;
+  for (let i = 0; i < 100 && !up; i++) {
+    try {
+      daemon("daemon", "status");
+      up = true;
+    } catch {
+      await sleep(100);
+    }
+  }
+  if (!up) fail("the scratch daemon did not start");
+
+  const board = daemon("board", "new", "--cwd", project, "--driver", opt.driver, "--model", opt.model, "--title", `baseline ${task}`, "--", TASKS[task]);
+  process.stderr.write(`baseline: ${task} on ${board}, driver ${opt.driver}, model ${opt.model}, home ${home}\n`);
+  await sleep(2000);
+  daemon("board", "wait", board, "--timeout", opt.timeout);
+
+  const ledger = JSON.parse(daemon("board", "cost", board, "--json"));
+  const out = resolve(opt.out ?? join(home, `ledger-${task}-${opt.driver}.json`));
+  // What the task left behind, so a cheap run that did not do the work is not mistaken for a saving.
+  const check = { ok: false, detail: "" };
+  if (task === "trivial") {
+    const read = (f) => (existsSync(join(project, f)) ? readFileSync(join(project, f), "utf8").trim() : null);
+    check.ok = read("a.txt") === "alpha" && read("b.txt") === "beta";
+    check.detail = `a.txt=${read("a.txt")} b.txt=${read("b.txt")}`;
+  } else {
+    try {
+      const text = execFileSync(process.execPath, ["--test", "--test-reporter", "tap"], { cwd: project, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+      const pass = Number(/^# pass (\d+)/m.exec(text)?.[1] ?? 0);
+      check.ok = pass > 0 && ["src/slug.mjs", "src/wrap.mjs", "test/slug.test.mjs", "test/wrap.test.mjs"].every((f) => existsSync(join(project, f)));
+      check.detail = `tests: ${pass} passed, 0 failed`;
+    } catch (err) {
+      check.detail = `tests failed: ${String(err.stdout ?? err.message).split("\n").filter((l) => /^# (pass|fail)/.test(l)).join(", ")}`;
+    }
+  }
+  const posts = JSON.parse(daemon("board", "show", board, "--json", "--posts", "500")).posts?.length ?? null;
+  writeFileSync(out, `${JSON.stringify({ task, driver: opt.driver, model: opt.model, check, posts, ledger }, null, 2)}\n`);
+
+  process.stdout.write(`${daemon("board", "cost", board)}\n`);
+  process.stdout.write(`task check: ${check.ok ? "ok" : "FAILED"} (${check.detail})\nledger: ${out}\n`);
+  code = check.ok ? 0 : 1;
+} finally {
+  try {
+    daemon("daemon", "stop");
+  } catch {
+    server.kill("SIGTERM");
+  }
+}
+process.exit(code);
