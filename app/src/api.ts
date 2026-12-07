@@ -37,6 +37,8 @@ export interface BoardInfo {
   head_seq: number;
   working: number;
   updated_ms: number;
+  /** Put away: hidden in the list, its agents stopped, until restored. */
+  archived?: boolean;
 }
 
 export interface MemberInfo {

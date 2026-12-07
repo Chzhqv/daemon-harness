@@ -22,9 +22,13 @@ interface State {
   diary: string | null;
   wake: Set<string>;
   link: LinkState;
+  /** The archived boards are listed too. */
+  showArchived: boolean;
+  /** The Archive button is asking "are you sure?". */
+  confirmArchive: boolean;
 }
 
-const state: State = { boards: [], boardId: null, data: null, posts: new Map(), thread: "main", diary: null, wake: new Set(), link: "connecting" };
+const state: State = { boards: [], boardId: null, data: null, posts: new Map(), thread: "main", diary: null, wake: new Set(), link: "connecting", showArchived: false, confirmArchive: false };
 let daemon: Daemon;
 let boardLive: { close(): void } | null = null;
 let diaryLive: { close(): void } | null = null;
@@ -59,6 +63,7 @@ function layout(): void {
         h("span", { id: "link", class: "link connecting", title: "connection to the daemon" }),
         h("span", { id: "board-title", class: "board-title" }),
         h("span", { id: "board-cwd", class: "board-cwd" }),
+        h("span", { id: "board-actions", class: "board-actions" }),
       ),
       h(
         "aside",
@@ -110,29 +115,79 @@ async function loadBoards(): Promise<void> {
   renderBoards();
 }
 
+function boardItem(b: BoardInfo): HTMLElement {
+  return h(
+    "button",
+    { class: `board-item ${b.id === state.boardId ? "active" : ""} ${b.archived === true ? "archived" : ""}`, dataset: { board: String(b.id) }, onclick: () => void openBoard(b.id) },
+    h("span", { class: "board-name" }, b.title ?? `b${b.id}`),
+    h("span", { class: "muted" }, `b${b.id}`),
+    b.working > 0 ? h("span", { class: "badge working", title: "members working now" }, `${b.working} working`) : null,
+  );
+}
+
 function renderBoards(): void {
   const nav = $("#boards");
-  if (state.boards.length === 0) {
-    nav.replaceChildren(h("p", { class: "empty" }, "No boards yet. Make one with + New."));
+  const live = state.boards.filter((b) => b.archived !== true);
+  const archived = state.boards.filter((b) => b.archived === true);
+  nav.replaceChildren(
+    ...(live.length === 0 ? [h("p", { class: "empty" }, "No boards yet. Make one with + New.")] : live.map(boardItem)),
+    ...(archived.length === 0
+      ? []
+      : [h(
+          "button",
+          {
+            class: "archived-toggle",
+            dataset: { e2e: "archived-toggle" },
+            onclick: () => {
+              state.showArchived = !state.showArchived;
+              renderBoards();
+            },
+          },
+          `${state.showArchived ? "▾" : "▸"} Archived (${archived.length})`,
+        )]),
+    ...(state.showArchived ? archived.map(boardItem) : []),
+  );
+}
+
+/** The open board's Archive / Restore button, with an "are you sure?" step before archiving. */
+function renderBoardActions(): void {
+  const d = state.data;
+  const box = $("#board-actions");
+  if (d === null) {
+    box.replaceChildren();
     return;
   }
-  nav.replaceChildren(
-    ...state.boards.map((b) =>
-      h(
-        "button",
-        { class: `board-item ${b.id === state.boardId ? "active" : ""}`, dataset: { board: String(b.id) }, onclick: () => void openBoard(b.id) },
-        h("span", { class: "board-name" }, b.title ?? `b${b.id}`),
-        h("span", { class: "muted" }, `b${b.id}`),
-        b.working > 0 ? h("span", { class: "badge working", title: "members working now" }, `${b.working} working`) : null,
-      ),
-    ),
-  );
+  const id = d.board.id;
+  const after = async (): Promise<void> => {
+    state.confirmArchive = false;
+    await loadBoards();
+    await refresh();
+  };
+  if (d.board.archived === true) {
+    box.replaceChildren(
+      h("span", { class: "badge archived" }, "archived"),
+      h("button", { class: "small", dataset: { e2e: "restore" }, onclick: () => void guard("Restoring", () => daemon.call("board.restore", { board: id })).then(after) }, "Restore"),
+    );
+  } else if (state.confirmArchive) {
+    box.replaceChildren(
+      h("span", { class: "muted" }, "Archive? Its agents stop; nothing is deleted."),
+      h("button", { class: "small danger", dataset: { e2e: "archive-yes" }, onclick: () => void guard("Archiving", () => daemon.call("board.archive", { board: id })).then(after) }, "Archive"),
+      h("button", { class: "small", onclick: () => ((state.confirmArchive = false), renderBoardActions()) }, "Cancel"),
+    );
+  } else {
+    box.replaceChildren(h("button", { class: "small", dataset: { e2e: "archive" }, onclick: () => ((state.confirmArchive = true), renderBoardActions()) }, "Archive"));
+  }
+  const composer = $<HTMLFormElement>("#composer");
+  composer.classList.toggle("disabled", d.board.archived === true);
+  for (const el of composer.querySelectorAll<HTMLTextAreaElement | HTMLButtonElement>("textarea, button")) el.disabled = d.board.archived === true;
+  $<HTMLTextAreaElement>("#compose-text").placeholder = d.board.archived === true ? "This board is archived. Restore it to write here." : "Write to this thread… (Ctrl+Enter sends)";
 }
 
 async function openBoard(id: number): Promise<void> {
   boardLive?.close();
   closeDiary();
   state.boardId = id;
+  state.confirmArchive = false;
   state.posts.clear();
   state.thread = "main";
   const data = await guard("Opening the board", () => daemon.call<BoardGet>("board.get", { board: id, posts: 500 }));
@@ -159,6 +214,7 @@ async function refresh(): Promise<void> {
     state.boards = list.boards.sort((a, b) => b.updated_ms - a.updated_ms);
     renderBoards();
     renderThreads();
+    renderBoardActions();
     if (state.diary === null) renderMembers();
     renderWakeChips();
   } catch {
@@ -190,6 +246,7 @@ function renderBoard(): void {
   renderFeed();
   renderWakeChips();
   renderMembers();
+  renderBoardActions();
 }
 
 function renderThreads(): void {

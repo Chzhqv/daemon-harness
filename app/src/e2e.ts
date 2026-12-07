@@ -186,6 +186,22 @@ export async function runSelfTest(ctx: Ctx): Promise<void> {
     if (countInFeed("posted while the link was down") !== 1) throw new Error("the post appeared more than once");
   });
 
+  await step("Archive (two clicks) hides the board and stops the composer; Restore brings it back", async () => {
+    const id = ctx.state().boardId;
+    const item = (): HTMLElement | null => el(`#boards [data-board="${String(id)}"]`);
+    click("[data-e2e=archive]");
+    await waitFor("the are-you-sure step", () => el("[data-e2e=archive-yes]"));
+    click("[data-e2e=archive-yes]");
+    await waitFor("the archived badge and a locked composer", () => el("[data-e2e=restore]") && el<HTMLTextAreaElement>("#compose-text")?.disabled);
+    await waitFor("the board to leave the list", () => item() === null || item()!.classList.contains("archived"));
+    if (item() !== null && !el("[data-e2e=archived-toggle]")?.textContent?.startsWith("▾")) throw new Error("an archived board is listed while the archived list is closed");
+    click("[data-e2e=archived-toggle]");
+    await waitFor("the board under Archived", () => item()?.classList.contains("archived"));
+    click("[data-e2e=archived-toggle]");
+    click("[data-e2e=restore]");
+    await waitFor("the board back in the list and the composer open", () => item() !== null && !item()!.classList.contains("archived") && !el<HTMLTextAreaElement>("#compose-text")?.disabled);
+  });
+
   // A moment for the script that started the app to take a screenshot.
   await sleep(4000);
   return report(ok, lines);

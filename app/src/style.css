@@ -168,3 +168,10 @@ dialog::backdrop { background: rgb(0 0 0 / 0.35); }
 .dialog label.check { flex-direction: row; align-items: center; color: var(--text); }
 .badge.desktop { color: var(--accent); border-color: var(--accent); }
 
+/* archive */
+.board-actions { margin-left: auto; display: flex; align-items: center; gap: 6px; }
+.archived-toggle { border: 0; background: none; text-align: left; color: var(--muted); padding: 6px 8px; font-size: 12.5px; }
+.board-item.archived { opacity: 0.6; }
+.badge.archived { color: var(--muted); }
+button.danger { color: var(--bad); border-color: var(--bad); }
+.composer.disabled { opacity: 0.6; }

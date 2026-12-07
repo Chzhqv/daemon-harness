@@ -37,6 +37,8 @@ sleep 1
 $CLI post "$BOARD" --wake none -- "hello from the cli" >/dev/null
 
 wait $PID && STATUS=0 || STATUS=$?
+# Put the test board away, so test runs do not fill the board list.
+$CLI board archive "$BOARD" >/dev/null 2>&1 || true
 cat "$OUT"
 rm -rf "$WORK"
 exit $STATUS
