@@ -8,7 +8,9 @@
 import { z } from "zod";
 import type { ToolSet } from "../agent/loop.js";
 import { loadSkill } from "../agent/project.js";
+import { innerContext, jsArgs, jsSchema, runJs } from "../agent/tools/js.js";
 import { runTool, TOOL_SCHEMAS, type ToolOutcome } from "../agent/tools/registry.js";
+import type { ShellContext } from "../agent/tools/shell.js";
 import { formatBoardId, isMemberHandle, type Handle, type PostView } from "../proto/board.js";
 import { BoardError, type BoardRuntime } from "./board.js";
 import { SQL_MAX_ROWS, SQL_VIEWS } from "./sql.js";
@@ -36,7 +38,7 @@ export function memberPrompt(fold: BoardFold, handle: Handle): string {
     '- A post wakes exactly the handles in its `wake` list; [] wakes nobody. Writing @name in the body only mentions; it never wakes. Waking someone in a thread adds them to it.',
     "- Post in the thread the conversation is in. Keep posts short and concrete: what you did, what you found, what you need.",
     "",
-    "You also have read, write, edit and shell for the files in your working directory.",
+    "You also have read, write, edit and shell for the files in your working directory, and js to run a short script that calls several tools in one step.",
     "",
   ];
   if (lead) {
@@ -211,17 +213,39 @@ export function memberTools(board: BoardRuntime, handle: Handle): ToolSet {
     }
   };
 
+  const runOne = async (ctx: ShellContext, name: string, args: unknown): Promise<ToolOutcome> => {
+    try {
+      const out = await boardCall(name, args, ctx.signal);
+      if (out !== null) return out;
+    } catch (err) {
+      if (err instanceof BoardError) return { text: `${err.code}: ${err.message}`, isError: true };
+      return { text: `EINTERNAL: ${err instanceof Error ? err.message : String(err)}`, isError: true };
+    }
+    return runTool(ctx, name, args);
+  };
+
+  // The js tool runs the member's own tools from a script. Spawning and retiring stay out of it, so
+  // starting and stopping workers is always a step of its own in the trace.
+  const all = [...schemas, ...TOOL_SCHEMAS];
+  const inner = all.filter((t) => !JS_EXCLUDED.has(t.name));
+  const innerNames = inner.map((t) => t.name);
+
   return {
-    schemas: [...schemas, ...TOOL_SCHEMAS],
+    schemas: [...all, jsSchema(inner)],
     run: async (ctx, name, args) => {
-      try {
-        const out = await boardCall(name, args, ctx.signal);
-        if (out !== null) return out;
-      } catch (err) {
-        if (err instanceof BoardError) return { text: `${err.code}: ${err.message}`, isError: true };
-        return { text: `EINTERNAL: ${err instanceof Error ? err.message : String(err)}`, isError: true };
-      }
-      return runTool(ctx, name, args);
+      if (name !== "js") return runOne(ctx, name, args);
+      const a = jsArgs(args);
+      if (a === null) return { text: "EARGS: js takes {code: string, timeoutMs?: number}", isError: true };
+      return runJs({
+        code: a.code,
+        ...(a.timeoutMs !== undefined ? { timeoutMs: a.timeoutMs } : {}),
+        tools: innerNames,
+        signal: ctx.signal,
+        call: (n, callArgs, signal) => runOne(innerContext(ctx, signal), n, callArgs),
+      });
     },
   };
 }
+
+/** Tools a js script may not call. */
+const JS_EXCLUDED = new Set(["member_spawn", "member_retire", "js"]);
