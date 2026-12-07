@@ -113,6 +113,31 @@ Always put the pinned Node first: `export PATH=$PWD/.tools/node/bin:$PATH` (Node
   max_output = 8000                                # sent as max_tokens
   context = 200000                                 # caps the context window (used by compaction)
   ```
+
+### Network access (HTTP and WebSocket)
+
+Off by default. To reach the daemon over the network (the desktop app, scripts, outside agents), add
+to `~/.daemon/config.toml` and restart the daemon:
+
+```toml
+[server]
+http = "127.0.0.1:7700"     # host:port; keep 127.0.0.1 unless other machines must reach it
+```
+
+- `POST /rpc` takes one JSON-RPC request; `GET /ws` is a WebSocket with the same methods plus live
+  subscriptions (call `initialize` first); `GET /health` needs no token.
+- Every call needs a token: `Authorization: Bearer <token>`, or `/ws?token=<token>`. The owner token
+  is made at first start in `~/.local/state/daemon-harness/token` (mode 0600) and can do everything.
+
+  ```sh
+  TOKEN=$(cat ~/.local/state/daemon-harness/token)
+  curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7700/rpc \
+    -d '{"jsonrpc":"2.0","id":1,"method":"board.list"}'
+  ```
+
+- Each run of an agent also gets `DAEMON_URL`, `DAEMON_TOKEN`, `DAEMON_BOARD` and `DAEMON_MEMBER` in
+  its shell. That member token lives only as long as the run, and can only call `member.tool`
+  (`{"name": "board_post", "args": {...}}`): the agent's own board tools, as itself.
   A failing call is retried twice when the error may pass (rate limit, 5xx, network, timeout). After
   that, or at once on a quota error, the rest of the run uses the fallback, and the trace gets a
   `model_switched` row. A worker may spawn helpers only on a lower tier than its own model. Leads may

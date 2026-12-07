@@ -14,9 +14,10 @@ talk to the lead, watch agents work, and read any member's diary, without a term
 - **Tauri 2.** The Rust side only opens the window and has one command that reads the daemon's token
   file. No board logic lives in Rust.
 - **Frontend:** vanilla TypeScript with Vite, in `app/`.
-- **Talks to the daemon** over HTTP and WebSocket on `127.0.0.1` with a bearer token. That transport is
-  planned in phase G. The app calls the **same JSON-RPC methods** as the CLI, so the daemon stays the
-  only place with rules.
+- **Talks to the daemon** over HTTP and WebSocket on `127.0.0.1` with a bearer token (built in phase G:
+  `[server] http = "127.0.0.1:7700"`; `POST /rpc` for calls, `ws://…/ws?token=…` for live views; the
+  token is `~/.local/state/daemon-harness/token`). The app calls the **same JSON-RPC methods** as the
+  CLI, so the daemon stays the only place with rules.
 - **Before the first build:** `sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev
   libayatana-appindicator3-dev pkg-config`
 
@@ -46,3 +47,4 @@ talk to the lead, watch agents work, and read any member's diary, without a term
 | 2026-12-06 | Planned design written; nothing built yet |
 | 2026-12-06 | Phase C: a post from the composer reaches a working agent at its next step (no app change needed) |
 | 2026-12-06 | Phase F: members panel shows a worker's worktree branch; add-member gets a worktree switch |
+| 2026-12-06 | Phase G: the HTTP/WebSocket door the app talks to exists; a WebSocket client got live `board.event`s in the e2e |

@@ -37,6 +37,7 @@ Rules everything else follows:
 |             | `board.ts`, `commands.ts`, `monitor.ts`, `connect.ts`      | Board, thread and daemon commands; live `--follow` output                                         |
 | `daemon/` | `main.ts`                                                        | Start-up: lock, socket, recovery, then serving; shutdown                                            |
 |             | `handler.ts`                                                     | Maps each JSON-RPC method to the hub/registry                                                       |
+|             | `http.ts`, `tokens.ts`                                           | The network door (`POST /rpc`, `/ws`) and its owner and member tokens                               |
 |             | `lock.ts`, `orphans.ts`, `recovery.ts`                       | Single-instance lock; killing process groups a crash left behind; thread recovery                   |
 |             | `registry.ts`, `thread.ts`, `subscription.ts`, `derive.ts` | Milestone-1 threads (one agent, one prompt, JSONL log)                                              |
 | `board/`  | `store.ts`                                                       | **BoardStore**: the SQLite database. Every write goes through here                            |
@@ -67,6 +68,7 @@ Rules everything else follows:
 | `~/.local/state/daemon-harness/threads/t<id>/`  | Milestone-1 thread logs                                                               |
 | `~/.local/state/daemon-harness/process-groups/` | Records of running shell commands, so a crash's orphans can be killed                 |
 | `~/.local/state/daemon-harness/worktrees/`      | Git worktrees of members spawned with `workspace: "worktree"`: `b<board>/<handle>`   |
+| `~/.local/state/daemon-harness/token`           | The owner token for the HTTP/WebSocket door (mode 0600), made at first start          |
 | `~/.daemon/skills/`, `~/.daemon/memory/`      | The user's own skills and memory, read into agent context                             |
 
 ## 4. The database (`daemon.db`)
@@ -239,11 +241,31 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
 | Daemon  | `initialize`, `daemon.status`, `daemon.shutdown`                                                                        |
 | Threads | `thread.create`, `thread.get`, `thread.events`, `thread.subscribe`, `thread.unsubscribe`                            |
 | Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.events`, `board.subscribe`, `board.unsubscribe` |
-| Members | `member.add`, `member.retire`                                                                                             |
+| Members | `member.add`, `member.retire`, `member.tool` (member token only)                                                          |
 | Traces  | `trace.events`, `trace.subscribe`                                                                                         |
 
 Notifications: `thread.event`, `thread.delta`, `thread.snapshot`, `board.event`, `trace.event`,
 `daemon.shutting_down`.
+
+**Transports:** the Unix socket (newline-framed JSON-RPC, mode 0600, no token), and, when the config
+has `[server] http = "host:port"`, the network door in `daemon/http.ts`:
+
+- `POST /rpc`: one request per HTTP call. Each call is its own short connection, initialized for the
+  caller, so subscriptions do nothing there.
+- `GET /ws`: a WebSocket, one JSON-RPC message per text frame, exactly like the socket (initialize
+  first; subscriptions push notifications; `daemon.shutting_down` before it closes).
+- `GET /health`: `{"ok":true}` without a token. CORS allows any origin: tokens, not cookies, guard
+  every call.
+- **Owner token** (`<stateDir>/token`, 0600, made at first start): everything the socket can do.
+- **Member tokens** (`MemberTokens`, in memory only): `BoardRuntime.#drive` mints one per run through
+  `BoardHub.memberAccess` and revokes it when the run ends (a restart forgets them all). The run's
+  shell gets `DAEMON_URL`, `DAEMON_TOKEN`, `DAEMON_BOARD`, `DAEMON_MEMBER`. The handler lets such a
+  caller (`RequestContext.principal`) call only `member.tool {name, args}`, which runs one board tool
+  (`boardTool` in `member.ts`: `board_post`, `board_read`, `board_sql`, `member_spawn`,
+  `member_retire`, `skill`) as that member, with the same rules and the same text it would see in a
+  run. A tool call still running is stopped when its token is revoked.
+- A bad `[server]` address is logged and the daemon serves the socket only. A non-loopback address
+  is allowed, with a warning in the log.
 
 **CLI:**
 
@@ -280,3 +302,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-06 | Phase D, `board_sql`: read-only, board-scoped SQL for every member, in a worker thread with a 5 s limit |
 | 2026-12-06 | Phase E, `js` tool: scripts that call the member's tools, in QuickJS on a worker thread |
 | 2026-12-06 | Phase F, worktrees: `workspace: "worktree"` gives a worker its own git checkout and branch; removed on retire when clean and merged |
+| 2026-12-06 | Phase G, network door: `[server] http`, `POST /rpc` and `/ws` with an owner token; per-run member tokens and `member.tool` |
