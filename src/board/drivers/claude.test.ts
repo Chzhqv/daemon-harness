@@ -20,6 +20,7 @@ import type { BoardRuntime } from "../board.js";
 import { BoardHub } from "../hub.js";
 import { BoardStore } from "../store.js";
 import { claudeArgs, writeBoardCommand } from "./claude.js";
+import { Desktop, type DesktopRunner } from "../../desktop/desktop.js";
 
 const FAKE = fileURLToPath(new URL("../../../test/helpers/fake-claude.mjs", import.meta.url));
 
@@ -32,6 +33,7 @@ let door: HttpDoor;
 let work: string;
 let scenario: string;
 let log: string;
+let desktop: Desktop;
 
 async function until(cond: () => boolean, what: string, ms = 10_000): Promise<void> {
   const end = Date.now() + ms;
@@ -55,9 +57,25 @@ async function runs(): Promise<{ member: string; args: string[]; input: string; 
 
 /** A curl that posts as the run's member through the door: what `daemon-board board_post` does. */
 function curlPost(body: string, wake: string[] = []): string {
-  const req = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "member.tool", params: { name: "board_post", args: { thread: "general", body, wake } } });
+  return curlTool("board_post", { thread: "general", body, wake });
+}
+
+/** A curl that calls one board tool as the run's member: what `daemon-board <name> '<json>'` does. */
+function curlTool(name: string, args: Record<string, unknown>): string {
+  const req = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "member.tool", params: { name, args } });
   return `curl -s -H "Authorization: Bearer $DAEMON_TOKEN" -H "Content-Type: application/json" "$DAEMON_URL/rpc" -d '${req}'`;
 }
+
+/** A pretend X11: one monitor, one window, and screenshots that are written but empty. */
+const fakeScreen: DesktopRunner = {
+  run: async (command, args) => {
+    if (command === "xrandr") return { code: 0, stdout: " 0: +*DP-1 1920/500x1080/300+0+0  DP-1\n", stderr: "" };
+    if (command === "wmctrl") return { code: 0, stdout: "0x01  0 0 0 800 600 host The App\n", stderr: "" };
+    if (command === "import") (await import("node:fs")).writeFileSync(args[args.length - 1]!.replace(/^png:/, ""), "png");
+    return { code: 0, stdout: "", stderr: "" };
+  },
+  launch: () => {},
+};
 
 function settles(b: BoardRuntime, handle: string): string[] {
   return store
@@ -77,6 +95,8 @@ beforeEach(async () => {
   process.env["FAKE_CLAUDE_SCENARIO"] = scenario;
   process.env["FAKE_CLAUDE_LOG"] = log;
   fake = await startFakeModel();
+  desktop = new Desktop({ screensDir: join(paths.stateDir, "screens"), runner: fakeScreen });
+  desktop.configure({ enabled: true, display: ":9" });
   store = BoardStore.open(join(paths.stateDir, "daemon.db"));
   hub = new BoardHub({
     store,
@@ -85,6 +105,7 @@ beforeEach(async () => {
     resolveModel: (): ResolvedModel => ({ id: "fake/fake-model", provider: { id: "fake", url: fake.url }, upstream: "fake-model" }),
     modelTier: (id) => (id.includes("haiku") ? 1 : id.includes("sonnet") ? 2 : id.includes("opus") ? 3 : null),
     claude: { command: FAKE },
+    desktop,
   });
   const control: DaemonControl = { info: { version: "t", build: "t", pid: 1, started_ms: Date.now() }, connections: 0, stopping: false, shutdown: () => {} };
   const handler = new DaemonHandler({ registry: new ThreadRegistry({ paths, logMessage: () => {} }), control, boards: { hub, store } });
@@ -246,5 +267,55 @@ describe("a Claude Code member", () => {
     expect(() => b.addMember({ handle: "c2", permission: "worker", driver: "claude", owner: "boss" })).toThrow(/claude\/default has no known tier/);
     expect(b.addMember({ handle: "c3", permission: "worker", driver: "claude", model: "haiku", owner: "boss" })).toMatchObject({ driver: "claude" });
     expect(() => b.addMember({ handle: "c4", permission: "worker", driver: "nope" as never })).toThrow(/driver "nope"/);
+  });
+});
+
+describe("the desktop", () => {
+  let b: BoardRuntime;
+  beforeEach(() => {
+    b = hub.create({ cwd: work, lead: false });
+    b.addMember({ handle: "lead", permission: "orchestrator", driver: "claude" });
+  });
+
+  function lastResult(handle: string): string {
+    const r = store
+      .traceEnvelopes(b.id, handle)
+      .map((t) => t.event)
+      .filter((e) => e.type === "tool_result")
+      .at(-1);
+    return r?.type === "tool_result" ? JSON.stringify(r.content) : "";
+  }
+
+  it("is given only to a Claude Code worker, by the lead or the human, while it is on", () => {
+    expect(() => b.addMember({ handle: "l2", permission: "orchestrator", driver: "claude", desktop: true })).toThrow(/the lead does not use the desktop itself/);
+    expect(() => b.addMember({ handle: "d1", permission: "worker", driver: "daemon", desktop: true })).toThrow(/only Claude Code members can use the desktop/);
+    b.addMember({ handle: "boss", permission: "worker", driver: "claude", model: "sonnet" });
+    expect(() => b.addMember({ handle: "d2", permission: "worker", driver: "claude", model: "haiku", owner: "boss", desktop: true })).toThrow(/only the lead or the human/);
+    expect(b.addMember({ handle: "eyes", permission: "worker", driver: "claude", owner: "lead", desktop: true }).options).toMatchObject({ desktop: true });
+    expect(b.addMember({ handle: "eyes2", permission: "worker", driver: "claude", desktop: true }).options).toMatchObject({ desktop: true });
+    desktop.configure({ enabled: false });
+    expect(() => b.addMember({ handle: "d3", permission: "worker", driver: "claude", desktop: true })).toThrow(/desktop control is off/);
+  });
+
+  it("lets its holder screenshot through the door, refuses others meanwhile, and is free when the run ends", async () => {
+    await script({
+      eyes: [[{ bash: curlTool("desktop_screenshot", {}) }, { sleep: 600 }, { text: "seen" }]],
+      other: [[{ sleep: 150 }, { bash: curlTool("desktop_windows", {}) }, { text: "tried" }]],
+      plain: [[{ bash: curlTool("desktop_windows", {}) }, { text: "tried" }]],
+    });
+    b.addMember({ handle: "eyes", permission: "worker", driver: "claude", owner: "lead", desktop: true });
+    b.addMember({ handle: "other", permission: "worker", driver: "claude", owner: "lead", desktop: true });
+    b.addMember({ handle: "plain", permission: "worker", driver: "claude", owner: "lead" });
+    b.post({ author: "human", thread: "general", body: "look", wake: ["eyes", "other", "plain"] });
+    await until(() => ["eyes", "other", "plain"].every((h) => settles(b, h).length === 1), "all three runs");
+
+    expect(lastResult("eyes")).toMatch(/Saved .*screens.*b1-eyes-1\.png: monitor 0 \(main\), 1280x720 px/);
+    expect(lastResult("other")).toMatch(/EBUSY: the desktop is in use by @eyes on b1/);
+    expect(lastResult("plain")).toMatch(/EPERM: @plain was not given the desktop/);
+    expect(desktop.holder).toBeNull();
+    const [eyesRun] = (await runs()).filter((r) => r.member === "eyes");
+    expect(eyesRun!.args[eyesRun!.args.indexOf("--append-system-prompt") + 1]).toMatch(/You have the desktop[\s\S]*desktop_screenshot \{window\?/);
+    const [plainRun] = (await runs()).filter((r) => r.member === "plain");
+    expect(plainRun!.args[plainRun!.args.indexOf("--append-system-prompt") + 1]).not.toMatch(/You have the desktop/);
   });
 });

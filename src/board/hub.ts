@@ -10,6 +10,7 @@ import type { StatePaths } from "../paths.js";
 import { HUMAN, MAIN_THREAD, formatBoardId, type BoardId, type BoardInfo } from "../proto/board.js";
 import { BoardError, BoardRuntime, type Driver, type MemberAccess } from "./board.js";
 import { writeBoardCommand } from "./drivers/claude.js";
+import { Desktop } from "../desktop/desktop.js";
 import type { BoardStore } from "./store.js";
 
 export interface BoardHubOptions {
@@ -26,6 +27,8 @@ export interface BoardHubOptions {
   claude?: ClaudeDriverConfig;
   /** For tests: the default driver, instead of `default_driver` in the config. */
   defaultDriver?: Driver;
+  /** For tests: a desktop already configured (with a fake runner), instead of `[desktop]`. */
+  desktop?: Desktop;
 }
 
 /** The CLI next to this module (dist/cli/main.js), which `daemon-board` runs; null when not built. */
@@ -58,6 +61,31 @@ export class BoardHub {
     this.#retireGraceMs = options.retireGraceMs;
     this.#claude = options.claude;
     this.#defaultDriverOption = options.defaultDriver;
+    this.#desktopOption = options.desktop;
+    this.#desk = options.desktop ?? new Desktop({ screensDir: join(this.#paths.stateDir, "screens") });
+  }
+
+  readonly #desktopOption: Desktop | undefined;
+  /** The machine's one desktop: its lock is shared by every board. */
+  readonly #desk: Desktop;
+
+  /** The desktop, configured from `[desktop]` each time, so turning it on needs no restart. */
+  #desktop(): Desktop {
+    if (this.#desktopOption === undefined) {
+      let cfg: { enabled: boolean; display?: string } = { enabled: false };
+      try {
+        cfg = loadConfig(this.#paths).desktop ?? cfg;
+      } catch {
+        // a broken config leaves it off
+      }
+      this.#desk.configure(cfg);
+    }
+    return this.#desk;
+  }
+
+  /** Who holds the desktop now, e.g. "@w1 on b3", or null. */
+  get desktopHolder(): string | null {
+    return this.#desk.holder;
   }
 
   readonly #defaultDriverOption: Driver | undefined;
@@ -135,6 +163,7 @@ export class BoardHub {
       claude: () => this.#claudeConfig(),
       boardBin: () => this.#boardBinDir(),
       defaultDriver: () => this.#defaultDriver(),
+      desktop: () => this.#desktop(),
       ...(this.#retireGraceMs !== undefined ? { retireGraceMs: this.#retireGraceMs } : {}),
     });
   }

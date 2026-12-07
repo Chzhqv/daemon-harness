@@ -47,6 +47,8 @@ import { memberPrompt, memberTools, renderPost } from "./member.js";
 import { boardSql, type SqlOutcome } from "./sql.js";
 import { cleanupWorktree, createWorktree, worktreeOf, WorktreeError, type WorktreeInfo } from "./worktree.js";
 import type { BoardStore } from "./store.js";
+import { DesktopError, type Desktop, type DesktopToolName } from "../desktop/desktop.js";
+import type { ToolOutcome } from "../agent/tools/registry.js";
 
 export { BoardError, type BoardErrorCode } from "./errors.js";
 
@@ -68,6 +70,8 @@ export interface BoardDeps {
   boardBin?: () => string | null;
   /** The driver of a member added without one (`default_driver`); "daemon" when unset. */
   defaultDriver?: () => Driver;
+  /** The machine's desktop, shared by every board, configured from `[desktop]`. */
+  desktop?: () => Desktop;
 }
 
 export type Driver = "daemon" | "claude";
@@ -259,6 +263,8 @@ export class BoardRuntime {
     cwd?: string;
     /** The worktree the member works in, recorded in its options. */
     worktree?: WorktreeInfo;
+    /** May use this computer's screen, mouse and keyboard (the desktop_* tools). */
+    desktop?: boolean;
   }): MemberInfo {
     const { handle, permission } = params;
     if (!isMemberHandle(handle)) {
@@ -285,6 +291,7 @@ export class BoardRuntime {
       throw new BoardError("EINVALID", `effort "${params.effort}" is not one of ${EFFORTS.join(", ")}`);
     }
     if (ownerMember !== null && ownerMember.permission === "worker") this.#checkTier(ownerMember, model.id);
+    if (params.desktop === true) this.#checkDesktop(permission, ownerMember, driver);
     const events: BoardEvent[] = [
       {
         type: "member_added",
@@ -297,6 +304,7 @@ export class BoardRuntime {
           model: model.id,
           ...(params.effort !== undefined ? { effort: params.effort } : {}),
           ...(params.worktree !== undefined ? { worktree: { ...params.worktree } } : {}),
+          ...(params.desktop === true ? { desktop: true } : {}),
         },
       },
     ];
@@ -460,7 +468,7 @@ export class BoardRuntime {
         },
         ...(alias !== "default" ? { model: alias } : {}),
         ...(resume !== undefined ? { sessionId: resume } : {}),
-        systemPrompt: `${memberPrompt(this.fold, handle)}\n\n${claudeBoardHelp()}`,
+        systemPrompt: `${memberPrompt(this.fold, handle)}\n\n${claudeBoardHelp(m.options["desktop"] === true)}`,
         input,
         processGroupsDir: this.#deps.paths.processGroupsDir,
         signal,
@@ -489,6 +497,47 @@ export class BoardRuntime {
       return { reason: r.reason, ...(r.error !== undefined ? { error: r.error } : {}) };
     } finally {
       grant.revoke();
+    }
+  }
+
+  /**
+   * Who may be given the desktop: a worker, given by the lead or the human (never by another worker),
+   * run by Claude Code (which can look at screenshots), and only when `[desktop]` is on.
+   */
+  #checkDesktop(permission: Permission, owner: FoldMember | null, driver: Driver): void {
+    if (permission === "orchestrator") {
+      throw new BoardError("EINVALID", "the lead does not use the desktop itself: give it to a worker (member_spawn with desktop: true)");
+    }
+    if (owner !== null && owner.permission === "worker") {
+      throw new BoardError("EPERM", "only the lead or the human can give a worker the desktop; ask your lead");
+    }
+    if (driver !== "claude") {
+      throw new BoardError("EINVALID", 'for now only Claude Code members can use the desktop, since they can look at screenshots: use driver "claude"');
+    }
+    const desktop = this.#deps.desktop?.();
+    const why = desktop === undefined ? "desktop control is not available in this daemon" : desktop.unavailable();
+    if (why !== null) throw new BoardError("EINVALID", why);
+  }
+
+  /** The key a member holds the desktop by. */
+  #desktopKey(handle: Handle): string {
+    return `${formatBoardId(this.id)}/${handle}`;
+  }
+
+  /** Runs one desktop tool as `handle`, during its run, if it was given the desktop. */
+  async desktopTool(handle: Handle, name: DesktopToolName, args: unknown): Promise<ToolOutcome> {
+    const m = this.#activeMember(handle);
+    if (m.options["desktop"] !== true) {
+      throw new BoardError("EPERM", `@${handle} was not given the desktop; the lead gives it with member_spawn desktop: true`);
+    }
+    if (!this.#working.has(handle)) throw new BoardError("EPERM", "the desktop is used only during a run");
+    const desktop = this.#deps.desktop?.();
+    if (desktop === undefined) throw new BoardError("EINVALID", "desktop control is not available in this daemon");
+    try {
+      return { text: await desktop.act(this.#desktopKey(handle), `@${handle} on ${formatBoardId(this.id)}`, name, args), isError: false };
+    } catch (err) {
+      if (err instanceof DesktopError) throw new BoardError(err.code, err.message);
+      throw err;
     }
   }
 
@@ -813,6 +862,7 @@ export class BoardRuntime {
     }
 
     this.#working.delete(handle);
+    this.#deps.desktop?.().release(this.#desktopKey(handle)); // the desktop is held for one run at most
     const to = working.to;
     try {
       if (result.reason === "interrupted") {

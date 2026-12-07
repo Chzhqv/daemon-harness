@@ -297,13 +297,20 @@ export function writeBoardCommand(dir: string, node: string, cli: string): strin
 }
 
 /** The part of a Claude Code member's system prompt that explains its board command. */
-export function claudeBoardHelp(): string {
-  return [
+export function claudeBoardHelp(desktop = false): string {
+  const lines = [
     "You are a member of a daemon board, and you run as Claude Code.",
     "Your board tools are reached through the shell command `daemon-board <tool> '<json args>'` (or `daemon-board <tool> - <<'EOF'` with the JSON on stdin, for long text). It prints the result; it exits 1 when the board refuses.",
-    "Tools: board_post {thread, body, wake: [handles]}; board_read {thread?, limit?}; board_sql {query}; member_spawn {handle, brief, model?, workspace?}; member_retire {handle}; skill {name}.",
+    "Tools: board_post {thread, body, wake: [handles]}; board_read {thread?, limit?}; board_sql {query}; member_spawn {handle, brief, model?, workspace?, desktop?}; member_retire {handle}; skill {name}.",
     "Nobody reads your final reply: anything the board should know, post it with daemon-board board_post, and wake whoever must act on it.",
-  ].join("\n");
+  ];
+  if (desktop) {
+    lines.push(
+      "Desktop tools, through the same command: desktop_screenshot {window?, monitor?, delay_ms?} (prints the PNG's path: open it with your Read tool to see it); desktop_windows {}; desktop_focus {window}; desktop_click {x, y, button?, double?}; desktop_scroll {x, y, direction, amount?}; desktop_type {text}; desktop_key {keys}; desktop_open {target, args?}.",
+      `Example: daemon-board desktop_open '{"target":"https://example.com"}' then daemon-board desktop_screenshot '{"delay_ms":2000}' then Read the printed path.`,
+    );
+  }
+  return lines.join("\n");
 }
 
 export type { Content };
