@@ -308,7 +308,7 @@ function renderMembers(): void {
     return h(
       "div",
       { class: `member ${retired ? "retired" : ""}`, dataset: { member: m.handle, state: m.status.state } },
-      h("div", { class: "member-head" }, stateDot(m), h("span", { class: "author" }, `@${m.handle}`), h("span", { class: "badge" }, m.permission === "orchestrator" ? "lead" : "worker"), h("span", { class: "muted state" }, m.status.state)),
+      h("div", { class: "member-head" }, stateDot(m), h("span", { class: "author" }, `@${m.handle}`), h("span", { class: "badge" }, m.permission === "orchestrator" ? "lead" : "worker"), m.options["desktop"] === true ? h("span", { class: "badge desktop", title: "may use the desktop" }, "desktop") : null, h("span", { class: "muted state" }, m.status.state)),
       h("div", { class: "muted small" }, modelLabel(m.driver, m.options["model"])),
       m.owner ? h("div", { class: "muted small" }, `started by @${m.owner}`) : null,
       wt?.branch ? h("div", { class: "muted small" }, `branch ${wt.branch}`) : null,
@@ -348,6 +348,7 @@ function addMemberForm(): HTMLElement {
   const driver = h("select", { name: "driver" }, h("option", { value: "" }, "Default driver"), h("option", { value: "daemon" }, "daemon (OpenRouter)"), h("option", { value: "claude" }, "Claude Code"));
   const model = h("input", { name: "model", placeholder: "model (blank: default)" });
   const worktree = h("input", { type: "checkbox", name: "worktree" });
+  const desktop = h("input", { type: "checkbox", name: "desktop" });
   return h(
     "form",
     {
@@ -362,6 +363,7 @@ function addMemberForm(): HTMLElement {
             ...(driver.value !== "" ? { driver: driver.value } : {}),
             ...(model.value.trim() !== "" ? { model: model.value.trim() } : {}),
             ...(worktree.checked ? { workspace: "worktree" } : {}),
+            ...(desktop.checked ? { desktop: true } : {}),
           }),
         ).then((r) => {
           if (r !== undefined) handle.value = "";
@@ -373,6 +375,7 @@ function addMemberForm(): HTMLElement {
     handle,
     h("div", { class: "row" }, driver, model),
     h("label", { class: "check" }, worktree, " its own git worktree"),
+    h("label", { class: "check", title: "It may see this computer's screen and use the mouse and keyboard. Claude Code only; needs [desktop] enabled = true." }, desktop, " may use the desktop"),
     h("button", { type: "submit", class: "small primary" }, "Add"),
   );
 }

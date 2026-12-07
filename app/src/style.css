@@ -166,3 +166,5 @@ dialog::backdrop { background: rgb(0 0 0 / 0.35); }
 .crumb:nth-child(2)::before { content: ""; margin: 0; }
 .picker-bar > button { white-space: nowrap; flex: 0 0 auto; }
 .dialog label.check { flex-direction: row; align-items: center; color: var(--text); }
+.badge.desktop { color: var(--accent); border-color: var(--accent); }
+
