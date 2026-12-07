@@ -33,6 +33,8 @@ describe("the board ledger", () => {
     const lead = trace("lead", [
       [1000, started(1)],
       [1100, said(1, usage(2, 100, 1000, 5))],
+      [1150, { type: "tool_result", call_id: "a", cell: 0, content: [], is_error: true, ms: 1 }],
+      [1160, { type: "tool_result", call_id: "b", cell: 0, content: [], is_error: false, ms: 1 }],
       [1200, said(1, usage(2, 10, 1100, 7, 400))],
       [1500, { type: "run_settled", run: 1, reason: "done", cursor: 1 }],
     ]);
@@ -50,7 +52,8 @@ describe("the board ledger", () => {
       ["lead", "claude/haiku", 1, 400],
       ["w1", "claude/sonnet", 1, 250],
     ]);
-    expect(l.total).toMatchObject({ runs: 2, calls: 3, input: 7, cache_write: 160, cache_read: 2600, output: 21, cost_usd_micros: 650, duration_ms: 1100, errors: 1 });
+    expect(l.runs.map((r) => [r.tool_calls, r.failed_calls])).toEqual([[2, 1], [0, 0]]);
+    expect(l.total).toMatchObject({ runs: 2, calls: 3, tool_calls: 2, failed_calls: 1, input: 7, cache_write: 160, cache_read: 2600, output: 21, cost_usd_micros: 650, duration_ms: 1100, errors: 1 });
   });
 
   it("shows an open run as running, an interrupted one with what it spent, a resumed and a held one", () => {
@@ -113,7 +116,7 @@ describe("the board ledger", () => {
     ]);
     expect(l.total).toMatchObject({ runs: 5, calls: 15, input: 30, cache_write: 57449, cache_read: 396639, cost_usd_micros: 16857 });
     const table = renderLedger(l);
-    expect(table[0]).toMatch(/^member\s+run\s+model\s+calls\s+input\s+cache write\s+cache read\s+output\s+cost\s+time\s+outcome$/);
-    expect(table.at(-1)).toMatch(/^b1\s+all\s+15\s+30\s+57,449\s+396,639\s+\d+\s+\$0\.0169\s+[\d.]+s\s+5 runs$/);
+    expect(table[0]).toMatch(/^member\s+run\s+model\s+calls\s+tools\s+failed\s+input\s+cache write\s+cache read\s+output\s+cost\s+time\s+outcome$/);
+    expect(table.at(-1)).toMatch(/^b1\s+all\s+15\s+0\s+0\s+30\s+57,449\s+396,639\s+\d+\s+\$0\.0169\s+[\d.]+s\s+5 runs$/);
   });
 });

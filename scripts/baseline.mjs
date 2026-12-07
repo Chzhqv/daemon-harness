@@ -115,9 +115,36 @@ try {
     }
   }
   const posts = JSON.parse(daemon("board", "show", board, "--json", "--posts", "500")).posts?.length ?? null;
-  writeFileSync(out, `${JSON.stringify({ task, driver: opt.driver, model: opt.model, check, posts, ledger }, null, 2)}\n`);
+  // Fixed counts, which do not wander between runs as token totals do: per member, its runs, its
+  // failed tool calls (with the tool's name), and how often it ran a test suite.
+  const TEST_RUN = /\b(npm (run )?test|node --test|npx (vitest|jest)|vitest run|pytest|cargo test|go test)\b/;
+  const members = {};
+  for (const m of ledger.members) {
+    const events = daemon("trace", board, m.handle, "--json").split("\n").filter((l) => l !== "").map((l) => JSON.parse(l).event ?? JSON.parse(l));
+    const calls = new Map();
+    const failed = [];
+    let testRuns = 0;
+    for (const e of events) {
+      if (e.type === "assistant_message") {
+        for (const c of e.content) {
+          if (c.type !== "tool_call") continue;
+          const call = JSON.parse(c.code.replace(/^\$daemon-native /, ""));
+          calls.set(c.id, call.name);
+          const command = typeof call.args?.command === "string" ? call.args.command : typeof call.args?.code === "string" ? call.args.code : "";
+          if (TEST_RUN.test(command)) testRuns += 1;
+        }
+      } else if (e.type === "tool_result" && e.is_error) {
+        failed.push(calls.get(e.call_id) ?? "?");
+      }
+    }
+    members[m.handle] = { runs: m.runs, failed_calls: failed, failed_spawns: failed.filter((n) => n.endsWith("member_spawn")).length, test_runs: testRuns };
+  }
+  writeFileSync(out, `${JSON.stringify({ task, driver: opt.driver, model: opt.model, check, posts, members, ledger }, null, 2)}\n`);
 
   process.stdout.write(`${daemon("board", "cost", board)}\n`);
+  for (const [handle, m] of Object.entries(members)) {
+    process.stdout.write(`@${handle}: ${m.runs} run${m.runs === 1 ? "" : "s"}, ${m.failed_calls.length} failed tool call${m.failed_calls.length === 1 ? "" : "s"}${m.failed_calls.length > 0 ? ` (${m.failed_calls.join(", ")})` : ""}, ${m.failed_spawns} failed spawn${m.failed_spawns === 1 ? "" : "s"}, ${m.test_runs} test-suite run${m.test_runs === 1 ? "" : "s"}\n`);
+  }
   process.stdout.write(`task check: ${check.ok ? "ok" : "FAILED"} (${check.detail})\nledger: ${out}\n`);
   code = check.ok ? 0 : 1;
 } finally {

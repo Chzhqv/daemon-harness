@@ -306,6 +306,9 @@ const LedgerTotalsShape = {
   runs: Count,
   /** Model calls. */
   calls: Count,
+  /** Tool calls that were answered, and how many of those answers were errors. */
+  tool_calls: Count,
+  failed_calls: Count,
   /** Input tokens that were neither read from nor written to the cache. */
   input: Count,
   cache_read: Count,
@@ -329,6 +332,8 @@ export const LedgerRunSchema = z.looseObject({
   /** Null while the run is going. */
   duration_ms: Count.nullable(),
   calls: Count,
+  tool_calls: Count,
+  failed_calls: Count,
   input: Count,
   cache_read: Count,
   cache_write: Count,

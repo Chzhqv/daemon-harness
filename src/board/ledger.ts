@@ -19,12 +19,14 @@ export interface LedgerMember {
 }
 
 function emptyTotals(): LedgerTotals {
-  return { runs: 0, calls: 0, input: 0, cache_read: 0, cache_write: 0, output: 0, cost_usd_micros: 0, duration_ms: 0 };
+  return { runs: 0, calls: 0, tool_calls: 0, failed_calls: 0, input: 0, cache_read: 0, cache_write: 0, output: 0, cost_usd_micros: 0, duration_ms: 0 };
 }
 
 function addRun(t: LedgerTotals, r: LedgerRun, now: number): void {
   t.runs += 1;
   t.calls += r.calls;
+  t.tool_calls += r.tool_calls;
+  t.failed_calls += r.failed_calls;
   t.input += r.input;
   t.cache_read += r.cache_read;
   t.cache_write += r.cache_write;
@@ -60,8 +62,15 @@ export function memberRuns(member: LedgerMember): LedgerRun[] {
     r.cache_write += usage.cache_write;
     r.output += usage.output;
   };
+  let open: LedgerRun | undefined; // a tool result names no run: it belongs to the one that is open
   for (const { at_ms, event: e } of member.trace) {
     switch (e.type) {
+      case "tool_result":
+        if (open !== undefined) {
+          open.tool_calls += 1;
+          if (e.is_error) open.failed_calls += 1;
+        }
+        break;
       case "run_started":
         runs.set(e.run, {
           handle: member.handle,
@@ -71,6 +80,8 @@ export function memberRuns(member: LedgerMember): LedgerRun[] {
           started_ms: at_ms,
           duration_ms: null,
           calls: 0,
+          tool_calls: 0,
+          failed_calls: 0,
           input: 0,
           cache_read: 0,
           cache_write: 0,
@@ -82,6 +93,7 @@ export function memberRuns(member: LedgerMember): LedgerRun[] {
           compactions: 0,
           error: null,
         });
+        open = runs.get(e.run);
         break;
       case "assistant_message":
         count(e.run, e.model, e.usage, member.driver === "claude" && e["message_id"] === undefined);
@@ -103,6 +115,7 @@ export function memberRuns(member: LedgerMember): LedgerRun[] {
         r.duration_ms = Math.max(0, at_ms - r.started_ms);
         r.outcome = typeof e["held_through"] === "number" ? "held" : e.reason;
         r.error = e.error ?? null;
+        if (open === r) open = undefined;
         break;
       }
       default:
