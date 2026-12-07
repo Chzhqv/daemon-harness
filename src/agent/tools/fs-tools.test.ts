@@ -55,6 +55,29 @@ describe("resolvePath", () => {
   });
 });
 
+describe("the daemon's own files", () => {
+  it("are refused by read, write and edit, however the path is written", async () => {
+    const state = join(ctx.home, ".local", "state", "daemon-harness");
+    await mkdir(join(ctx.home, ".daemon"), { recursive: true });
+    await mkdir(join(state, "mcp"), { recursive: true });
+    await writeFile(join(ctx.home, ".daemon", "config.toml"), 'api_key = "secret"\n');
+    await writeFile(join(state, "token"), "owner-token\n");
+    await writeFile(join(state, "daemon.db"), "db");
+    await writeFile(join(state, "mcp", "b1-w1.json"), "{}");
+    const refused = /EPERM|not a member's to read or change/;
+    for (const path of ["~/.daemon/config.toml", join(ctx.home, ".daemon", "config.toml"), "../home/.daemon/config.toml", join(state, "token"), join(state, "daemon.db"), join(state, "daemon.db-wal"), join(state, "mcp", "b1-w1.json")]) {
+      await expect(readTool(ctx, { path }), path).rejects.toThrow(refused);
+    }
+    await expect(writeTool(ctx, { path: "~/.daemon/config.toml", content: "x" })).rejects.toThrow(refused);
+    await expect(editTool(ctx, { path: join(state, "token"), oldString: "owner", newString: "x" })).rejects.toThrow(refused);
+    expect(await readFile(join(ctx.home, ".daemon", "config.toml"), "utf8")).toBe('api_key = "secret"\n');
+    // The rest of the state folder is a member's to use: its worktree lives there.
+    await mkdir(join(state, "worktrees", "b1", "w1"), { recursive: true });
+    await writeFile(join(state, "worktrees", "b1", "w1", "a.txt"), "mine\n");
+    expect(await readTool(ctx, { path: join(state, "worktrees", "b1", "w1", "a.txt") })).toBe("mine\n");
+  });
+});
+
 describe("readTool", () => {
   it("reads a relative path against cwd", async () => {
     await writeFile(join(ctx.cwd, "rel.txt"), "hello\n");

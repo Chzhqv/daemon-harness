@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, rm, stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { z } from "zod";
-import { ToolError, capResult, resolvePath, type ToolContext } from "./common.js";
+import { ToolError, capResult, memberPath, type ToolContext } from "./common.js";
 
 const BINARY_PROBE_BYTES = 8192;
 
@@ -58,7 +58,7 @@ export async function readTool(ctx: ToolContext, args: unknown): Promise<string>
   if (a.offset === 0) {
     throw new ToolError("EARGS", "offset is 1-based; use 1 for the first line");
   }
-  const file = resolvePath(ctx, a.path);
+  const file = memberPath(ctx, a.path);
 
   let data: Buffer;
   try {
@@ -87,7 +87,7 @@ export async function readTool(ctx: ToolContext, args: unknown): Promise<string>
 export async function writeTool(ctx: ToolContext, args: unknown): Promise<string> {
   ensureNotAborted(ctx);
   const a = parseArgs(writeArgs, args);
-  const file = resolvePath(ctx, a.path);
+  const file = memberPath(ctx, a.path);
   await atomicWrite(file, a.content);
   return `wrote ${Buffer.byteLength(a.content, "utf8")} bytes`;
 }
@@ -98,7 +98,7 @@ export async function editTool(ctx: ToolContext, args: unknown): Promise<string>
   if (a.oldString === a.newString) {
     throw new ToolError("ENOCHANGE", "oldString and newString are equal; nothing to change");
   }
-  const file = resolvePath(ctx, a.path);
+  const file = memberPath(ctx, a.path);
 
   let original: string;
   try {

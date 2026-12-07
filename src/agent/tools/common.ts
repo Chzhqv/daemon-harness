@@ -20,6 +20,25 @@ export function resolvePath(ctx: ToolContext, path: string): string {
   return resolve(ctx.cwd, path);
 }
 
+/**
+ * Resolves a path for the file tools, refusing the daemon's own files: its config (which holds API
+ * keys), its owner token, its database and the per-run tool configs. A member's `shell` is not
+ * checked: this stops the file tools only.
+ */
+export function memberPath(ctx: ToolContext, path: string): string {
+  const file = resolvePath(ctx, path);
+  const config = resolve(ctx.home, ".daemon");
+  const state = resolve(ctx.home, ".local", "state", "daemon-harness");
+  const own =
+    file === config ||
+    file.startsWith(`${config}/`) ||
+    file === `${state}/token` ||
+    file.startsWith(`${state}/daemon.db`) ||
+    file.startsWith(`${state}/mcp/`);
+  if (own) throw new ToolError("EPERM", "the daemon's own files (its config, token and database) are not a member's to read or change");
+  return file;
+}
+
 export const RESULT_CAP_BYTES = 40_000;
 const KEEP_EACH_END_BYTES = 20_000;
 
