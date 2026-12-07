@@ -116,3 +116,25 @@ export function defaultWake(threadSlug: string, members: readonly { handle: stri
   if (threadSlug !== "main") return [];
   return members.filter((m) => m.permission === "orchestrator" && m.status.state !== "retired").map((m) => m.handle);
 }
+
+/** The steps of a path, for breadcrumbs: "/home/me/x" → "/", "home", "me", "x" (each with its full path). */
+export function crumbs(path: string): { name: string; path: string }[] {
+  const out = [{ name: "/", path: "/" }];
+  let at = "";
+  for (const part of path.split("/").filter((p) => p !== "")) {
+    at += `/${part}`;
+    out.push({ name: part, path: at });
+  }
+  return out;
+}
+
+/** Folders whose name contains the filter text, ignoring case. */
+export function filterFolders<T extends { name: string }>(folders: readonly T[], filter: string): T[] {
+  const f = filter.trim().toLowerCase();
+  return f === "" ? [...folders] : folders.filter((x) => x.name.toLowerCase().includes(f));
+}
+
+/** The last step of a path: a board title suggestion. */
+export function baseName(path: string): string {
+  return path.split("/").filter((p) => p !== "").pop() ?? path;
+}

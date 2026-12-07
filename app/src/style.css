@@ -141,3 +141,28 @@ dialog::backdrop { background: rgb(0 0 0 / 0.35); }
 .loading { color: var(--muted); text-align: center; margin-top: 30vh; }
 .badge.kind-decision { color: var(--accent); border-color: var(--accent); }
 .badge.kind-finding { color: var(--ok); border-color: var(--ok); }
+
+/* folder picker */
+.row.path > input { flex: 1; }
+.row.path > button { flex: 0 0 auto; }
+.picker { width: min(640px, 92vw); }
+#folder-picker { width: min(640px, 92vw); }
+.picker-bar { display: flex; align-items: center; gap: 6px; }
+.crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; font-family: var(--mono); font-size: 12.5px; min-width: 0; }
+.crumb { border: 0; background: none; padding: 2px 4px; border-radius: 4px; color: var(--accent); }
+.crumb:not(:first-child)::before { content: "/"; color: var(--muted); margin-right: 4px; }
+.crumb:first-child::before { content: ""; }
+.crumb.here { color: var(--text); font-weight: 600; }
+.crumb:hover { background: var(--bg); }
+.folder-list { height: 320px; overflow-y: auto; border: 1px solid var(--line); border-radius: 8px; padding: 4px; display: flex; flex-direction: column; }
+.folder-list.loading { opacity: 0.6; }
+.folder { display: flex; align-items: center; gap: 8px; border: 0; background: none; text-align: left; padding: 5px 8px; border-radius: 6px; }
+.folder:hover, .folder:focus-visible { background: var(--accent-soft); }
+.folder .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.badge.git { color: var(--ok); border-color: var(--ok); }
+.picker-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.chosen { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
+.error { color: var(--bad); padding: 6px 8px; margin: 0; }
+.crumb:nth-child(2)::before { content: ""; margin: 0; }
+.picker-bar > button { white-space: nowrap; flex: 0 0 auto; }
+.dialog label.check { flex-direction: row; align-items: center; color: var(--text); }

@@ -1,6 +1,6 @@
 /** Phase I: the app's pure helpers (what the diary and panels show). */
 import { describe, expect, it } from "vitest";
-import { costOf, defaultWake, modelLabel, money, oneLine, traceLines } from "./view.ts";
+import { baseName, costOf, crumbs, defaultWake, filterFolders, modelLabel, money, oneLine, traceLines } from "./view.ts";
 
 describe("traceLines", () => {
   it("tells a run's story in plain words", () => {
@@ -48,5 +48,21 @@ describe("panels", () => {
     expect(defaultWake("main", members)).toEqual(["lead"]);
     expect(defaultWake("general", members)).toEqual([]);
     expect(oneLine("a\n\n  b", 10)).toBe("a b");
+  });
+});
+
+describe("folder picker helpers", () => {
+  it("splits a path into breadcrumbs, filters folders, and names a folder", () => {
+    expect(crumbs("/home/me/code")).toEqual([
+      { name: "/", path: "/" },
+      { name: "home", path: "/home" },
+      { name: "me", path: "/home/me" },
+      { name: "code", path: "/home/me/code" },
+    ]);
+    expect(crumbs("/")).toEqual([{ name: "/", path: "/" }]);
+    const folders = [{ name: "Alpha" }, { name: "beta" }, { name: "alphabet" }];
+    expect(filterFolders(folders, "ALP").map((f) => f.name)).toEqual(["Alpha", "alphabet"]);
+    expect(filterFolders(folders, "  ")).toHaveLength(3);
+    expect(baseName("/home/me/code/")).toBe("code");
   });
 });
