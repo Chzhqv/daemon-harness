@@ -200,6 +200,8 @@ function boardMethods() {
         repo: z.string().optional(),
         /** "daemon" (default) or "claude": Claude Code runs the member. */
         driver: z.enum(["daemon", "claude"]).optional(),
+        /** May use this computer's screen, mouse and keyboard; needs driver "claude" and `[desktop]` on. */
+        desktop: z.boolean().optional(),
       }),
       result: z.looseObject({ member: MemberInfoSchema }),
     },

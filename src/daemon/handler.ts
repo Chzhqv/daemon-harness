@@ -265,6 +265,7 @@ export class DaemonHandler implements RpcHandler {
         const workspace = params["workspace"] as "shared" | "worktree" | undefined;
         const repo = params["repo"] as string | undefined;
         const driver = params["driver"] as "daemon" | "claude" | undefined;
+        const desktop = params["desktop"] === true;
         const member = await board.spawnMember({
           handle: params["handle"] as string,
           permission: params["permission"] as "orchestrator" | "worker",
@@ -273,6 +274,7 @@ export class DaemonHandler implements RpcHandler {
           ...(workspace !== undefined ? { workspace } : {}),
           ...(repo !== undefined ? { repo } : {}),
           ...(driver !== undefined ? { driver } : {}),
+          ...(desktop ? { desktop: true } : {}),
         });
         return { member };
       }

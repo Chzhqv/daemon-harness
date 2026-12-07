@@ -185,7 +185,7 @@ export async function boardPost(
 
 export async function memberAdd(
   paths: StatePaths,
-  opts: { board: BoardId; handle: string; lead: boolean; model?: string; owner?: string; worktree?: boolean; repo?: string; driver?: "daemon" | "claude" },
+  opts: { board: BoardId; handle: string; lead: boolean; model?: string; owner?: string; worktree?: boolean; repo?: string; driver?: "daemon" | "claude"; desktop?: boolean },
   output: Output,
 ): Promise<number> {
   return withDaemon(paths, output, 2, async ({ client }) => {
@@ -198,6 +198,7 @@ export async function memberAdd(
       ...(opts.owner !== undefined ? { owner: opts.owner } : {}),
       ...(opts.worktree === true ? { workspace: "worktree" as const } : {}),
       ...(opts.repo !== undefined ? { repo: opts.repo } : {}),
+      ...(opts.desktop === true ? { desktop: true } : {}),
     });
     output.out(`@${member.handle} added (${member.permission})${opts.worktree === true ? `, working in ${member.cwd}` : ""}`);
     return 0;
