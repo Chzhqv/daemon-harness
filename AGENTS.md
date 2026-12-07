@@ -20,13 +20,16 @@ Always put the pinned Node first: `export PATH=$PWD/.tools/node/bin:$PATH` (Node
 | `npm run test:acceptance` | Builds, then checks that a real daemon survives `kill -9` |
 | `DAEMON_REAL_CLAUDE=1 npx vitest run --config vitest.real.config.ts` | The Claude Code driver against the real `claude` CLI (costs a few cents); run it after changing `src/board/drivers/claude.ts`, `src/board/drivers/claude-plugin.ts` or `src/agent/tools/processes.ts` |
 | `npm run build` | Builds `dist/`; the `daemon` command runs `dist/cli/main.js` |
-| `node scripts/baseline.mjs trivial\|real\|accuracy` | Runs one fixed board (a lead, two workers) on a scratch daemon and prints its ledger and, per member, its runs, failed tool calls and test-suite runs (a few cents); run `trivial` and `real` three times before and after a change that should save tokens and compare medians and the fixed counts. `accuracy` has three planted bugs and an objective check (hidden tests, no test file edited, nothing unrelated changed): run it three times with `--model haiku` and three with `--model sonnet`; a change that lowers it is not kept, whatever it saves |
+| `node scripts/baseline.mjs trivial\|real\|accuracy\|accuracy-easy` | Runs one fixed board on a scratch daemon and prints its ledger (failed tool calls by kind, how the shell was used) and, per member, its runs, failed tool calls and test-suite runs (a few cents); run `trivial` and `real` three times before and after a change that should save tokens and compare medians and the fixed counts. `accuracy` has three workers in worktrees, a brief the code contradicts and a fault only the merged result shows, with an objective check and the cause of each failure: run it five times with `--model haiku` (it passes about two runs in three) and five with `--model sonnet`; a change that lowers it is not kept, whatever it saves. `accuracy-easy` is the earlier three-bug task, which every model passes |
+| `npm run test:escape` | The stray oracle's test and the escape probes; a known hole is an `it.fails` |
+| `npm run release-check` | Typecheck, `npm test`, acceptance and the escape tests, one line per stage and a final PASS or FAIL; `-- --real` adds the real-Claude suite, `-- --baselines` the fixed boards; a stage that is off is printed as NOT RUN |
 | `cd app && npx tsc --noEmit` | Typechecks the desktop app (its tests run with `npm test`) |
 | `cd app/src-tauri && cargo test` | Tests the app's Rust side |
 | `cd app && npm run e2e` | The app's window tests itself against a running daemon (one model call) |
 
-After a change, run typecheck, `npm test` and acceptance. All must pass. A test file that leaves a
-process running fails (`test/setup/leak-guard.ts`): stop what a test starts. Restart the daemon to use
+After a change, run `npm run release-check` (typecheck, `npm test`, acceptance, escape tests). All must
+pass. A test file that leaves a process running fails (`test/setup/leak-guard.ts`), and so does a run
+that leaves an orphan (`test/setup/stray-check.ts`): stop what a test starts. Restart the daemon to use
 new code.
 
 ## Rules

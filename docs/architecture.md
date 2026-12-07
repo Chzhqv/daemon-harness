@@ -421,6 +421,20 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     tokens, cost, duration, and how it ended (`done`, `error`, `interrupted`, `held` at a usage
     limit, `running`), plus whether it redid an interrupted run (`resumed`), switched to its
     fallback model, or compacted. Then each member's sum and the board's.
+  - Failed tool calls are split in three, which add up to `failed_calls`: `failed_exit`, a shell
+    command (`shell`, or Claude Code's `Bash`) that ran and exited non-zero (its result starts with
+    `exit N` or `Exit code N`); `failed_killed`, a shell command that could not run, was killed or
+    timed out; `failed_refused`, a board, file or other tool that was refused or called wrongly.
+    The table shows them as `exit`, `killed` and `refused`.
+  - How the shell was used, per run, member and board, and as one line under the table:
+    `shell_calls`; `shell_reads`, commands that only read or search (after a leading `cd <dir> &&`,
+    every part between `&&`, `||`, `;` and `|` starts with cat, sed, head, tail, rg, grep, find or
+    ls, and nothing is written); `shell_cd`, commands that start with `cd <dir> &&`; `shell_long`,
+    commands that ran longer than 60 s; `shell_repeats`, commands identical to an earlier one on
+    the same board, by any member. A Claude Code member's calls made from one Code Mode script are
+    recorded together when the script ends, with no time of their own: for those, `shell_long`
+    uses the time since the row before the call, which is the whole script's, so it can count a
+    quick command that shared a script with a slow one.
   - A model call is a row with input tokens. A Claude Code row written before rows carried
     `message_id` may repeat the call before it (same input, cache-read and cache-write tokens in
     the same run): its tokens are left out and its cost kept, so old boards read right too.
@@ -534,19 +548,57 @@ daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     
 - `test/setup/node-version.ts` stops a run on Node < 26 with one message. `test/setup/leak-guard.ts`
   gives each test file its own TMPDIR and fails the file if any process still carries it (or runs
   inside it) afterwards, then kills it (Linux).
+- `test/setup/stray-check.ts` (every suite) fails the whole run when it leaves an orphaned process,
+  however that process hid. It asks `test/helpers/oracle.ts`, which does not use the code under
+  test: a stray is a process in this run's cgroup, born after the run started, whose chain of
+  parents ends at init. Clearing the environment, changing directory, `setsid` and a double fork
+  do not leave a cgroup. It reports and does not kill. Not seen: work handed to another service
+  (a tmux server that already ran, `systemd-run`, dockerd), and anything without cgroup v2.
+- `npm run test:escape` (`test/escape/`): the oracle's own test, and the escape probes. Each probe
+  states what should hold for something a member starts; a confirmed hole is marked `it.fails`,
+  so the suite passes today and the case is reported the day a fix closes it. Known holes: `env
+  -i` in a new session (H1), a child forked by a TERM trap during the grace (H2), tmux sessions
+  shared with someone else (H4a, H4b; skipped with a message where tmux is not installed), a
+  replaced run tag in a new session (H5), and S1: with the daemon driver's shell, a `setsid` child
+  of a command that has already exited. The call ends by killing the command's process group, and
+  a child that has reached `setsid()` by then is in another group; the record is removed when the
+  command exits, so neither the end of the run nor the start-up sweep finds it. A Claude Code
+  run stops the same child (by its run tag), and a `nohup ... &` child, which stays in the
+  group, is stopped by both drivers.
+- `npm run release-check [-- --real] [-- --baselines] [-- --verbose]` (`scripts/release-check.mjs`):
+  the typecheck, `npm test`, acceptance and the escape tests, then with `--real` the real-Claude
+  suite and with `--baselines` the three fixed boards. One line per stage (`PASS`, `FAIL` or `NOT
+  RUN`) and a last line `release check: PASS` or `FAIL`; a stage that is switched off is printed
+  as not run and the last line counts it. A stage also fails when it leaves an orphaned process
+  (the same oracle). The real-Claude suite itself now fails, instead of skipping every case and
+  passing, when it is started without `DAEMON_REAL_CLAUDE=1` (`test/setup/real-enabled.ts`).
 - `DAEMON_REAL_CLAUDE=1 npx vitest run --config vitest.real.config.ts`: the Claude Code driver
   against the real `claude` CLI (haiku, a few cents): a background server, a long background
   command, a stop, a `setsid nohup` escape, a later turn and a resume with the cost check. A failed
   case keeps its directory with `stream-*.json`.
-- `node scripts/baseline.mjs trivial|real [--driver claude|daemon] [--model <m>] [--home <dir>] [--out
-  <file>]`: runs one fixed board (a lead and two workers) on a scratch daemon with its own home and
-  port (7711), checks that the work was done, and prints the ledger, then per member its runs, its
-  failed tool calls (by tool), its failed spawns and how often it ran a test suite. Token totals
+- `node scripts/baseline.mjs trivial|real|accuracy|accuracy-easy [--driver claude|daemon] [--model <m>]
+  [--home <dir>] [--out <file>]`: runs one fixed board on a scratch daemon with its own home and
+  port (7711), checks that the work was done, and prints the ledger with its shell line, then per
+  member its runs, its failed tool calls by kind (and by tool), its failed spawns and how often it
+  ran a test suite. Token totals
   wander about 20% between runs, so take the median of three, and prove a small change with those
   fixed counts. `trivial`: two one-word files.
   `real`: two small modules with tests (`scripts/baseline/real-task`). Run it before and after a
   change that should save tokens; runs differ by a few calls, so compare several. Real models: a few
-  cents with haiku. `src/board/ledger.test.ts` reads a recorded baseline
+  cents with haiku.
+  `accuracy`: a lead and three workers, each in its own worktree, add three features to a small
+  library (`scripts/baseline/accuracy-task`); it tests the harness as well as the model. Two
+  workers change `src/orders/total.mjs` and two add an export to `src/index.mjs`, so a merge can
+  lose a change; one brief holds an assumption the code contradicts; and two of the changes are
+  each right alone and wrong together, in a place that merges without a conflict and that the
+  visible tests do not cover. The check is objective: hidden tests on a copy (one per worker's
+  change, one for the two together, one for the rest), no test file edited, no other file
+  changed, and a report from the lead in `#main` that names the three features and says what
+  the brief got wrong. A failed run is given its causes: `lost_change`, `wrong_brief`,
+  `combined_fault`, `report`, `other`; what each looks like in a trace is written at the top of
+  the script. `accuracy-easy` is the earlier task (three planted bugs, two workers), which every
+  model passes: it shows a harness that got worse, and does not tell models apart.
+  `src/board/ledger.test.ts` reads a recorded baseline
   (`test/fixtures/baseline-claude-trace.json`) and checks the sums worked out by hand.
 - The `ps` code path for macOS runs on Linux too (`processTable("ps")`), checked against `/proc`.
 - `app/src/*.test.ts` run with `npm test` too. `cd app/src-tauri && cargo test` tests the Rust side.
@@ -593,3 +645,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-07 | The member API: HTTP and JSON on `<stateDir>/member.sock` (0600), the run token in `X-Daemon-Member-Token`; `GET /v1/me`, `POST /v1/tools/<name>` |
 | 2026-12-07 | Claude Code members run with the member plugin: board tools written into a per-member plugin and sent to the member socket, team tools removed, subagents denied, Code Mode, a scrubbed environment, identity in the first message; `strict_tools`, `lean_session` per role and `code_mode`; unseen model calls counted from the result. Removed: the member MCP server (`daemon member-mcp`, `daemon-mcp`), the per-run MCP config, `member.tools`, the `daemon-board` wrapper |
 | 2026-12-07 | Claude Code members: the same strict tool list and lean session for the lead and workers by default; the daemon sends them the `AGENTS.md` files Claude Code does not read itself; a prompt line against waiting inside a run (a lead slept in a script until its workers reported); `node scripts/baseline.mjs accuracy`, a 48-file library with three planted bugs checked by hidden tests |
+| 2026-12-07 | The ledger splits failed tool calls into exited non-zero, killed or not run, and refused, and counts shell commands that only read, start with `cd`, ran over 60 s or repeat; the `accuracy` baseline is rebuilt to test the harness (worktrees, a wrong brief, a combined fault, causes of failure) and the old one is `accuracy-easy`; `npm run release-check`; the stray check on every suite; `npm run test:escape` with the known holes |
