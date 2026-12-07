@@ -109,7 +109,7 @@ export async function boardNew(
   output: Output,
 ): Promise<number> {
   return withDaemon(paths, output, 2, async ({ client }) => {
-    const { board } = await client.call("board.create", {
+    const { board, defaults } = await client.call("board.create", {
       cwd: opts.cwd,
       lead: opts.lead,
       ...(opts.model !== undefined ? { model: opts.model } : {}),
@@ -118,6 +118,11 @@ export async function boardNew(
       ...(opts.text !== undefined ? { text: opts.text } : {}),
     });
     output.out(formatBoardId(board.id));
+    // On stderr, so a script that reads the board id from stdout still gets only that.
+    if (defaults !== undefined) {
+      const say = (d: { model: string; effort: string | null } | null): string => (d === null ? "none" : `${d.model}, effort ${d.effort ?? "default"}`);
+      output.err(`lead: ${say(defaults.lead)}; workers by default: ${say(defaults.worker)}`);
+    }
     return 0;
   });
 }

@@ -13,6 +13,7 @@ import { join, resolve as resolvePath } from "node:path";
 import {
   CLAUDE_DEFAULT_PERMISSION_MODE,
   CLAUDE_DEFAULT_WORKER_MODEL,
+  CLAUDE_EFFORTS,
   CLAUDE_MODEL_ALIASES,
   claudeAllowedTools,
   claudeDeniedTools,
@@ -316,14 +317,18 @@ export class BoardRuntime {
     // A worker added without a model gets the configured worker model, never the lead's default.
     let model: { id: string };
     try {
-      const asked = params.model ?? (permission === "worker" ? this.#workerModel(driver, ownerMember) : undefined);
+      // What is named wins; then the driver's config block; then the built-in default.
+      const asked = params.model ?? (permission === "worker" ? this.#workerModel(driver, ownerMember) : driver === "claude" ? this.#deps.claude?.().leadModel : undefined);
       model = driver === "claude" ? { id: claudeModelId(asked) } : this.#deps.resolveModel(asked);
     } catch (err) {
       throw new BoardError("EINVALID", describe(err));
     }
-    if (params.effort !== undefined && !(EFFORTS as readonly string[]).includes(params.effort)) {
-      throw new BoardError("EINVALID", `effort "${params.effort}" is not one of ${EFFORTS.join(", ")}`);
+    // The same order for the effort. Claude Code has no built-in one here: unset, it uses its own.
+    const efforts: readonly string[] = driver === "claude" ? CLAUDE_EFFORTS : EFFORTS;
+    if (params.effort !== undefined && !efforts.includes(params.effort)) {
+      throw new BoardError("EINVALID", `effort "${params.effort}" is not one of ${efforts.join(", ")}`);
     }
+    const effort = params.effort ?? (driver === "claude" ? this.#claudeEffort(permission) : undefined);
     if (ownerMember !== null && ownerMember.permission === "worker") this.#checkTier(ownerMember, model.id);
     if (params.desktop === true) this.#checkDesktop(permission, ownerMember, driver);
     const events: BoardEvent[] = [
@@ -336,7 +341,7 @@ export class BoardRuntime {
         cwd: params.cwd ?? this.fold.cwd,
         options: {
           model: model.id,
-          ...(params.effort !== undefined ? { effort: params.effort } : {}),
+          ...(effort !== undefined ? { effort } : {}),
           ...(params.worktree !== undefined ? { worktree: { ...params.worktree } } : {}),
           ...(params.desktop === true ? { desktop: true } : {}),
         },
@@ -379,6 +384,35 @@ export class BoardRuntime {
    * Claude Code, `default_worker_model` for the daemon driver (undefined: the default model). Below a
    * worker, a Claude Code default that is not a lower tier gives way to the best tier that is.
    */
+  /** `[drivers.claude]` `effort` for a lead, `worker_effort` for a worker; undefined: Claude Code's own. */
+  #claudeEffort(permission: "orchestrator" | "worker"): string | undefined {
+    const cfg = this.#deps.claude?.();
+    return permission === "worker" ? cfg?.workerEffort : cfg?.effort;
+  }
+
+  /**
+   * What this board runs on, for the human who pays for it: the lead's model and effort, and those
+   * of a worker the lead starts without naming any. null where there is none.
+   */
+  defaults(): { lead: { model: string; effort: string | null } | null; worker: { model: string; effort: string | null } | null } {
+    const lead = [...this.fold.members.values()].find((m) => m.permission === "orchestrator" && m.retired === null);
+    const of = (m: FoldMember): { model: string; effort: string | null } => ({
+      model: typeof m.options["model"] === "string" ? m.options["model"] : "?",
+      effort: typeof m.options["effort"] === "string" ? m.options["effort"] : null,
+    });
+    const offer = lead !== undefined ? this.spawnOffer(lead.handle) : null;
+    const driver = offer?.drivers[0];
+    const worker =
+      offer === null || driver === undefined
+        ? null
+        : driver === "claude"
+          ? { model: claudeModelId(offer.claudeDefault), effort: this.#claudeEffort("worker") ?? null }
+          : offer.daemonDefault !== null
+            ? { model: offer.daemonDefault, effort: null }
+            : null;
+    return { lead: lead !== undefined ? of(lead) : null, worker };
+  }
+
   #workerModel(driver: Driver, owner: FoldMember | null): string | undefined {
     if (driver !== "claude") return this.#deps.defaultWorkerModel?.();
     const configured = this.#deps.claude?.().workerModel ?? CLAUDE_DEFAULT_WORKER_MODEL;
@@ -579,10 +613,12 @@ export class BoardRuntime {
         command: cfg.command ?? "claude",
         permissionMode: cfg.permissionMode ?? CLAUDE_DEFAULT_PERMISSION_MODE,
         allowedTools: claudeAllowedTools(cfg),
-        deniedTools: claudeDeniedTools(this.#deps.paths),
+        // On for a lead and for a worker unless `[drivers.claude.deny_daemon_files]` turns one off.
+        deniedTools: (cfg.denyDaemonFiles?.[m.permission === "orchestrator" ? "lead" : "worker"] ?? true) ? claudeDeniedTools(this.#deps.paths) : [],
         cwd: m.cwd,
         env: { ...env, ...(bin !== null ? { PATH: `${bin}:${process.env["PATH"] ?? ""}` } : {}) },
         ...(alias !== "default" ? { model: alias } : {}),
+        ...(typeof m.options["effort"] === "string" ? { effort: m.options["effort"] } : {}),
         ...(resume !== undefined ? { sessionId: resume, sessionCostMicros: sessionCost } : {}),
         ...(mcpConfig !== undefined ? { mcpConfig } : {}),
         systemPrompt: `${memberPrompt(this.fold, handle, toolNames.includes("member_spawn"))}\n\n${claudeBoardHelp(toolNames, m.options["desktop"] === true, (cfg.permissionMode ?? CLAUDE_DEFAULT_PERMISSION_MODE) !== "bypassPermissions")}`,

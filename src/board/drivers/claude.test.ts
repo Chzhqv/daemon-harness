@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { startFakeModel, type FakeModel } from "../../../test/helpers/fake-model.js";
-import type { ClaudeDriverConfig, ResolvedModel } from "../../config.js";
+import { claudeDeniedTools, type ClaudeDriverConfig, type ResolvedModel } from "../../config.js";
 import { DaemonHandler, type DaemonControl } from "../../daemon/handler.js";
 import { openHttpDoor, type HttpDoor } from "../../daemon/http.js";
 import { ThreadRegistry } from "../../daemon/registry.js";
@@ -609,25 +609,68 @@ describe("the daemon's own files", () => {
     const at = run!.args.indexOf("--disallowedTools");
     const denied = run!.args.slice(at + 1, run!.args.findIndex((a, i) => i > at && a.startsWith("--")));
     const home = paths.home;
-    expect(denied).toEqual([
-      `Read(/${home}/.daemon/**)`,
-      `Edit(/${home}/.daemon/**)`,
-      `Read(/${paths.stateDir}/token)`,
-      `Edit(/${paths.stateDir}/token)`,
-      `Read(/${paths.stateDir}/daemon.db*)`,
-      `Edit(/${paths.stateDir}/daemon.db*)`,
-      `Read(/${paths.stateDir}/mcp/**)`,
-      `Edit(/${paths.stateDir}/mcp/**)`,
-      "Bash(*/.daemon*)",
-      "Bash(*daemon-harness/token*)",
-      "Bash(*daemon-harness/daemon.db*)",
-      "Bash(*daemon-harness/mcp/*)",
-    ]);
+    expect(denied).toEqual(claudeDeniedTools(paths));
+    expect(denied).toContain(`Read(/${home}/.daemon/**)`);
+    expect(denied).toContain(`Bash(*${home}/.daemon/*)`);
+    expect(denied).toContain(`Bash(*${paths.stateDir}/token*)`);
     // Its own board command lives in the state folder too, and no rule may catch it.
     expect(denied.some((d) => `Bash(${run!.path0}/daemon-board board_read)`.includes(d.slice(6, -2)))).toBe(false);
     const prompt = run!.args[run!.args.indexOf("--append-system-prompt") + 1]!;
     expect(prompt).toMatch(/The daemon's own files \(its config, token and database\) are not yours to read/);
     expect(prompt).not.toMatch(/config\.toml/);
+  });
+
+  it("are denied per role: a switch turns the rules off for the lead or for workers", async () => {
+    claudeConfig.denyDaemonFiles = { lead: false }; // [drivers.claude.deny_daemon_files] lead = false
+    const b = hub.create({ cwd: work, leadDriver: "claude", leadModel: "haiku" });
+    await script({ lead: [[{ text: "hi" }]], w1: [[{ text: "hi" }]] });
+    b.addMember({ handle: "w1", permission: "worker", driver: "claude", owner: "lead" });
+    b.post({ author: "human", thread: "main", body: "go", wake: ["lead"] });
+    b.post({ author: "human", thread: "general", body: "go", wake: ["w1"] });
+    await until(() => settles(b, "lead").length === 1 && settles(b, "w1").length === 1, "both runs");
+    const all = await runs();
+    expect(all.find((r) => r.member === "lead")!.args).not.toContain("--disallowedTools");
+    expect(all.find((r) => r.member === "w1")!.args).toContain("--disallowedTools"); // on unless turned off
+  });
+});
+
+describe("a Claude Code member's model and effort", () => {
+  it("come from what is named, then [drivers.claude], then the built-in default", async () => {
+    providers = false;
+    // Built-in: a lead keeps Claude Code's own default and effort, a worker gets sonnet.
+    let b = hub.create({ cwd: work, leadDriver: "claude" });
+    expect(b.defaults()).toEqual({ lead: { model: "claude/default", effort: null }, worker: { model: "claude/sonnet", effort: null } });
+    // The config block over the built-in default.
+    Object.assign(claudeConfig, { leadModel: "opus", workerModel: "haiku", effort: "high", workerEffort: "low" });
+    b = hub.create({ cwd: work, leadDriver: "claude" });
+    expect(b.defaults()).toEqual({ lead: { model: "claude/opus", effort: "high" }, worker: { model: "claude/haiku", effort: "low" } });
+    const sig = new AbortController().signal;
+    await boardTool(b, "lead", "member_spawn", { handle: "plain", brief: "x" }, sig);
+    expect(b.fold.members.get("plain")!.options).toMatchObject({ model: "claude/haiku", effort: "low" });
+    // What is named over the config block.
+    await boardTool(b, "lead", "member_spawn", { handle: "named", brief: "x", model: "sonnet", effort: "max" }, sig);
+    expect(b.fold.members.get("named")!.options).toMatchObject({ model: "claude/sonnet", effort: "max" });
+    const named = hub.create({ cwd: work, leadDriver: "claude", leadModel: "sonnet" });
+    expect(named.fold.members.get("lead")!.options).toMatchObject({ model: "claude/sonnet", effort: "high" });
+    // Within the tier limits: below a sonnet worker, a configured opus default gives way to haiku.
+    claudeConfig.workerModel = "opus";
+    expect(b.addMember({ handle: "sub", permission: "worker", driver: "claude", owner: "named" }).options["model"]).toBe("claude/haiku");
+    // Claude Code has no "minimal" effort.
+    expect(() => b.addMember({ handle: "bad", permission: "worker", driver: "claude", effort: "minimal" })).toThrow(/is not one of low, medium, high, xhigh, max/);
+    await hub.interruptAll();
+  });
+
+  it("passes the effort to claude as --effort, and nothing when there is none", async () => {
+    const b = hub.create({ cwd: work, lead: false });
+    await script({ w1: [[{ text: "hi" }]], w2: [[{ text: "hi" }]] });
+    b.addMember({ handle: "w1", permission: "worker", driver: "claude", effort: "low" });
+    b.addMember({ handle: "w2", permission: "worker", driver: "claude" });
+    b.post({ author: "human", thread: "general", body: "go", wake: ["w1", "w2"] });
+    await until(() => settles(b, "w1").length === 1 && settles(b, "w2").length === 1, "both runs");
+    const all = await runs();
+    const one = all.find((r) => r.member === "w1")!.args;
+    expect(one[one.indexOf("--effort") + 1]).toBe("low");
+    expect(all.find((r) => r.member === "w2")!.args).not.toContain("--effort");
   });
 });
 

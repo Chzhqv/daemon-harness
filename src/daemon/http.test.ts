@@ -121,6 +121,7 @@ describe("POST /rpc", () => {
   it("runs the socket's methods with the owner token", async () => {
     const created = await rpc(owner, "board.create", { cwd: work, lead: false });
     expect(created.status).toBe(200);
+    expect(created.body.result.defaults).toEqual({ lead: null, worker: null }); // no lead: nothing to pay for yet
     const id = created.body.result.board.id as number;
     await rpc(owner, "board.post", { board: id, body: "hello over http", wake: [] });
     const list = await rpc(owner, "board.list");

@@ -65,6 +65,8 @@ export interface ClaudeRunOptions {
   env: Readonly<Record<string, string>>;
   /** A Claude Code model alias or id; undefined: Claude Code's default. */
   model?: string;
+  /** Passed as --effort; unset: Claude Code's own. */
+  effort?: string;
   /** The session to continue. */
   sessionId?: string;
   /** What that session had cost before this run (micro-dollars): Claude Code reports a session's total. */
@@ -100,7 +102,7 @@ export function isUsageLimit(text: string): boolean {
 }
 
 export function claudeArgs(
-  o: Pick<ClaudeRunOptions, "permissionMode" | "allowedTools" | "deniedTools" | "model" | "sessionId" | "systemPrompt" | "mcpConfig">,
+  o: Pick<ClaudeRunOptions, "permissionMode" | "allowedTools" | "deniedTools" | "model" | "effort" | "sessionId" | "systemPrompt" | "mcpConfig">,
 ): string[] {
   return [
     "-p",
@@ -115,6 +117,7 @@ export function claudeArgs(
     // Deny rules hold in every permission mode. One argument each: a rule may hold a comma.
     ...(o.deniedTools !== undefined && o.deniedTools.length > 0 ? ["--disallowedTools", ...o.deniedTools] : []),
     ...(o.model !== undefined ? ["--model", o.model] : []),
+    ...(o.effort !== undefined ? ["--effort", o.effort] : []),
     ...(o.sessionId !== undefined ? ["--resume", o.sessionId] : []),
     "--append-system-prompt",
     o.systemPrompt,

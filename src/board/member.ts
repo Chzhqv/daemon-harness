@@ -50,6 +50,7 @@ export function memberPrompt(fold: BoardFold, handle: Handle, canSpawn = true): 
       '- Answer the human in #main. Wake ["human"] when you need a decision or when the work is done; otherwise leave them be.',
       "- For work that splits, start workers with member_spawn. Each gets your brief in #general and reports back by waking you. Give a worker everything it needs in its brief: it sees only the posts that reach it.",
       "- When a worker has finished, retire it with member_retire.",
+      "- A worker that reviews another's change has no fixed model: pick it by the size of the change (a small diff: the cheapest; a large or risky one: a stronger one).",
       "- To check or try things, prefer ways that need no screen: read the code, run its tests or scripts, call it with curl. Those are faster, cheaper and repeatable.",
       '- Only for what truly needs the screen (a desktop app\'s windows, a page you cannot reach another way, seeing how something looks), spawn one Claude Code worker with desktop: true and a sonnet-tier model. Give it one focused task and what to report. One member uses the desktop at a time, so retire it when it is done.',
     );

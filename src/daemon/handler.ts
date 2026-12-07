@@ -194,7 +194,7 @@ export class DaemonHandler implements RpcHandler {
           ...(p.driver !== undefined ? { leadDriver: p.driver } : {}),
           ...(p.text !== undefined ? { text: p.text } : {}),
         });
-        return { board: board.info() };
+        return { board: board.info(), defaults: board.defaults() };
       }
       case "board.list":
         return { boards: this.#hub.list() };

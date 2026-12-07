@@ -147,7 +147,16 @@ function boardMethods() {
         /** A first message from the human in #main, waking the lead. */
         text: z.string().optional(),
       }),
-      result: z.looseObject({ board: BoardInfoSchema }),
+      result: z.looseObject({
+        board: BoardInfoSchema,
+        /** What the board runs on: the lead, and a worker the lead starts without naming a model. */
+        defaults: z
+          .looseObject({
+            lead: z.looseObject({ model: z.string(), effort: z.string().nullable() }).nullable(),
+            worker: z.looseObject({ model: z.string(), effort: z.string().nullable() }).nullable(),
+          })
+          .optional(),
+      }),
     },
     /** Puts a board away: its runs stop and nothing runs or is posted until it is restored. */
     "board.archive": {
