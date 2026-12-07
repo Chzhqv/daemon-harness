@@ -30,6 +30,8 @@ export interface Config {
   claude?: ClaudeDriverConfig;
   /** `default_driver`: what runs a member when none is named ("daemon" when unset). */
   defaultDriver?: "daemon" | "claude";
+  /** `default_worker_model`: a daemon-driver worker's model when none is named; unset: `default_model`. */
+  defaultWorkerModel?: string;
   /** `[desktop]`: whether members given the desktop may use this computer's screen. */
   desktop?: DesktopConfig;
 }
@@ -48,6 +50,8 @@ export interface ClaudeDriverConfig {
   permissionMode?: string;
   /** Passed as --allowedTools (with CLAUDE_ALWAYS_ALLOWED_TOOLS added); default CLAUDE_DEFAULT_ALLOWED_TOOLS. */
   allowedTools?: string[];
+  /** `worker_model`: a Claude Code worker's model when none is named; default CLAUDE_DEFAULT_WORKER_MODEL. */
+  workerModel?: string;
   /** How long Claude Code may stay up after its result; the driver's default when unset. Not in the file: tests set it. */
   resultGraceMs?: number;
 }
@@ -76,6 +80,30 @@ export const CLAUDE_ALWAYS_ALLOWED_TOOLS: readonly string[] = ["mcp__daemon", "B
 export function claudeAllowedTools(cfg: Pick<ClaudeDriverConfig, "allowedTools">): string[] {
   return [...new Set([...(cfg.allowedTools ?? CLAUDE_DEFAULT_ALLOWED_TOOLS), ...CLAUDE_ALWAYS_ALLOWED_TOOLS])];
 }
+/** The model of a Claude Code worker spawned without one. A lead added without one keeps Claude Code's own default. */
+export const CLAUDE_DEFAULT_WORKER_MODEL = "sonnet";
+
+/** The Claude Code model names a member may pick for a worker it spawns, cheapest first. */
+export const CLAUDE_MODEL_ALIASES: readonly string[] = ["haiku", "sonnet", "opus", "fable"];
+
+/**
+ * Deny rules for a Claude Code member, passed as --disallowedTools: the daemon's own files are not a
+ * member's to read or change. Claude Code keeps deny rules in every permission mode,
+ * `bypassPermissions` included. They cover its file tools on those paths, and a shell command that
+ * spells such a path out. They do not cover a shell command that reaches the file another way (a
+ * glob, a variable, a script): this narrows what a member does by accident, it is not a sandbox.
+ */
+export function claudeDeniedTools(paths: Pick<StatePaths, "home" | "stateDir">): string[] {
+  const config = `${paths.home}/.daemon`;
+  const state = paths.stateDir.split("/").pop() ?? "";
+  const files = [`/${config}/**`, `/${paths.stateDir}/token`, `/${paths.stateDir}/daemon.db*`, `/${paths.stateDir}/mcp/**`];
+  return [
+    ...files.flatMap((f) => [`Read(${f})`, `Edit(${f})`]),
+    "Bash(*/.daemon*)",
+    ...["token", "daemon.db", "mcp/"].map((f) => `Bash(*${state}/${f}*)`),
+  ];
+}
+
 export const CLAUDE_PERMISSION_MODES = ["default", "acceptEdits", "plan", "bypassPermissions"] as const;
 
 export interface ResolvedModel {
@@ -122,6 +150,7 @@ const FileSchema = z.object({
   providers: z.record(z.string(), ProviderSchema).optional(),
   server: z.object({ http: z.string().min(1).optional() }).optional(),
   default_driver: z.enum(["daemon", "claude"]).optional(),
+  default_worker_model: z.string().min(1).optional(),
   desktop: z.object({ enabled: z.boolean().default(false), display: z.string().min(1).optional() }).optional(),
   drivers: z
     .object({
@@ -130,6 +159,7 @@ const FileSchema = z.object({
           command: z.string().min(1).optional(),
           permission_mode: z.enum(CLAUDE_PERMISSION_MODES).optional(),
           allowed_tools: z.array(z.string().min(1)).optional(),
+          worker_model: z.string().min(1).optional(),
         })
         .optional(),
     })
@@ -178,6 +208,7 @@ export function loadConfig(paths: StatePaths): Config {
   if (result.data.fallback_model !== undefined) config.fallbackModel = result.data.fallback_model;
   if (result.data.server?.http !== undefined) config.serverHttp = result.data.server.http;
   if (result.data.default_driver !== undefined) config.defaultDriver = result.data.default_driver;
+  if (result.data.default_worker_model !== undefined) config.defaultWorkerModel = result.data.default_worker_model;
   const desktop = result.data.desktop;
   if (desktop !== undefined) config.desktop = { enabled: desktop.enabled, ...(desktop.display !== undefined ? { display: desktop.display } : {}) };
   const claude = result.data.drivers?.claude;
@@ -186,6 +217,7 @@ export function loadConfig(paths: StatePaths): Config {
       ...(claude.command !== undefined ? { command: claude.command } : {}),
       ...(claude.permission_mode !== undefined ? { permissionMode: claude.permission_mode } : {}),
       ...(claude.allowed_tools !== undefined ? { allowedTools: claude.allowed_tools } : {}),
+      ...(claude.worker_model !== undefined ? { workerModel: claude.worker_model } : {}),
     };
   }
   for (const [id, effort] of Object.entries(result.data.model_effort ?? {})) config.modelEffort?.set(id, effort);

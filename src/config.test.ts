@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { claudeAllowedTools, ConfigError, loadConfig, resolveModel, type Config } from "./config.js";
+import { claudeAllowedTools, ConfigError, loadConfig, resolveModel, type Config, claudeDeniedTools } from "./config.js";
 import { statePaths, type StatePaths } from "./paths.js";
 
 let dirs: string[] = [];
@@ -81,6 +81,31 @@ allowed_tools = ["Bash"]
 permission_mode = "yolo"
 `);
     expect(() => loadConfig(paths)).toThrow(/drivers.claude.permission_mode is not valid/);
+  });
+
+  it("reads the worker models: [drivers.claude] worker_model and default_worker_model", async () => {
+    await writeConfig(`
+default_worker_model = "x/small"
+
+[drivers.claude]
+worker_model = "haiku"
+`);
+    expect(loadConfig(paths).claude).toEqual({ workerModel: "haiku" });
+    expect(loadConfig(paths).defaultWorkerModel).toBe("x/small");
+    await writeConfig(`default_model = "x/y"`);
+    expect(loadConfig(paths).defaultWorkerModel).toBeUndefined();
+  });
+
+  it("denies a Claude Code member the daemon's own files, by path and by a command that names them", () => {
+    const rules = claudeDeniedTools({ home: "/home/u", stateDir: "/home/u/.local/state/daemon-harness" });
+    expect(rules).toContain("Read(//home/u/.daemon/**)");
+    expect(rules).toContain("Edit(//home/u/.daemon/**)");
+    expect(rules).toContain("Read(//home/u/.local/state/daemon-harness/token)");
+    expect(rules).toContain("Edit(//home/u/.local/state/daemon-harness/daemon.db*)");
+    expect(rules).toContain("Bash(*/.daemon*)");
+    expect(rules).toContain("Bash(*daemon-harness/token*)");
+    // Worktrees and the board command live in the state folder too: nothing denies the folder itself.
+    expect(rules.some((r) => /daemon-harness\/(\*\*|worktrees|bin)/.test(r))).toBe(false);
   });
 
   it("reads default_driver, and refuses an unknown one", async () => {
