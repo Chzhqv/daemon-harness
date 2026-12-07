@@ -2,7 +2,6 @@
  * The board commands of the CLI. Each returns its exit code and prints only through `Output`.
  * Exit codes: 0 fine, 1 refused or failed, 2 usage or the daemon cannot be reached.
  */
-import { serveMcp, type BoardToolSchema } from "./mcp.js";
 import type { StatePaths } from "../paths.js";
 import { formatBoardId, type BoardId, type BoardLedger } from "../proto/board.js";
 import { nativeParts } from "../proto/events.js";
@@ -417,13 +416,6 @@ async function callMemberTool(name: string, args: unknown): Promise<{ text: stri
   throw new CannotAsk(`the daemon answered HTTP ${r.status}`);
 }
 
-/** The board tools the run's member is offered, as the daemon builds them for it. */
-async function memberToolSchemas(): Promise<BoardToolSchema[]> {
-  const r = await askAsMember<{ tools: BoardToolSchema[] }>("member.tools", {});
-  if (r.result !== undefined) return r.result.tools;
-  throw new CannotAsk(r.error?.message ?? `the daemon answered HTTP ${r.status}`);
-}
-
 /**
  * `daemon member-tool <tool> '<json>'`: one board tool, as the member whose run this is. It needs the
  * run's DAEMON_URL and DAEMON_TOKEN, which the daemon puts in every run's environment; Claude Code
@@ -455,19 +447,3 @@ export async function memberTool(opts: { name: string; args: string }, output: O
   }
 }
 
-/** `daemon member-mcp`: the board tools as an MCP server on stdin/stdout, for a Claude Code member's run. */
-export async function memberMcp(): Promise<number> {
-  await serveMcp({
-    input: process.stdin,
-    output: process.stdout,
-    tools: memberToolSchemas,
-    call: async (name, args) => {
-      try {
-        return await callMemberTool(name, args);
-      } catch (err) {
-        return { text: err instanceof Error ? err.message : String(err), isError: true };
-      }
-    },
-  });
-  return 0;
-}

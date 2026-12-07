@@ -12,7 +12,7 @@ import { parseThreadId, type ThreadId } from "../proto/ids.js";
 import { createThread, daemonStatus, daemonStop, describeError, threadShow, type Output } from "./commands.js";
 import { monitor } from "./monitor.js";
 import { parseBoardId, type BoardId } from "../proto/board.js";
-import { boardArchive, boardCost, boardList, boardNew, boardPost, boardShow, boardWait, followLog, memberAdd, memberMcp, memberRetire, memberTool } from "./board.js";
+import { boardArchive, boardCost, boardList, boardNew, boardPost, boardShow, boardWait, followLog, memberAdd, memberRetire, memberTool } from "./board.js";
 
 const USAGE = `usage:
   daemon daemon run
@@ -34,7 +34,6 @@ boards (a lead and workers that talk through posts):
   daemon post <board> [--thread <slug>] [--wake <h,h|none>] [--] "<text>"
   daemon member add <board> <handle> [--model <id>] [--driver daemon|claude] [--lead] [--owner <handle>] [--worktree [--repo <dir>]] [--desktop]
   daemon member-tool <tool> ['<json>'|-]     (inside a member's run: one board tool, as that member)
-  daemon member-mcp                          (inside a Claude Code member's run: the board tools over MCP)
   daemon member retire <board> <handle>
   daemon trace <board> <handle> [--after <seq>] [--json] [--follow]`;
 
@@ -53,7 +52,6 @@ type Parsed =
   | { kind: "thread-show"; id: ThreadId; json: boolean }
   | { kind: "board-new"; cwd: string; model?: string; title?: string; lead: boolean; text?: string; driver?: "daemon" | "claude" }
   | { kind: "member-tool"; name: string; args: string }
-  | { kind: "member-mcp" }
   | { kind: "board-list"; json: boolean; all: boolean }
   | { kind: "board-archive"; board: BoardId; restore: boolean }
   | { kind: "board-cost"; board: BoardId; json: boolean }
@@ -448,9 +446,6 @@ function parse(argv: readonly string[]): Parsed {
       expectNoArgs(more);
       return { kind: "member-tool", name, args: args ?? "{}" };
     }
-    case "member-mcp":
-      expectNoArgs(rest);
-      return { kind: "member-mcp" };
     case undefined:
       throw new UsageError("no command given");
     default:
@@ -540,8 +535,6 @@ export async function main(argv: string[], output: Output): Promise<number> {
       return memberRetire(paths, { board: parsed.board, handle: parsed.handle }, output);
     case "member-tool":
       return memberTool({ name: parsed.name, args: parsed.args }, output);
-    case "member-mcp":
-      return memberMcp();
     case "trace":
       exitOnClosedStdout = true;
       return followLog(

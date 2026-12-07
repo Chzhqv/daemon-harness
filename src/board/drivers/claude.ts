@@ -462,7 +462,6 @@ export function writeBoardCommand(dir: string, node: string, cli: string): strin
   const path = join(dir, "daemon-board");
   const q = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
   writeFileSync(path, `#!/bin/sh\nexec ${q(node)} ${q(cli)} member-tool "$@"\n`, { mode: 0o755 });
-  writeFileSync(join(dir, "daemon-mcp"), `#!/bin/sh\nexec ${q(node)} ${q(cli)} member-mcp "$@"\n`, { mode: 0o755 });
   return path;
 }
 
