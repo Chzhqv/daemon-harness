@@ -193,15 +193,25 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
 - **A worker added without a model** gets the worker model, not the lead's default
   (`BoardRuntime.#workerModel`): `[drivers.claude] worker_model` (default `sonnet`) for Claude Code,
   `default_worker_model` (else `default_model`) for the daemon driver. Below a worker, a Claude Code
-  default that is not a lower tier becomes the best tier that is. A lead added without a model keeps
-  `claude/default`.
+  default that is not a lower tier becomes the best tier that is.
+- **Model and effort of a Claude Code member** come from, in order: what the spawn (or `--model`)
+  names; `[drivers.claude]` (`lead_model`, `worker_model`, `effort` for a lead, `worker_effort`); the
+  built-in default (a lead: `claude/default`, Claude Code's own; a worker: `sonnet`; no effort). The
+  tier limits apply to all three. The effort is recorded in `member_added.options.effort` and passed
+  as `--effort` (low, medium, high, xhigh, max). A reviewer has no fixed model: one line of the
+  lead's prompt says to pick it by the size of the change.
+- **`board.create` returns `defaults`**: the lead's model and effort and those of a worker the lead
+  starts without naming any (`BoardRuntime.defaults()`). `daemon board new` prints them on stderr.
 - **The daemon's own files** (`~/.daemon/**`, and in the state folder `token`, `daemon.db*`,
   `mcp/**`) are kept from members in four ways. None is a sandbox:
   1. No message a member can see names the config file (model errors name the providers instead;
      the door-off error says the human must turn it on).
   2. Claude Code runs get deny rules (`claudeDeniedTools` → `--disallowedTools`): `Read` and `Edit`
-     of those paths, and any `Bash` command whose text contains `/.daemon` or
-     `<state folder name>/token`, `/daemon.db`, `/mcp/`. Deny rules hold in `bypassPermissions`.
+     of those paths, and any `Bash` command whose text names this daemon's config folder (its
+     resolved path, `~/.daemon` or `$HOME/.daemon`) or the resolved path of the state folder's
+     `token`, `daemon.db`, `mcp/`. A `.daemon` folder elsewhere (a scratch home) is not caught. Deny
+     rules hold in `bypassPermissions`. On for the lead and for workers; `[drivers.claude.deny_daemon_files]`
+     `lead = false` or `worker = false` turns them off for that role.
   3. The daemon driver's `read`, `write` and `edit` refuse those paths (`memberPath` in
      `agent/tools/common.ts`), after resolving `~` and `..`.
   4. One line of the board help says they are not the member's to read.
@@ -524,3 +534,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-07 | `member_spawn` is built for each member: only the drivers and models it can use, `handle` optional (`w<n>`), errors that list valid values; a worker without a model gets `worker_model` / `default_worker_model`; `member.tools` gives a Claude Code member its own tool list |
 | 2026-12-07 | The daemon's own files are kept from members by deny rules (Claude Code), a file-tool guard (daemon driver) and messages that no longer name the config file; not a sandbox, see section 7 |
 | 2026-12-07 | The ledger counts tool calls and failed tool calls per run; the baseline script prints per member its runs, failed tool calls, failed spawns and test-suite runs; tests build `dist/` once |
+| 2026-12-07 | `[drivers.claude]` `lead_model`, `effort`, `worker_effort` (passed as `--effort`) and `deny_daemon_files` per role; the Bash deny rules name only this daemon's resolved folders; `board.create` returns the lead's and the default worker's model and effort, printed by `daemon board new` |

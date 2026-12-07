@@ -94,15 +94,28 @@ A worker added without a model does not get the lead's model. Set what it gets:
 default_worker_model = "openrouter/some/small-model"   # daemon driver; default_model when unset
 
 [drivers.claude]
+lead_model = "opus"          # Claude Code leads; Claude Code's own default when unset
 worker_model = "sonnet"      # Claude Code workers; "sonnet" when unset
+effort = "high"              # a lead's effort: low, medium, high, xhigh, max; Claude Code's own when unset
+worker_effort = "medium"     # the same for workers
 ```
+
+A model or effort named on `board new`, `member add` or a spawn wins over these. `daemon board new`
+prints what the board runs on: `lead: claude/opus, effort high; workers by default: claude/sonnet,
+effort medium`.
 
 The lead's spawn tool offers only what can run on this machine: with no provider configured it has
 no driver choice and lists only Claude Code's models.
 
 The daemon's own files (`~/.daemon`, and its token and database in the state folder) are refused to
 members' file tools, and to Claude Code commands that name them. This is not a sandbox: a member
-runs as you, and a command that reaches a file without writing its path still reads it.
+runs as you, and a command that reaches a file without writing its path still reads it. The rules
+are on for the lead and for workers; to turn them off for one role:
+
+```toml
+[drivers.claude.deny_daemon_files]
+lead = false      # worker = false for workers
+```
 
 - It needs the `claude` CLI, logged in, and the network door (`[server] http`, see below). Claude Code
   gets the board tools as its own tools (`mcp__daemon__board_post` and so on, from a small MCP server
