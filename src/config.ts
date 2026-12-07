@@ -24,6 +24,8 @@ export interface Config {
   /** Extra tier patterns; they extend and override BUILTIN_TIERS. */
   tiers?: Map<string, number>;
   providers: Map<string, ProviderConfig>;
+  /** `[server] http`: "host:port" for the HTTP/WebSocket door; unset: the socket only. */
+  serverHttp?: string;
 }
 
 export interface ResolvedModel {
@@ -68,6 +70,7 @@ const FileSchema = z.object({
   model_effort: z.record(z.string(), Effort).optional(),
   tiers: z.record(z.string().min(1), z.number().int().min(0)).optional(),
   providers: z.record(z.string(), ProviderSchema).optional(),
+  server: z.object({ http: z.string().min(1).optional() }).optional(),
 });
 
 function emptyConfig(): Config {
@@ -110,6 +113,7 @@ export function loadConfig(paths: StatePaths): Config {
   const config = emptyConfig();
   if (result.data.default_model !== undefined) config.defaultModel = result.data.default_model;
   if (result.data.fallback_model !== undefined) config.fallbackModel = result.data.fallback_model;
+  if (result.data.server?.http !== undefined) config.serverHttp = result.data.server.http;
   for (const [id, effort] of Object.entries(result.data.model_effort ?? {})) config.modelEffort?.set(id, effort);
   for (const [pattern, tier] of Object.entries(result.data.tiers ?? {})) config.tiers?.set(pattern.toLowerCase(), tier);
   for (const [id, provider] of Object.entries(result.data.providers ?? {})) {

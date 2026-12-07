@@ -55,6 +55,16 @@ url = "https://gw.example/v1/chat/completions"
     expect(gw && "apiKey" in gw).toBe(false);
   });
 
+  it("reads [server] http, and leaves it unset when absent", async () => {
+    await writeConfig(`
+[server]
+http = "127.0.0.1:7700"
+`);
+    expect(loadConfig(paths).serverHttp).toBe("127.0.0.1:7700");
+    await writeConfig(`default_model = "x/y"`);
+    expect(loadConfig(paths).serverHttp).toBeUndefined();
+  });
+
   it("returns an empty config for an empty file", async () => {
     await writeConfig("");
     const config = loadConfig(paths);
