@@ -152,6 +152,7 @@ export async function runSelfTest(ctx: Ctx): Promise<void> {
   });
 
   await step("the members panel adds a worker", async () => {
+    el<HTMLDetailsElement>("[data-e2e=add-fold]")!.open = true;
     fill("[data-e2e=add-member] [name=handle]", "w1");
     // Pinned to the daemon driver: one small OpenRouter call, whatever the default driver is.
     fill("[data-e2e=add-member] [name=driver]", "daemon");
@@ -220,6 +221,25 @@ export async function runSelfTest(ctx: Ctx): Promise<void> {
     await waitFor("the ↓ New posts pill", () => !pill().hidden, 3_000);
     click("[data-e2e=feed-jump]");
     await waitFor("the pill to take you down and hide", () => atBottom() && pill().hidden, 3_000);
+  });
+
+  await step("the members list scrolls on its own and keeps its place (and what you typed) through refreshes", async () => {
+    const board = ctx.state().boardId;
+    for (let i = 1; i <= 10; i++) await ctx.daemon.call("member.add", { board, handle: `idle-${i}`, driver: "daemon" });
+    const list = () => el("[data-e2e=members]")!;
+    await waitFor("ten more cards", () => el('[data-member="idle-10"]'), 10_000);
+    await waitFor("the members list to overflow", () => list().scrollHeight > list().clientHeight + 50, 5_000);
+    el<HTMLDetailsElement>("[data-e2e=add-fold]")!.open = true;
+    fill("[data-e2e=add-member] [name=handle]", "half-typed");
+    list().scrollTop = 10_000;
+    const kept = list().scrollTop;
+    if (kept < 50) throw new Error("the members list did not scroll");
+    const r = el("#right")!.getBoundingClientRect();
+    if (r.bottom > window.innerHeight + 1) throw new Error("the members panel runs past the window");
+    await sleep(2600); // past a refresh, which redraws the cards
+    if (Math.abs(list().scrollTop - kept) > 2) throw new Error(`a refresh moved the members list from ${kept} to ${list().scrollTop}`);
+    if (el<HTMLInputElement>("[data-e2e=add-member] [name=handle]")!.value !== "half-typed") throw new Error("a refresh wiped the Add form");
+    fill("[data-e2e=add-member] [name=handle]", "");
   });
 
   await step("Archive (two clicks) hides the board and stops the composer; Restore brings it back", async () => {
