@@ -91,7 +91,9 @@ describe("sweepOrphans", () => {
     const child = Number(out.trim());
     await record(c);
     expect(await sweepOrphans(dir, log, { graceMs: 1000 })).toBe(1);
-    await sleepMs(100);
+    // The sweep has sent the kill; the kernel ends the child a moment later.
+    const end = Date.now() + 10_000;
+    while (processStartTime(child) !== null && Date.now() < end) await sleepMs(5);
     expect(processStartTime(child)).toBeNull();
   });
 

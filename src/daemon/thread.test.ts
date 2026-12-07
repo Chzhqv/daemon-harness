@@ -168,8 +168,7 @@ describe("ThreadRuntime", () => {
       toolCalls: [{ id: "slow", name: "shell", arguments: { command: `echo $$ > ${pidFile} && exec sleep 300` } }],
     });
     rt.start("run it", model());
-    await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim() !== "");
-    await sleep(100);
+    await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim() !== ""); // the command runs
     const pid = Number(readFileSync(pidFile, "utf8").trim());
 
     await rt.interrupt();

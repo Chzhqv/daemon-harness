@@ -296,12 +296,12 @@ describe("serveConnection", () => {
   it("replies may arrive out of order", async () => {
     const rig = await start();
     const peer = await rig.peer();
-    peer.send(request(1, "slow", 200));
-    await sleep(20);
-    const started = Date.now();
-    peer.send(request(2, "slow", 1));
+    // The first request is held until the second has been answered: no clock decides the order.
+    peer.send(request(1, "gate", 1));
+    await waitFor(() => rig.handler.running === 1);
+    peer.send(request(2, "echo", 2));
     expect((await peer.next())?.["id"]).toBe(2);
-    expect(Date.now() - started).toBeLessThan(150);
+    rig.handler.gate.release();
     expect((await peer.next())?.["id"]).toBe(1);
   });
 

@@ -98,6 +98,7 @@ const STATUS = { uptime_ms: 5, started_ms: 1, build: "t", running: 0, threads_lo
 
 class TestHandler implements RpcHandler {
   closedCount = 0;
+  gated = 0;
   held: Connection | null = null;
   readonly gate = new Latch();
 
@@ -107,6 +108,10 @@ class TestHandler implements RpcHandler {
         return params;
       case "slow":
         await sleep(typeof params === "number" ? params : 0);
+        return params;
+      case "gate":
+        this.gated++;
+        await this.gate.wait();
         return params;
       case "fail":
         throw new RpcError(-32001, "thread not found", { thread: "t1" });
@@ -226,12 +231,12 @@ describe("RpcClient", () => {
   it("matches replies that arrive out of order", async () => {
     const rig = await start();
     const client = await rig.client();
-    const slow = client.callRaw("slow", 200);
-    await sleep(20);
-    const started = Date.now();
-    expect(await client.callRaw("slow", 1)).toBe(1);
-    expect(Date.now() - started).toBeLessThan(150);
-    expect(await slow).toBe(200);
+    // The first call is held until the second has been answered: no clock decides the order.
+    const first = client.callRaw("gate", 200);
+    await waitFor(() => rig.handler.gated === 1);
+    expect(await client.callRaw("echo", 1)).toBe(1);
+    rig.handler.gate.release();
+    expect(await first).toBe(200);
   });
 
   it("handles many concurrent calls", async () => {

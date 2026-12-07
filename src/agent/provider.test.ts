@@ -349,8 +349,7 @@ describe("streamChat with the fake model", () => {
     const ctl = new AbortController();
     const p = streamChat(req(fake.url, { signal: ctl.signal }));
     const settled = p.catch((e: unknown) => e);
-    await fake.waitForRequests(1);
-    await sleep(50);
+    await fake.waitForRequests(1); // the server holds the reply: the call is open, which is all the abort needs
     ctl.abort();
     expect(await settled).toBeInstanceOf(ProviderAborted);
     hold.resolve();

@@ -263,8 +263,7 @@ describe("runLoop", () => {
     const hold = new Promise<void>(() => undefined);
     fake.enqueue({ text: "never finished", hold });
     const running = run();
-    await fake.waitForRequests(1);
-    await sleep(50);
+    await fake.waitForRequests(1); // the model call is under way: that is all the abort needs
     abort.abort();
     expect(await running).toEqual({ reason: "interrupted" });
     expect(events().map((e) => e.type)).toEqual(["user_message"]);
@@ -289,8 +288,7 @@ describe("runLoop", () => {
       ],
     });
     const running = run();
-    await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim() !== "");
-    await sleep(100);
+    await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim() !== ""); // the command runs
     const pid = Number((await readFile(pidFile, "utf8")).trim());
     expect(pid).toBeGreaterThan(1);
     abort.abort();

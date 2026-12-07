@@ -1,10 +1,11 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, rm, symlink } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ToolError } from "./common.js";
+import { descendants } from "./processes.js";
 import { processStartTime, shellTool, type ShellContext } from "./shell.js";
 
 let root: string;
@@ -50,6 +51,22 @@ const run = (command: string, extra: Record<string, unknown> = {}) =>
   shellTool(ctx, { command, ...extra });
 
 const sleepMs = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Waits for `cond`; the deadline only bounds a hang. */
+async function until(cond: () => boolean | Promise<boolean>, what: string, ms = 10_000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!(await cond())) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await sleepMs(5);
+  }
+}
+
+/** The running command's record: its file name, once the tool has written it. */
+async function recordName(): Promise<string> {
+  let names: string[] = [];
+  await until(async () => (names = await readdir(ctx.processGroupsDir).catch(() => [])).length > 0, "the process-group record");
+  return names[0]!;
+}
 
 /** True once the process is gone or a zombie. */
 const isDead = (pid: number) => processStartTime(pid) === null;
@@ -140,7 +157,9 @@ describe("shellTool timeout and abort", () => {
 
   it("aborting kills the whole group, including a child of the shell", async () => {
     const p = run("sleep 30 & echo $!; wait");
-    await sleepMs(400);
+    // Abort once the shell has started its child, not after a pause that a busy machine overruns.
+    const leader = Number((await recordName()).split("-")[0]);
+    await until(() => descendants(leader).length > 0, "the shell's child");
     abort.abort();
     const r = await p;
     expect(r.text.startsWith("exit none (killed)")).toBe(true);
@@ -189,13 +208,16 @@ describe("shellTool environment", () => {
 
 describe("shellTool process-group record", () => {
   it("exists during the run and is gone after", async () => {
-    const p = run("sleep 0.6");
-    await sleepMs(250);
-    const names = await readdir(ctx.processGroupsDir);
-    expect(names).toHaveLength(1);
-    const m = /^(\d+)-(\d+)$/.exec(names[0] ?? "");
+    // The command runs until the test opens its fifo, so the record is read while it runs for certain.
+    const fifo = join(root, "go");
+    (await import("node:child_process")).execFileSync("mkfifo", [fifo]);
+    const p = run(`cat ${fifo}`);
+    const name = await recordName();
+    expect(await readdir(ctx.processGroupsDir)).toHaveLength(1);
+    const m = /^(\d+)-(\d+)$/.exec(name);
     expect(m).not.toBeNull();
     expect(processStartTime(Number(m?.[1]))).toBe(m?.[2]);
+    await writeFile(fifo, "");
     await p;
     expect(await readdir(ctx.processGroupsDir)).toEqual([]);
   });
@@ -204,7 +226,7 @@ describe("shellTool process-group record", () => {
     await run("sleep 30", { timeoutMs: 200 });
     expect(await readdir(ctx.processGroupsDir)).toEqual([]);
     const p = run("sleep 30");
-    await sleepMs(200);
+    await recordName();
     abort.abort();
     await p;
     expect(await readdir(ctx.processGroupsDir)).toEqual([]);
@@ -222,11 +244,7 @@ describe("shellTool process-group record", () => {
     // A command that outlives the look: one that has already exited when the tool looks for it
     // (`true`, on a busy machine) gets no record and no folder, and has nothing to be stopped.
     const p = run("sleep 30");
-    const end = Date.now() + 10_000; // bounds a hang only
-    while ((await readdir(ctx.processGroupsDir).catch(() => [])).length === 0) {
-      if (Date.now() > end) throw new Error("no process-group record appeared");
-      await sleepMs(5);
-    }
+    await recordName();
     expect((await stat(ctx.processGroupsDir)).mode & 0o777).toBe(0o700);
     abort.abort();
     await p;
@@ -300,8 +318,9 @@ describe("processStartTime", () => {
     const child = spawn(weird, ["30"], { stdio: "ignore", detached: true });
     spawned.push(child);
     const pid = child.pid as number;
-    await sleepMs(100);
-    const stat = await readFile(`/proc/${pid}/stat`, "latin1");
+    // Until the child has exec'd, its name is still this process's.
+    let stat = "";
+    await until(async () => (stat = await readFile(`/proc/${pid}/stat`, "latin1")).includes("(x) S 1 (y)"), "the child to exec");
     expect(stat).toContain("(x) S 1 (y)");
     const start = processStartTime(pid);
     expect(start).toMatch(/^\d+$/);
@@ -323,8 +342,9 @@ describe("processStartTime", () => {
     const out = await new Promise<string>((resolve) => sh.stdout?.once("data", (d: Buffer) => resolve(d.toString())));
     const pid = Number(out.trim());
     stray.push(pid);
-    await sleepMs(200);
-    const stat = await readFile(`/proc/${pid}/stat`, "latin1");
+    const state = (text: string): string => text.slice(text.lastIndexOf(")") + 2, text.lastIndexOf(")") + 3);
+    let stat = "";
+    await until(async () => state((stat = await readFile(`/proc/${pid}/stat`, "latin1"))) === "Z", "the child to become a zombie");
     expect(stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3)).toBe("Z");
     expect(processStartTime(pid)).toBeNull();
   });
