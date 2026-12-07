@@ -387,3 +387,5 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-06 | Board archive and restore: `archived`/`restored` events, `board.archive`/`board.restore`, CLI and app |
 | 2026-12-06 | App: select several boards with Ctrl/Shift+click and archive or restore them together |
 | 2026-12-06 | App: fixed-height panels with their own scrolling; feed and diary follow the newest line |
+| 2026-12-06 | App diary: live token totals; Claude Code cost marked pending until the run ends |
+| 2026-12-07 | App member cards: "Now" box from the trace tail (`trace.events` after the last seq read) |

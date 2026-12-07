@@ -171,6 +171,8 @@ npm run e2e                                    # the window tests itself against
 
 In the board list, **Archive** (top bar) puts the open board away; Ctrl+click picks several boards
 and Shift+click a range, then the bar above the list archives or restores them all. Esc clears.
+Each member card has a **Now** box: what the agent last said, and the tool call it is making while
+it works. The diary shows the whole story; its header counts the cost and tokens as they grow.
 
 ## Local install
 
