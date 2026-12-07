@@ -567,10 +567,14 @@ daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     
   group, is stopped by both drivers.
 - `npm run release-check [-- --real] [-- --baselines] [-- --verbose]` (`scripts/release-check.mjs`):
   the typecheck, `npm test`, acceptance and the escape tests, then with `--real` the real-Claude
-  suite and with `--baselines` the three fixed boards. One line per stage (`PASS`, `FAIL` or `NOT
+  suite and with `--baselines` the fixed boards (`trivial`, `real` and `accuracy-easy` must pass;
+  `accuracy` is printed as `MEASURED`, since Haiku is meant to fail it about one run in three). One line per stage (`PASS`, `FAIL` or `NOT
   RUN`) and a last line `release check: PASS` or `FAIL`; a stage that is switched off is printed
   as not run and the last line counts it. A stage also fails when it leaves an orphaned process
-  (the same oracle). The real-Claude suite itself now fails, instead of skipping every case and
+  (the same oracle). The check moves itself into a cgroup of its own (`systemd-run --user
+  --scope`) where that works, so a program of yours that shares the terminal's cgroup and goes to
+  the background meanwhile is not blamed; where it does not work, the check says so. `npm test` run
+  on its own has no such cgroup, and its stray check can blame such a program. The real-Claude suite itself now fails, instead of skipping every case and
   passing, when it is started without `DAEMON_REAL_CLAUDE=1` (`test/setup/real-enabled.ts`).
 - `DAEMON_REAL_CLAUDE=1 npx vitest run --config vitest.real.config.ts`: the Claude Code driver
   against the real `claude` CLI (haiku, a few cents): a background server, a long background

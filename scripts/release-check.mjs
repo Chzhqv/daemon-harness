@@ -5,12 +5,14 @@
  *   node scripts/release-check.mjs [--real] [--baselines] [--verbose]      (npm run release-check -- ...)
  *
  * Always: the typecheck, `npm test`, the acceptance test and the escape tests.
- * `--real` adds the suite against the real `claude` CLI, and `--baselines` the three fixed boards
- * (trivial, real, accuracy) on a scratch daemon on port 7711; both cost a few cents. A stage that is
- * switched off is printed as NOT RUN, never as passed.
+ * `--real` adds the suite against the real `claude` CLI, and `--baselines` the fixed boards on a
+ * scratch daemon on port 7711 (trivial, real and accuracy-easy must pass; accuracy is printed as
+ * MEASURED, since Haiku is meant to fail it about one run in three); both cost a few cents. A
+ * stage that is switched off is printed as NOT RUN, never as passed.
  *
  * A stage fails when its command fails or when it leaves a process behind: an orphaned process of
- * this cgroup born after the check started (test/helpers/oracle.ts). A stage's output is shown only
+ * this cgroup born after the check started (test/helpers/oracle.ts). The check moves itself into a
+ * cgroup of its own with `systemd-run --user --scope` where that works, so nothing else is in it. A stage's output is shown only
  * when it fails, or with `--verbose`.
  */
 import { spawnSync } from "node:child_process";
@@ -31,6 +33,17 @@ if (Number(process.versions.node.split(".")[0]) < 26) {
   process.stderr.write("release-check: needs Node 26: put .tools/node/bin first on PATH\n");
   process.exit(2);
 }
+// A cgroup of its own, where systemd gives one: then every process in it was started by this check,
+// and a program of yours that happens to share the terminal's cgroup is never blamed.
+if (process.env["DAEMON_RELEASE_CHECK_SCOPE"] === undefined && process.platform === "linux") {
+  const env = { ...process.env, DAEMON_RELEASE_CHECK_SCOPE: "own" };
+  const can = spawnSync("systemd-run", ["--user", "--scope", "--quiet", "--collect", "true"], { stdio: "ignore" }).status === 0;
+  if (can) {
+    const r = spawnSync("systemd-run", ["--user", "--scope", "--quiet", "--collect", process.execPath, fileURLToPath(import.meta.url), ...process.argv.slice(2)], { cwd: REPO, env, stdio: "inherit" });
+    process.exit(r.status ?? 1);
+  }
+  process.env["DAEMON_RELEASE_CHECK_SCOPE"] = "shared";
+}
 const { cgroupOf, proc, strays } = await import("../test/helpers/oracle.ts");
 const self = proc(process.pid);
 const canSeeStrays = self !== null && cgroupOf("self") !== null;
@@ -50,18 +63,24 @@ async function newStrays() {
   return left;
 }
 
-const line = (name, verdict, note) => process.stdout.write(`${name.padEnd(18)} ${verdict.padEnd(8)}${note === undefined ? "" : ` ${note}`}\n`);
+const line = (name, verdict, note) => process.stdout.write(`${name.padEnd(22)} ${verdict.padEnd(8)}${note === undefined ? "" : ` ${note}`}\n`);
 let failed = 0;
 let notRun = 0;
 
-async function stage(name, command, argv, env = {}) {
+/** `gate: false`: the stage is a measurement; its command's failure is printed and does not fail the check. */
+async function stage(name, command, argv, env = {}, gate = true) {
   const at = Date.now();
   const r = spawnSync(command, argv, { cwd: REPO, env: { ...process.env, ...env }, encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
   const left = await newStrays();
   const seconds = `${((Date.now() - at) / 1000).toFixed(0)} s`;
   const output = `${r.stdout ?? ""}${r.stderr ?? ""}`;
-  const ok = r.status === 0 && left.length === 0;
+  const ok = (r.status === 0 || !gate) && left.length === 0;
   if (!ok) failed += 1;
+  if (!gate && ok) {
+    const check = /^task check: (.*)$/m.exec(output)?.[1] ?? "no result";
+    line(name, "MEASURED", `${seconds}, ${check.slice(0, 160)} (not a gate: Haiku passes this task about two runs in three)`);
+    return ok;
+  }
   line(name, ok ? "PASS" : "FAIL", r.status !== 0 ? `${seconds}, exit ${r.status ?? r.signal ?? "none"}` : left.length > 0 ? `${seconds}, left ${left.length} process(es) running` : seconds);
   if (!ok || args.has("--verbose")) process.stdout.write(`${output.trimEnd()}\n`);
   for (const p of left) process.stdout.write(`  left running: ${p.pid}: ${p.cmd}\n`);
@@ -74,6 +93,7 @@ function off(name, how) {
 }
 
 if (!canSeeStrays) process.stdout.write("release-check: cannot see leftover processes here (needs Linux with cgroup v2)\n");
+else if (process.env["DAEMON_RELEASE_CHECK_SCOPE"] !== "own") process.stdout.write("release-check: no cgroup of its own (systemd-run --user --scope is not available): a program of yours in the same cgroup that goes to the background meanwhile may be reported as left running\n");
 await stage("typecheck", "npm", ["run", "-s", "typecheck"]);
 await stage("unit tests", "npm", ["test"]);
 await stage("acceptance", "npm", ["run", "test:acceptance"]);
@@ -81,9 +101,11 @@ await stage("escape tests", "npm", ["run", "test:escape"]);
 if (args.has("--real")) await stage("real Claude", "npx", ["vitest", "run", "--config", "vitest.real.config.ts"], { DAEMON_REAL_CLAUDE: "1" });
 else off("real Claude", "switched off: these tests did not run and are not counted as passed (add --real)");
 if (args.has("--baselines")) {
-  for (const task of ["trivial", "real", "accuracy"]) {
+  // `accuracy-easy` passes every time on a sound harness, so it is a gate; `accuracy` is tuned to
+  // fail about one run in three on Haiku, so here it is only measured.
+  for (const task of ["trivial", "real", "accuracy-easy", "accuracy"]) {
     const home = mkdtempSync(join(tmpdir(), "daemon-release-"));
-    await stage(`baseline ${task}`, process.execPath, ["scripts/baseline.mjs", task, "--home", home, "--out", join(home, "ledger.json")]);
+    await stage(`baseline ${task}`, process.execPath, ["scripts/baseline.mjs", task, "--home", home, "--out", join(home, "ledger.json")], {}, task !== "accuracy");
     rmSync(home, { recursive: true, force: true });
   }
 } else off("baselines", "switched off: no board ran (add --baselines)");
