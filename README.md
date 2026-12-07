@@ -121,25 +121,32 @@ lead = false      # worker = false for workers
   Claude Code plugin the daemon writes for it, which gives it the board tools as its own tools
   (`board_post` and so on), takes away Claude Code's own subagent, messaging and scheduling tools,
   and sends each board call to the daemon over a local socket with a token for that run.
-- A worker gets a short tool list and only the project's settings (its `CLAUDE.md`, skills and
-  hooks), not your own plugins and hooks; the lead keeps your full Claude Code setup. Change it per
-  role:
+- The lead and workers get the same short tool list (Read, Edit, Write, NotebookEdit, Glob, Grep,
+  LSP, WebFetch, WebSearch, Skill, REPL, Bash, TaskStop, GetTask, as far as the session has them,
+  plus their board tools) and a lean session: only the project's settings, so the project's
+  `CLAUDE.md`, skills and hooks stay and the Skill tool works. What a member loses with the lean
+  session is everything from your own Claude Code setup: your plugins and their skills, your own
+  skills and slash commands, your session-start hooks and your `~/.claude/CLAUDE.md`. Turn either
+  back per role:
 
   ```toml
   [drivers.claude]
-  code_mode = true                    # default: tools are called from scripts (fewer model calls)
+  code_mode = true                    # default: tools are called from scripts
 
-  [drivers.claude.strict_tools]       # only the file, search, web, skill and shell tools, plus the board's
+  [drivers.claude.strict_tools]       # the short tool list
+  lead = false                        # default true: the lead gets every Claude Code tool but the team tools
   worker = true                       # default
-  lead = false                        # default
 
   [drivers.claude.lean_session]       # only the project's settings, none of yours
+  lead = false                        # default true: the lead gets your own plugins, skills and hooks back
   worker = true                       # default
-  lead = false                        # default
   ```
 
-  `AGENTS.md` reaches a Claude Code member only if the project's `CLAUDE.md` points at it: Claude
-  Code does not read it by itself.
+- `AGENTS.md` reaches every Claude Code member: the daemon sends the project's `AGENTS.md` files
+  (from the project root down to the member's folder, each cut at 20,000 bytes) in the member's
+  first message, and again only when they change. `CLAUDE.md` is left to Claude Code, which reads
+  it itself; an `AGENTS.md` that a `CLAUDE.md` imports with `@AGENTS.md`, or is a link to, is not
+  sent a second time.
 - A server or background command a member leaves running is stopped about 10 s after its run's
   final reply, and at once when you stop the run. That includes one it detached with
   `setsid nohup ... &`. Start servers you want to keep in your own terminal. Linux and macOS.
@@ -218,7 +225,7 @@ Always put the pinned Node first: `export PATH=$PWD/.tools/node/bin:$PATH` (Node
 | `npm run test:acceptance` | builds, then runs the acceptance tests               |
 | `DAEMON_REAL_CLAUDE=1 npx vitest run --config vitest.real.config.ts` | the Claude Code driver against the real `claude` (costs a few cents) |
 | `npm run build`           | builds `dist/`; the binary is `dist/cli/main.js` |
-| `node scripts/baseline.mjs trivial\|real` | runs one fixed board on a scratch daemon (its own home, port 7711) and prints its ledger; compare before and after a change (a few cents) |
+| `node scripts/baseline.mjs trivial\|real\|accuracy` | runs one fixed board on a scratch daemon (its own home, port 7711) and prints its ledger (`accuracy`: also which of three planted bugs were fixed, checked by hidden tests); compare before and after a change (a few cents) |
 
 ### Desktop app
 

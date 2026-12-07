@@ -321,8 +321,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
       call, spawn or command is refused.
     - Per role (`[drivers.claude]`, `claudeRoleSwitch`): `strict_tools` (the short list) and
       `lean_session` (`--setting-sources project`: the project's settings, skills and `CLAUDE.md`,
-      none of the user's own plugins, skills or hooks) are on for a worker and off for the lead
-      unless set; `code_mode` (default true) passes `--settings
+      none of the user's own plugins, skills, slash commands or hooks) are on for the lead and for
+      workers unless set, so both get the same tools; `code_mode` (default true) passes `--settings
       {"env":{"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE":"1"}}` (the process environment is ignored under
       `--print`).
     - Environment (`memberBaseEnv`): the daemon's own, less the session markers and tokens of
@@ -336,6 +336,16 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
       lead told its workers to report in `#main`); then how to call them, and the shell rules. Members with the same tools share it word for word.
       Who the member is (`memberIdentity`: handle, board, folder, owner) goes at the top of the
       first message of a new session, and is not sent again on resume.
+    - `AGENTS.md`: Claude Code reads `CLAUDE.md` itself and never `AGENTS.md`, so the member's
+      `instructions` context (`instructionsText(place, "claude")`) holds only the `AGENTS.md`
+      files from the project root down to its cwd, each cut at `FILE_CAP_BYTES` like the daemon
+      driver's. It is sent like any standing context: in the first message, then only when its
+      text changes. An `AGENTS.md` that Claude Code already gets is left out
+      (`claudeOwnInstructions`): one that a `CLAUDE.md`, `.claude/CLAUDE.md` or `CLAUDE.local.md`
+      on that path imports with `@path` (followed five levels deep, not inside code), or that such
+      a file is a link to.
+    - The plugin's `daemon:files` line says, when the session has no Grep or Glob, to search with
+      `rg` (or `grep -rn`) and `find` through Bash.
     - Under Code Mode a model call that only runs a script has no line in the stream. The result's
       exact usage is compared with what the lines showed, and the rest is recorded as one more
       `assistant_message` with only usage, so the ledger's tokens are whole. Its `calls` and
@@ -582,3 +592,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-07 | `[drivers.claude]` `lead_model`, `effort`, `worker_effort` (passed as `--effort`) and `deny_daemon_files` per role; the Bash deny rules name only this daemon's resolved folders; `board.create` returns the lead's and the default worker's model and effort, printed by `daemon board new` |
 | 2026-12-07 | The member API: HTTP and JSON on `<stateDir>/member.sock` (0600), the run token in `X-Daemon-Member-Token`; `GET /v1/me`, `POST /v1/tools/<name>` |
 | 2026-12-07 | Claude Code members run with the member plugin: board tools written into a per-member plugin and sent to the member socket, team tools removed, subagents denied, Code Mode, a scrubbed environment, identity in the first message; `strict_tools`, `lean_session` per role and `code_mode`; unseen model calls counted from the result. Removed: the member MCP server (`daemon member-mcp`, `daemon-mcp`), the per-run MCP config, `member.tools`, the `daemon-board` wrapper |
+| 2026-12-07 | Claude Code members: the same strict tool list and lean session for the lead and workers by default; the daemon sends them the `AGENTS.md` files Claude Code does not read itself; a prompt line against waiting inside a run (a lead slept in a script until its workers reported); `node scripts/baseline.mjs accuracy`, a 48-file library with three planted bugs checked by hidden tests |

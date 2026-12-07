@@ -20,7 +20,7 @@ Always put the pinned Node first: `export PATH=$PWD/.tools/node/bin:$PATH` (Node
 | `npm run test:acceptance` | Builds, then checks that a real daemon survives `kill -9` |
 | `DAEMON_REAL_CLAUDE=1 npx vitest run --config vitest.real.config.ts` | The Claude Code driver against the real `claude` CLI (costs a few cents); run it after changing `src/board/drivers/claude.ts`, `src/board/drivers/claude-plugin.ts` or `src/agent/tools/processes.ts` |
 | `npm run build` | Builds `dist/`; the `daemon` command runs `dist/cli/main.js` |
-| `node scripts/baseline.mjs trivial\|real` | Runs one fixed board (a lead, two workers) on a scratch daemon and prints its ledger and, per member, its runs, failed tool calls and test-suite runs (a few cents); run it three times before and after a change that should save tokens and compare medians and the fixed counts |
+| `node scripts/baseline.mjs trivial\|real\|accuracy` | Runs one fixed board (a lead, two workers) on a scratch daemon and prints its ledger and, per member, its runs, failed tool calls and test-suite runs (a few cents); run `trivial` and `real` three times before and after a change that should save tokens and compare medians and the fixed counts. `accuracy` has three planted bugs and an objective check (hidden tests, no test file edited, nothing unrelated changed): run it three times with `--model haiku` and three with `--model sonnet`; a change that lowers it is not kept, whatever it saves |
 | `cd app && npx tsc --noEmit` | Typechecks the desktop app (its tests run with `npm test`) |
 | `cd app/src-tauri && cargo test` | Tests the app's Rust side |
 | `cd app && npm run e2e` | The app's window tests itself against a running daemon (one model call) |
