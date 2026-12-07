@@ -65,6 +65,21 @@ http = "127.0.0.1:7700"
     expect(loadConfig(paths).serverHttp).toBeUndefined();
   });
 
+  it("reads [drivers.claude], and refuses an unknown permission mode", async () => {
+    await writeConfig(`
+[drivers.claude]
+command = "/opt/claude"
+permission_mode = "bypassPermissions"
+allowed_tools = ["Bash"]
+`);
+    expect(loadConfig(paths).claude).toEqual({ command: "/opt/claude", permissionMode: "bypassPermissions", allowedTools: ["Bash"] });
+    await writeConfig(`
+[drivers.claude]
+permission_mode = "yolo"
+`);
+    expect(() => loadConfig(paths)).toThrow(/drivers.claude.permission_mode is not valid/);
+  });
+
   it("returns an empty config for an empty file", async () => {
     await writeConfig("");
     const config = loadConfig(paths);

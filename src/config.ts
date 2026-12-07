@@ -26,7 +26,26 @@ export interface Config {
   providers: Map<string, ProviderConfig>;
   /** `[server] http`: "host:port" for the HTTP/WebSocket door; unset: the socket only. */
   serverHttp?: string;
+  /** `[drivers.claude]`: how Claude Code members are run. */
+  claude?: ClaudeDriverConfig;
 }
+
+export interface ClaudeDriverConfig {
+  /** The program; default "claude". */
+  command?: string;
+  /** Passed as --permission-mode; default "acceptEdits". */
+  permissionMode?: string;
+  /** Passed as --allowedTools; default CLAUDE_DEFAULT_ALLOWED_TOOLS. */
+  allowedTools?: string[];
+}
+
+/**
+ * What a Claude Code member may do without asking, by default: read and edit files, and run its
+ * board command. Any other shell command is refused unless the config allows it (for example
+ * `allowed_tools = ["Bash"]`, or `permission_mode = "bypassPermissions"`).
+ */
+export const CLAUDE_DEFAULT_ALLOWED_TOOLS: readonly string[] = ["Read", "Edit", "Write", "Glob", "Grep", "Bash(daemon-board:*)"];
+export const CLAUDE_PERMISSION_MODES = ["default", "acceptEdits", "plan", "bypassPermissions"] as const;
 
 export interface ResolvedModel {
   id: string;
@@ -71,6 +90,17 @@ const FileSchema = z.object({
   tiers: z.record(z.string().min(1), z.number().int().min(0)).optional(),
   providers: z.record(z.string(), ProviderSchema).optional(),
   server: z.object({ http: z.string().min(1).optional() }).optional(),
+  drivers: z
+    .object({
+      claude: z
+        .object({
+          command: z.string().min(1).optional(),
+          permission_mode: z.enum(CLAUDE_PERMISSION_MODES).optional(),
+          allowed_tools: z.array(z.string().min(1)).optional(),
+        })
+        .optional(),
+    })
+    .optional(),
 });
 
 function emptyConfig(): Config {
@@ -114,6 +144,14 @@ export function loadConfig(paths: StatePaths): Config {
   if (result.data.default_model !== undefined) config.defaultModel = result.data.default_model;
   if (result.data.fallback_model !== undefined) config.fallbackModel = result.data.fallback_model;
   if (result.data.server?.http !== undefined) config.serverHttp = result.data.server.http;
+  const claude = result.data.drivers?.claude;
+  if (claude !== undefined) {
+    config.claude = {
+      ...(claude.command !== undefined ? { command: claude.command } : {}),
+      ...(claude.permission_mode !== undefined ? { permissionMode: claude.permission_mode } : {}),
+      ...(claude.allowed_tools !== undefined ? { allowedTools: claude.allowed_tools } : {}),
+    };
+  }
   for (const [id, effort] of Object.entries(result.data.model_effort ?? {})) config.modelEffort?.set(id, effort);
   for (const [pattern, tier] of Object.entries(result.data.tiers ?? {})) config.tiers?.set(pattern.toLowerCase(), tier);
   for (const [id, provider] of Object.entries(result.data.providers ?? {})) {
