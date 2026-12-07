@@ -77,6 +77,8 @@ export interface RunOptions {
   cwd: string;
   home: string;
   processGroupsDir: string;
+  /** Extra environment for the run's shell commands. */
+  env?: Readonly<Record<string, string>>;
   signal: AbortSignal;
   /** Text and thinking deltas, for subscribers; never awaited. */
   onDelta: (delta: Delta) => void;
@@ -138,7 +140,7 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
 async function step(o: RunOptions): Promise<RunResult> {
   const { log, signal } = o;
   const tools = o.tools ?? NATIVE_TOOLS;
-  const ctx: ShellContext = { cwd: o.cwd, home: o.home, signal, processGroupsDir: o.processGroupsDir };
+  const ctx: ShellContext = { cwd: o.cwd, home: o.home, signal, processGroupsDir: o.processGroupsDir, ...(o.env !== undefined ? { env: o.env } : {}) };
   const delays = o.retryDelaysMs ?? RETRY_DELAYS_MS;
   /** The model in use: the member's, until a failure moves the rest of the run to its fallback. */
   let model = o.model;

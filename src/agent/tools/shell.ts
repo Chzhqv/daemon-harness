@@ -6,6 +6,8 @@ import { capResult, resolvePath, ToolError, type ToolContext } from "./common.js
 
 export interface ShellContext extends ToolContext {
   processGroupsDir: string;
+  /** Added to the daemon's environment for shell commands (e.g. DAEMON_URL and DAEMON_TOKEN). */
+  env?: Readonly<Record<string, string>>;
 }
 
 export interface ShellOutcome {
@@ -124,7 +126,7 @@ export async function shellTool(ctx: ShellContext, args: unknown): Promise<Shell
         cwd,
         detached: true,
         stdio: ["ignore", "pipe", "pipe"],
-        env: process.env,
+        env: ctx.env === undefined ? process.env : { ...process.env, ...ctx.env },
       });
     } catch (err) {
       rejectOutcome(new ToolError("ESPAWN", `cannot start the command: ${errMessage(err)}`));
