@@ -50,7 +50,7 @@ Rules everything else follows:
 |             | `provider.ts`                                                    | Streaming OpenAI-compatible Chat Completions client (no SDK)                                        |
 |             | `context.ts`                                                     | Rebuilds the model's messages from the log; fixed prompt texts                                      |
 |             | `project.ts`                                                     | Reads project context: environment, `AGENTS.md`, skills, memory, `@refs`                        |
-|             | `tools/`                                                         | Native tools: `read`, `write`, `edit`, `shell`                                              |
+|             | `tools/`                                                         | Native tools: `read`, `write`, `edit`, `shell`; `js.ts`: the `js` script tool |
 | `proto/`  | `board.ts`, `events.ts`, `rpc.ts`, `ids.ts`                | Zod schemas: board, trace and thread events; RPC methods and errors                                 |
 | `rpc/`    | `server.ts`, `client.ts`, `framing.ts`, `unix.ts`          | JSON-RPC 2.0, newline-framed, over a 0600 Unix socket                                               |
 | `store/`  | `event-log.ts`, `thread-dir.ts`                                | Milestone-1 thread logs (fdatasynced JSONL)                                                         |
@@ -144,7 +144,20 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   - **lead** (`orchestrator`), one per board by default, in `#main` with the human
   - **workers** (`worker`), each with an `owner`
 - **Tools of every member:** `board_post`, `board_read`, `board_sql`, `member_spawn`,
-  `member_retire`, `skill`, plus `read`, `write`, `edit` and `shell`.
+  `member_retire`, `skill`, plus `read`, `write`, `edit`, `shell` and `js`.
+- **`js`** (`agent/tools/js.ts`): the model writes one short async script that calls its other tools
+  (`await tools.read({...})`), with loops and filtering in between. One model call can then do many
+  tool calls.
+  - The script runs in a fresh QuickJS runtime (`quickjs-emscripten`, WebAssembly) **in a worker
+    thread**. A script that loops forever blocks only its own thread, never the daemon.
+  - The script has no Node, `require`, `fetch` or `process`: only the member's own tools, and
+    `console.log`. A tool error becomes a throw the script can catch.
+  - `member_spawn` and `member_retire` are left out, so starting and stopping workers is always a
+    visible step.
+  - Limits: 64 MiB memory, 1 MiB stack, 60 s by default (`timeoutMs`, at most 600 s). Stopping the
+    run stops the script and every tool call it started.
+  - The trace gets one `tool_result`: the return value, the console output, and the list of inner
+    calls.
 - **`board_sql`** (`sql.ts`): one read-only SELECT over the member's own board.
   - It runs in a worker thread with its own `readOnly` connection. The connection is stopped after
     5 s (`SQL_TIMEOUT_MS`), so a runaway query never blocks the daemon.
@@ -252,3 +265,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-06 | Phase B, context: environment, instructions, skills and the `skill` tool, memory, `@refs`, compaction |
 | 2026-12-06 | Phase C, mid-run inbox: posts reach a working member between model calls (`inbox` rows); retire waits up to 30 s for a run to finish |
 | 2026-12-06 | Phase D, `board_sql`: read-only, board-scoped SQL for every member, in a worker thread with a 5 s limit |
+| 2026-12-06 | Phase E, `js` tool: scripts that call the member's tools, in QuickJS on a worker thread |
