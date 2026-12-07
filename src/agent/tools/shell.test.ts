@@ -219,8 +219,17 @@ describe("shellTool process-group record", () => {
 
   it("is created with mode 0700", async () => {
     const { stat } = await import("node:fs/promises");
-    await run("true");
+    // A command that outlives the look: one that has already exited when the tool looks for it
+    // (`true`, on a busy machine) gets no record and no folder, and has nothing to be stopped.
+    const p = run("sleep 30");
+    const end = Date.now() + 10_000; // bounds a hang only
+    while ((await readdir(ctx.processGroupsDir).catch(() => [])).length === 0) {
+      if (Date.now() > end) throw new Error("no process-group record appeared");
+      await sleepMs(5);
+    }
     expect((await stat(ctx.processGroupsDir)).mode & 0o777).toBe(0o700);
+    abort.abort();
+    await p;
   });
 });
 
