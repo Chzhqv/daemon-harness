@@ -362,15 +362,20 @@ describe("a Claude Code member", () => {
 
   it("gives a leftover its grace after SIGTERM, and SIGKILLs one that ignores it", async () => {
     const marker = join(root, "said-bye");
+    const ready = join(root, "polite.ready");
     const stubborn = join(root, "stubborn.pid");
+    // The run ends only once each command has set its trap: one that is signalled before that dies
+    // at once, without its grace and without its file. The count only bounds a hang.
+    const waitFor = (file: string): string => `i=0; until [ -e '${file}' ] || [ $i -ge 400 ]; do sleep 0.02; i=$((i+1)); done`;
     await script({
       w1: [
         [
-          { background: `trap 'sleep 1; echo bye > "${marker}"; exit 0' TERM; while :; do sleep 0.1; done` },
+          { background: `trap 'sleep 1; echo bye > "${marker}"; exit 0' TERM; : > '${ready}'; while :; do sleep 0.1; done` },
+          { bash: waitFor(ready) },
           { text: "polite" },
         ],
       ],
-      w2: [[{ background: `trap '' TERM; echo $$ > '${stubborn}'; while :; do sleep 0.1; done` }, { text: "stubborn" }]],
+      w2: [[{ background: `trap '' TERM; echo $$ > '${stubborn}'; while :; do sleep 0.1; done` }, { bash: waitFor(stubborn) }, { text: "stubborn" }]],
     });
     b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
     b.addMember({ handle: "w2", permission: "worker", driver: "claude" });
