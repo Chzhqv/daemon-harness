@@ -58,6 +58,12 @@ export interface ClaudeDriverConfig {
   effort?: ClaudeEffort;
   /** `worker_effort`: the same for a Claude Code worker. */
   workerEffort?: ClaudeEffort;
+  /** `[drivers.claude.strict_tools]`: whether a lead, and a worker, keep only the short tool list. Unset: a worker yes, a lead no. */
+  strictTools?: { lead?: boolean; worker?: boolean };
+  /** `[drivers.claude.lean_session]`: whether a lead, and a worker, run without the user's own settings, plugins, skills and hooks (`--setting-sources project`). Unset: a worker yes, a lead no. */
+  leanSession?: { lead?: boolean; worker?: boolean };
+  /** `code_mode`: whether members run with Claude Code's Code Mode (tools called from scripts). Default on. */
+  codeMode?: boolean;
   /** `[drivers.claude.deny_daemon_files]`: whether a lead, and a worker, get the deny rules for the daemon's own files. Both on unless set. */
   denyDaemonFiles?: { lead?: boolean; worker?: boolean };
   /** How long Claude Code may stay up after its result; the driver's default when unset. Not in the file: tests set it. */
@@ -179,11 +185,23 @@ const FileSchema = z.object({
           effort: z.enum(["low", "medium", "high", "xhigh", "max"]).optional(),
           worker_effort: z.enum(["low", "medium", "high", "xhigh", "max"]).optional(),
           deny_daemon_files: z.object({ lead: z.boolean().optional(), worker: z.boolean().optional() }).optional(),
+          strict_tools: z.object({ lead: z.boolean().optional(), worker: z.boolean().optional() }).optional(),
+          lean_session: z.object({ lead: z.boolean().optional(), worker: z.boolean().optional() }).optional(),
+          code_mode: z.boolean().optional(),
         })
         .optional(),
     })
     .optional(),
 });
+
+function perRole(t: { lead?: boolean | undefined; worker?: boolean | undefined }): { lead?: boolean; worker?: boolean } {
+  return { ...(t.lead !== undefined ? { lead: t.lead } : {}), ...(t.worker !== undefined ? { worker: t.worker } : {}) };
+}
+
+/** A per-role switch of `[drivers.claude]`: what is set, else on for a worker and off for a lead. */
+export function claudeRoleSwitch(t: { lead?: boolean; worker?: boolean } | undefined, role: "lead" | "worker"): boolean {
+  return t?.[role] ?? role === "worker";
+}
 
 function emptyConfig(): Config {
   return { providers: new Map(), modelEffort: new Map(), tiers: new Map() };
@@ -240,14 +258,10 @@ export function loadConfig(paths: StatePaths): Config {
       ...(claude.lead_model !== undefined ? { leadModel: claude.lead_model } : {}),
       ...(claude.effort !== undefined ? { effort: claude.effort } : {}),
       ...(claude.worker_effort !== undefined ? { workerEffort: claude.worker_effort } : {}),
-      ...(claude.deny_daemon_files !== undefined
-        ? {
-            denyDaemonFiles: {
-              ...(claude.deny_daemon_files.lead !== undefined ? { lead: claude.deny_daemon_files.lead } : {}),
-              ...(claude.deny_daemon_files.worker !== undefined ? { worker: claude.deny_daemon_files.worker } : {}),
-            },
-          }
-        : {}),
+      ...(claude.deny_daemon_files !== undefined ? { denyDaemonFiles: perRole(claude.deny_daemon_files) } : {}),
+      ...(claude.strict_tools !== undefined ? { strictTools: perRole(claude.strict_tools) } : {}),
+      ...(claude.lean_session !== undefined ? { leanSession: perRole(claude.lean_session) } : {}),
+      ...(claude.code_mode !== undefined ? { codeMode: claude.code_mode } : {}),
     };
   }
   for (const [id, effort] of Object.entries(result.data.model_effort ?? {})) config.modelEffort?.set(id, effort);

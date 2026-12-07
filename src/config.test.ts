@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { claudeAllowedTools, ConfigError, loadConfig, resolveModel, type Config, claudeDeniedTools } from "./config.js";
+import { claudeAllowedTools, ConfigError, loadConfig, resolveModel, type Config, claudeDeniedTools, claudeRoleSwitch } from "./config.js";
 import { statePaths, type StatePaths } from "./paths.js";
 
 let dirs: string[] = [];
@@ -155,6 +155,24 @@ lead = false
 effort = "minimal"
 `);
     expect(() => loadConfig(paths)).toThrow(/drivers.claude.effort is not valid/);
+  });
+
+  it("reads the per-role session switches and code_mode; a worker is strict and lean unless set, a lead is not", async () => {
+    await writeConfig(`
+[drivers.claude]
+code_mode = false
+
+[drivers.claude.strict_tools]
+lead = true
+
+[drivers.claude.lean_session]
+worker = false
+`);
+    const c = loadConfig(paths).claude!;
+    expect(c).toEqual({ codeMode: false, strictTools: { lead: true }, leanSession: { worker: false } });
+    expect([claudeRoleSwitch(c.strictTools, "lead"), claudeRoleSwitch(c.strictTools, "worker")]).toEqual([true, true]);
+    expect([claudeRoleSwitch(c.leanSession, "lead"), claudeRoleSwitch(c.leanSession, "worker")]).toEqual([false, false]);
+    expect([claudeRoleSwitch(undefined, "lead"), claudeRoleSwitch(undefined, "worker")]).toEqual([false, true]);
   });
 
   it("reads default_driver, and refuses an unknown one", async () => {
