@@ -262,6 +262,11 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   - A member being retired gets no new posts.
 - **Wake guard:** 10 worker posts in a row in one thread, each waking someone, with no word from a
   human or lead, produce a system post that wakes the lead.
+- **Archive:** `board.archive` appends an `archived {by}` board event, then stops the board's runs
+  (they settle `interrupted`, so the cursor stays). While archived, `schedule` wakes nobody and
+  `post` and `addMember` are refused. `board.restore` appends `restored {by}` and schedules again, so
+  interrupted members resume. Nothing is deleted; `BoardInfo.archived` comes from the fold, so it
+  survives a restart. `daemon board list` hides archived boards unless `--all`.
 - **Health:** a run that ends in `error` produces a `[health]` system post waking the owner (or the
   human, for a lead).
 
@@ -306,7 +311,7 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
 | ------- | ----------------------------------------------------------------------------------------------------------------------------- |
 | Daemon  | `initialize`, `daemon.status`, `daemon.shutdown`                                                                        |
 | Threads | `thread.create`, `thread.get`, `thread.events`, `thread.subscribe`, `thread.unsubscribe`                            |
-| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.events`, `board.subscribe`, `board.unsubscribe` |
+| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore` |
 | Members | `member.add`, `member.retire`, `member.tool` (member token only)                                                          |
 | Traces  | `trace.events`, `trace.subscribe`                                                                                         |
 
@@ -379,3 +384,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-06 | App folder picker (`list_dirs`), `npm start` launcher |
 | 2026-12-06 | `default_driver` in the config: the driver of members added without one |
 | 2026-12-06 | Desktop control, step 1: `desktop_*` tools for Claude Code workers, `[desktop]` config, the one-holder lock |
+| 2026-12-06 | Board archive and restore: `archived`/`restored` events, `board.archive`/`board.restore`, CLI and app |

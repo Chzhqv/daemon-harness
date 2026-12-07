@@ -36,7 +36,7 @@ talk to the lead, watch agents work, and read any member's diary, without a term
 
 | Screen | Shows | Daemon methods it uses |
 |---|---|---|
-| Board list (**built**) | Every board: id, title, how many members are working; the open board's folder in the top bar | `board.list` (every 2 s) |
+| Board list (**built**) | Every board: id, title, how many members are working; the open board's folder in the top bar. Archived boards fold under "Archived (n)"; the top bar has Archive (with an are-you-sure step) or, for an archived board, Restore, and its composer is locked | `board.list` (every 2 s), `board.archive`, `board.restore` |
 | New board (**built**) | Folder (typed, or **Browse…**), title (filled from the folder name), lead driver (Default driver, daemon, Claude Code or no lead; "Default driver" follows `default_driver` in the config), model, first message to the lead | `board.create` (`driver`) |
 | Folder picker (**built**) | Walk your folders inside the app: click a folder to go in, **↑ Up**, **⌂ Home** or a breadcrumb to go back, type to filter (Enter opens the only match), show hidden folders on request. Git projects carry a **git** mark. **Choose this folder** fills in the path | the app's own `list_dirs` (Rust), not the daemon |
 | Board view: threads sidebar (**built**) | `#main`, `#general`, topic threads | `board.get` |
@@ -67,3 +67,4 @@ talk to the lead, watch agents work, and read any member's diary, without a term
 | 2026-12-06 | Folder picker in New board (**Browse…**), walked by the self-test (9 of 9 pass); `npm start` / `daemon-app` opens the app and starts the daemon if needed |
 | 2026-12-06 | Driver menus (New board, Add a worker) gain "Default driver", which follows `default_driver` |
 | 2026-12-06 | Members panel: "may use the desktop" switch and a "desktop" badge |
+| 2026-12-06 | Archive / Restore in the top bar; archived boards fold away in the list; self-test step 10 |

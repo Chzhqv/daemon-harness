@@ -66,6 +66,9 @@ daemon board show b1                                 # threads, members, latest 
 daemon trace b1 lead                                 # what the lead did, call by call
 daemon member add b1 w2 --worktree                    # a worker in its own git checkout and branch
 daemon member retire b1 w1
+daemon board archive b1                              # stop its agents and hide it (nothing is deleted)
+daemon board list --all                              # archived boards too
+daemon board restore b1                              # back, and interrupted runs pick up again
 ```
 
 ### Claude Code members
