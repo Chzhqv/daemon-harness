@@ -46,6 +46,10 @@ export function renderBoardEvent(raw: Raw, slugs: Map<number, string>): string {
     }
     case "member_retired":
       return `${at} - @${String(e["handle"])} retired by @${String(e["by"])} (${String(e["reason"])})`;
+    case "archived":
+      return `${at} board archived by @${String(e["by"])}`;
+    case "restored":
+      return `${at} board restored by @${String(e["by"])}`;
     case "posted": {
       const wake = (e["wake"] as string[] | undefined) ?? [];
       const to = wake.length > 0 ? ` -> ${wake.map((h) => `@${h}`).join(" ")}` : "";
@@ -117,16 +121,29 @@ export async function boardNew(
   });
 }
 
-export async function boardList(paths: StatePaths, opts: { json: boolean }, output: Output): Promise<number> {
+export async function boardList(paths: StatePaths, opts: { json: boolean; all?: boolean }, output: Output): Promise<number> {
   return withDaemon(paths, output, 2, async ({ client }) => {
-    const { boards } = await client.call("board.list", {});
+    const { boards: every } = await client.call("board.list", {});
+    const boards = opts.all === true ? every : every.filter((b) => !b.archived);
     if (opts.json) {
       output.out(JSON.stringify(boards));
       return 0;
     }
     for (const b of boards) {
-      output.out(`${formatBoardId(b.id)}  ${b.working > 0 ? `${b.working} working` : "idle"}  ${b.title ?? ""}  ${b.cwd}`);
+      const state = b.archived ? "archived" : b.working > 0 ? `${b.working} working` : "idle";
+      output.out(`${formatBoardId(b.id)}  ${state}  ${b.title ?? ""}  ${b.cwd}`);
     }
+    const hidden = every.length - boards.length;
+    if (hidden > 0 && !opts.json) output.out(`(${hidden} archived; --all shows them)`);
+    return 0;
+  });
+}
+
+/** Archives a board (`restore: false`) or brings one back. */
+export async function boardArchive(paths: StatePaths, opts: { board: BoardId; restore: boolean }, output: Output): Promise<number> {
+  return withDaemon(paths, output, 2, async ({ client }) => {
+    const { board } = await client.call(opts.restore ? "board.restore" : "board.archive", { board: opts.board });
+    output.out(`${formatBoardId(board.id)} ${board.archived ? "archived: its runs are stopped and it is hidden from board list" : "restored"}`);
     return 0;
   });
 }

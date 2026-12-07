@@ -12,7 +12,7 @@ import { parseThreadId, type ThreadId } from "../proto/ids.js";
 import { createThread, daemonStatus, daemonStop, describeError, threadShow, type Output } from "./commands.js";
 import { monitor } from "./monitor.js";
 import { parseBoardId, type BoardId } from "../proto/board.js";
-import { boardList, boardNew, boardPost, boardShow, boardWait, followLog, memberAdd, memberRetire, memberTool } from "./board.js";
+import { boardArchive, boardList, boardNew, boardPost, boardShow, boardWait, followLog, memberAdd, memberRetire, memberTool } from "./board.js";
 
 const USAGE = `usage:
   daemon daemon run
@@ -24,7 +24,9 @@ const USAGE = `usage:
 
 boards (a lead and workers that talk through posts):
   daemon board new [--cwd <dir>] [--model <id>] [--driver daemon|claude] [--title <t>] [--no-lead] [--] ["<first message>"]
-  daemon board list [--json]
+  daemon board list [--all] [--json]
+  daemon board archive <board>     (stops its agents and hides it; nothing is deleted)
+  daemon board restore <board>
   daemon board show <board> [--posts <n>] [--json]
   daemon board watch <board> [--after <seq>] [--json] [--no-follow]
   daemon board wait <board> [--timeout <seconds>]
@@ -49,7 +51,8 @@ type Parsed =
   | { kind: "thread-show"; id: ThreadId; json: boolean }
   | { kind: "board-new"; cwd: string; model?: string; title?: string; lead: boolean; text?: string; driver?: "daemon" | "claude" }
   | { kind: "member-tool"; name: string; args: string }
-  | { kind: "board-list"; json: boolean }
+  | { kind: "board-list"; json: boolean; all: boolean }
+  | { kind: "board-archive"; board: BoardId; restore: boolean }
   | { kind: "board-show"; board: BoardId; posts: number; json: boolean }
   | { kind: "board-watch"; board: BoardId; after: number; json: boolean; follow: boolean }
   | { kind: "board-wait"; board: BoardId; timeoutMs: number }
@@ -246,9 +249,22 @@ function parseBoard(rest: readonly string[]): Parsed {
       };
     }
     case "list": {
-      const { flags, positionals } = scanArgs(tail, new Map([["--json", "bool"]]));
+      const { flags, positionals } = scanArgs(
+        tail,
+        new Map<string, FlagKind>([
+          ["--json", "bool"],
+          ["--all", "bool"],
+        ]),
+      );
       expectNoArgs(positionals);
-      return { kind: "board-list", json: flags.has("--json") };
+      return { kind: "board-list", json: flags.has("--json"), all: flags.has("--all") };
+    }
+    case "archive":
+    case "restore": {
+      const { positionals } = scanArgs(tail, new Map());
+      const board = boardArg(positionals[0], `board ${sub}`);
+      expectNoArgs(positionals.slice(1));
+      return { kind: "board-archive", board, restore: sub === "restore" };
     }
     case "show": {
       const { flags, positionals } = scanArgs(
@@ -487,7 +503,9 @@ export async function main(argv: string[], output: Output): Promise<number> {
       return boardNew(paths, opts, output);
     }
     case "board-list":
-      return boardList(paths, { json: parsed.json }, output);
+      return boardList(paths, { json: parsed.json, all: parsed.all }, output);
+    case "board-archive":
+      return boardArchive(paths, { board: parsed.board, restore: parsed.restore }, output);
     case "board-show":
       return boardShow(paths, { board: parsed.board, posts: parsed.posts, json: parsed.json }, output);
     case "board-watch":

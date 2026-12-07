@@ -83,6 +83,7 @@ export const BoardInfoSchema = z.looseObject({
   created_ms: MillisSchema,
   updated_ms: MillisSchema,
   working: CountSchema,
+  archived: z.boolean().default(false),
 });
 
 export const MemberStateSchema = z.looseObject({ state: z.string() });
@@ -145,6 +146,15 @@ function boardMethods() {
         /** A first message from the human in #main, waking the lead. */
         text: z.string().optional(),
       }),
+      result: z.looseObject({ board: BoardInfoSchema }),
+    },
+    /** Puts a board away: its runs stop and nothing runs or is posted until it is restored. */
+    "board.archive": {
+      params: z.looseObject({ board: BoardIdSchema }),
+      result: z.looseObject({ board: BoardInfoSchema }),
+    },
+    "board.restore": {
+      params: z.looseObject({ board: BoardIdSchema }),
       result: z.looseObject({ board: BoardInfoSchema }),
     },
     "board.list": {

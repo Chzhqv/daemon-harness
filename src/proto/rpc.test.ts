@@ -23,6 +23,8 @@ const specMethods = [
   "thread.events",
   "board.create",
   "board.list",
+  "board.archive",
+  "board.restore",
   "board.get",
   "board.post",
   "board.events",

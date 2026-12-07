@@ -197,6 +197,17 @@ export class DaemonHandler implements RpcHandler {
       }
       case "board.list":
         return { boards: this.#hub.list() };
+      case "board.archive": {
+        const board = this.#hub.get(params["board"] as number);
+        await board.archive(HUMAN);
+        return { board: board.info() };
+      }
+      case "board.restore": {
+        if (this.#control.stopping) throw new RpcError(code.SHUTTING_DOWN, "daemon is shutting down");
+        const board = this.#hub.get(params["board"] as number);
+        board.restore(HUMAN);
+        return { board: board.info() };
+      }
       case "board.get": {
         const board = this.#hub.get(params["board"] as number);
         return {
