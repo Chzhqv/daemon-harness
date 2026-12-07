@@ -11,8 +11,18 @@ import { code } from "../proto/rpc.js";
 import { RpcError } from "./error.js";
 import { LineDecoder, MAX_FRAME, encodeFrame } from "./framing.js";
 
+/** A caller holding a member token: it may act only as that member, on its board. */
+export interface MemberPrincipal {
+  board: number;
+  handle: string;
+  /** Aborted when the token is revoked (the member's run ended). */
+  signal: AbortSignal;
+}
+
 export interface RequestContext {
   connection: Connection;
+  /** Who is calling, when the transport knows. Absent: the owner (the socket, or the owner token). */
+  principal?: MemberPrincipal;
   /** Runs `fn` once this request's reply has been written, for a result or an RpcError. */
   afterReply(fn: () => void): void;
 }

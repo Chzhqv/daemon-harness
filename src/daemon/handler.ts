@@ -8,6 +8,7 @@ import { code, methods, notify, PROTOCOL, type MethodName } from "../proto/rpc.j
 import { RpcError } from "../rpc/error.js";
 import type { Connection, RequestContext, RpcHandler } from "../rpc/server.js";
 import { BoardError } from "../board/board.js";
+import { boardTool } from "../board/member.js";
 import type { BoardHub } from "../board/hub.js";
 import type { BoardStore } from "../board/store.js";
 import { LogPump } from "../board/subscription.js";
@@ -103,6 +104,14 @@ export class DaemonHandler implements RpcHandler {
       throw new RpcError(code.HANDSHAKE, "call initialize first");
     }
     if (!isMethod(method)) throw new RpcError(code.METHOD_NOT_FOUND, `method not found: ${method}`);
+    // A member token may only act as its member; member.tool needs one, since it says who acts.
+    const principal = context.principal;
+    if (principal !== undefined && method !== "initialize" && method !== "member.tool") {
+      throw new RpcError(code.REFUSED, `EPERM: a member token can only call member.tool, not ${method}`);
+    }
+    if (principal === undefined && method === "member.tool") {
+      throw new RpcError(code.REFUSED, "EPERM: member.tool needs a member token (DAEMON_TOKEN inside a run)");
+    }
 
     const parsed = methods[method].params.safeParse(rawParams ?? undefined);
     if (!parsed.success) {
@@ -263,6 +272,20 @@ export class DaemonHandler implements RpcHandler {
           ...(repo !== undefined ? { repo } : {}),
         });
         return { member };
+      }
+      case "member.tool": {
+        const who = principal!;
+        const board = this.#hub.get(who.board);
+        const name = params["name"] as string;
+        try {
+          const out = await boardTool(board, who.handle, name, params["args"] ?? {}, who.signal);
+          if (out === null) throw new RpcError(code.INVALID_PARAMS, `${name} is not a board tool`);
+          return { text: out.text, is_error: out.isError };
+        } catch (err) {
+          // The same text the member would see in a run.
+          if (err instanceof BoardError) return { text: `${err.code}: ${err.message}`, is_error: true };
+          throw err;
+        }
       }
       case "member.retire": {
         const board = this.#hub.get(params["board"] as number);

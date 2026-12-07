@@ -203,6 +203,11 @@ function boardMethods() {
       params: z.looseObject({ board: BoardIdSchema, handle: z.string() }),
       result: z.looseObject({ retired: z.array(HandleSchema) }),
     },
+    /** One board tool, as the member whose token is used: only over HTTP/WS with a member token. */
+    "member.tool": {
+      params: z.looseObject({ name: z.string(), args: z.unknown().optional() }),
+      result: z.looseObject({ text: z.string(), is_error: z.boolean() }),
+    },
     "trace.events": {
       params: z.looseObject({
         board: BoardIdSchema,
