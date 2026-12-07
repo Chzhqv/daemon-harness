@@ -176,6 +176,42 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   - **workers** (`worker`), each with an `owner`
 - **Tools of every member:** `board_post`, `board_read`, `board_sql`, `member_spawn`,
   `member_retire`, `skill`, plus `read`, `write`, `edit`, `shell` and `js`.
+- **The spawn tool is built for each member** (`spawnSchema(offer)` in `member.ts`, from
+  `BoardRuntime.spawnOffer(handle)`), so its schema offers only what the board would accept:
+  - `driver` is there only when both drivers can run. Claude Code needs the network door; the daemon
+    driver needs a model that resolves (a provider in the config). With one usable driver the
+    parameter is gone and that driver is used.
+  - `model`: with only Claude Code, an enum of its models (`CLAUDE_MODEL_ALIASES`: haiku, sonnet,
+    opus, fable); a worker sees only the tiers below its own. With both drivers, a description
+    saying which names go with which driver.
+  - `handle` is optional: left out, the worker is the next free `w<n>`. Only `brief` is required.
+  - `desktop` is there only for a lead while the desktop is on.
+  - A worker with no cheaper tier to spawn gets no `member_spawn` (nor `member_retire`, unless it
+    has workers), and its prompt does not mention them.
+  - `boardTool` checks the same offer again when the tool is called, and its errors list the valid
+    values. Both drivers get the same list: `boardToolSchemas(board, handle)`.
+- **A worker added without a model** gets the worker model, not the lead's default
+  (`BoardRuntime.#workerModel`): `[drivers.claude] worker_model` (default `sonnet`) for Claude Code,
+  `default_worker_model` (else `default_model`) for the daemon driver. Below a worker, a Claude Code
+  default that is not a lower tier becomes the best tier that is. A lead added without a model keeps
+  `claude/default`.
+- **The daemon's own files** (`~/.daemon/**`, and in the state folder `token`, `daemon.db*`,
+  `mcp/**`) are kept from members in four ways. None is a sandbox:
+  1. No message a member can see names the config file (model errors name the providers instead;
+     the door-off error says the human must turn it on).
+  2. Claude Code runs get deny rules (`claudeDeniedTools` → `--disallowedTools`): `Read` and `Edit`
+     of those paths, and any `Bash` command whose text contains `/.daemon` or
+     `<state folder name>/token`, `/daemon.db`, `/mcp/`. Deny rules hold in `bypassPermissions`.
+  3. The daemon driver's `read`, `write` and `edit` refuse those paths (`memberPath` in
+     `agent/tools/common.ts`), after resolving `~` and `..`.
+  4. One line of the board help says they are not the member's to read.
+  - **What still gets through on the host.** Every member runs as the user, and the files are the
+    user's, so any command that reaches them without writing their path does: a glob
+    (`cat ~/.d*/c*`), a variable or a built-up string, a script file, a symlink, `cd ~ && cat
+    .daemon/config.toml` written so the text has no `/.daemon`, another program that reads them. The
+    daemon driver's `shell` and `js` tools have no rule at all (only its file tools do). A member's
+    own run token is in its environment by design. The lead has the same rules as a worker and the
+    same ways around them. Workers are really kept out only once they run in containers.
 - **`js`** (`agent/tools/js.ts`): the model writes one short async script that calls its other tools
   (`await tools.read({...})`), with loops and filtering in between. One model call can then do many
   tool calls.
@@ -205,7 +241,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   `#driveNative`) or `"claude"` (Claude Code, `#driveClaude` → `drivers/claude.ts`). It is set by
   `member_spawn {driver}`, RPC `member.add`/`board.create` `driver`, or CLI `--driver claude`.
   - A Claude Code member's model is recorded as `claude/<alias or id>` (`claude/default`: Claude
-    Code picks). The tier rule still applies (`claude/haiku` is tier 1).
+    Code picks; only a lead added without a model gets it). The tier rule still applies
+    (`claude/haiku` is tier 1).
   - Each run is one `claude -p --output-format stream-json --input-format stream-json --verbose
     --permission-mode <mode> --allowedTools <list> [--model <m>] [--resume <session>]
     --append-system-prompt <member prompt + board help> --strict-mcp-config --mcp-config <file>`, in the member's cwd,
@@ -253,10 +290,11 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     `<stateDir>/bin` first, where the hub writes `daemon-board` (`exec node dist/cli/main.js
     member-tool "$@"`) and `daemon-mcp` (`... member-mcp`). Each run writes
     `<stateDir>/mcp/b<id>-<handle>.json` (0600, removed when the run ends) naming `daemon-mcp` with
-    that env (plus `DAEMON_DESKTOP=1` for a desktop member); Claude Code starts it and sees the
+    that env; Claude Code starts it and sees the
     board tools as `mcp__daemon__<tool>`. `cli/mcp.ts` speaks MCP over stdio (`initialize`,
-    `tools/list`, `tools/call`) and sends each call to `member.tool`, so the board checks it like any
-    member's call. So Claude Code needs the network door; without `[server] http` the run settles
+    `tools/list`, `tools/call`). It asks the daemon once for this member's tools (`member.tools`) and
+    sends each call to `member.tool`, so the board builds the list and checks each call like any
+    member's. So Claude Code needs the network door; without `[server] http` the run settles
     `error` with a message saying how to turn it on.
   - Default: a member added without a driver gets `default_driver` from the config (top-level key,
     `"daemon"` when unset), read at each `addMember`; this covers `board.create`'s lead, `member.add`
@@ -324,7 +362,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
 - **Ledger** (`ledger.ts`, RPC `board.cost`, CLI `daemon board cost <board> [--json]`): where a
   board's tokens, money and time went. It is a pure reading of the members' traces, so it keeps no
   state of its own and is right after a crash.
-  - One line per run: member, driver, model, model calls, input, cache-write, cache-read and output
+  - One line per run: member, driver, model, model calls, tool calls answered and how many of those
+    failed (`tool_result.is_error`, counted for the run that is open), input, cache-write, cache-read and output
     tokens, cost, duration, and how it ended (`done`, `error`, `interrupted`, `held` at a usage
     limit, `running`), plus whether it redid an interrupted run (`resumed`), switched to its
     fallback model, or compacted. Then each member's sum and the board's.
@@ -377,7 +416,7 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
 | Daemon  | `initialize`, `daemon.status`, `daemon.shutdown`                                                                        |
 | Threads | `thread.create`, `thread.get`, `thread.events`, `thread.subscribe`, `thread.unsubscribe`                            |
 | Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost` |
-| Members | `member.add`, `member.retire`, `member.tool` (member token only)                                                          |
+| Members | `member.add`, `member.retire`, `member.tools` and `member.tool` (member token only)                                                          |
 | Traces  | `trace.events`, `trace.subscribe`                                                                                         |
 
 Notifications: `thread.event`, `thread.delta`, `thread.snapshot`, `board.event`, `trace.event`,
@@ -396,7 +435,8 @@ has `[server] http = "host:port"`, the network door in `daemon/http.ts`:
 - **Member tokens** (`MemberTokens`, in memory only): `BoardRuntime.#drive` mints one per run through
   `BoardHub.memberAccess` and revokes it when the run ends (a restart forgets them all). The run's
   shell gets `DAEMON_URL`, `DAEMON_TOKEN`, `DAEMON_BOARD`, `DAEMON_MEMBER`. The handler lets such a
-  caller (`RequestContext.principal`) call only `member.tool {name, args}`, which runs one board tool
+  caller (`RequestContext.principal`) call only `member.tools` (the board tools it is offered, with
+  their schemas) and `member.tool {name, args}`, which runs one board tool
   (`boardTool` in `member.ts`: `board_post`, `board_read`, `board_sql`, `member_spawn`,
   `member_retire`, `skill`) as that member, with the same rules and the same text it would see in a
   run. A tool call still running is stopped when its token is revoked.
@@ -424,6 +464,8 @@ daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     
   `test/helpers/fake-model.ts`, a scripted OpenAI-compatible server. Its `enqueueFor(tag, ...)` gives
   each agent its own script.
 - `npm run test:acceptance`: builds, then checks that a real daemon survives `kill -9` mid-run.
+- `test/setup/build.ts` builds `dist/` once before any test file. Tests start the built CLI, and
+  three files used to build it themselves while others ran it, which now and then failed tests.
 - `test/setup/node-version.ts` stops a run on Node < 26 with one message. `test/setup/leak-guard.ts`
   gives each test file its own TMPDIR and fails the file if any process still carries it (or runs
   inside it) afterwards, then kills it (Linux).
@@ -433,7 +475,10 @@ daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     
   case keeps its directory with `stream-*.json`.
 - `node scripts/baseline.mjs trivial|real [--driver claude|daemon] [--model <m>] [--home <dir>] [--out
   <file>]`: runs one fixed board (a lead and two workers) on a scratch daemon with its own home and
-  port (7711), checks that the work was done, and prints the ledger. `trivial`: two one-word files.
+  port (7711), checks that the work was done, and prints the ledger, then per member its runs, its
+  failed tool calls (by tool), its failed spawns and how often it ran a test suite. Token totals
+  wander about 20% between runs, so take the median of three, and prove a small change with those
+  fixed counts. `trivial`: two one-word files.
   `real`: two small modules with tests (`scripts/baseline/real-task`). Run it before and after a
   change that should save tokens; runs differ by a few calls, so compare several. Real models: a few
   cents with haiku. `src/board/ledger.test.ts` reads a recorded baseline
@@ -476,3 +521,6 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-07 | Claude Code members: a run ends after its result even when a background command keeps `claude` up (that command is stopped); several results in one run are not counted twice |
 | 2026-12-07 | The ledger: `board.cost` and `daemon board cost`; Claude Code members count each model call's tokens once (`message_id`) and take exact output tokens from the result; `scripts/baseline.mjs` |
 | 2026-12-07 | Every end of a Claude Code run stops its whole tree, by tree, by record and by a `DAEMON_RUN_TAG` in the environment; records list the processes seen below; Linux and macOS; a cost-only message for a bare result; real-Claude tests, leak guard, Node check |
+| 2026-12-07 | `member_spawn` is built for each member: only the drivers and models it can use, `handle` optional (`w<n>`), errors that list valid values; a worker without a model gets `worker_model` / `default_worker_model`; `member.tools` gives a Claude Code member its own tool list |
+| 2026-12-07 | The daemon's own files are kept from members by deny rules (Claude Code), a file-tool guard (daemon driver) and messages that no longer name the config file; not a sandbox, see section 7 |
+| 2026-12-07 | The ledger counts tool calls and failed tool calls per run; the baseline script prints per member its runs, failed tool calls, failed spawns and test-suite runs; tests build `dist/` once |

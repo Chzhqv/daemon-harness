@@ -88,6 +88,22 @@ default_driver = "claude"    # "daemon" (OpenRouter and other providers) when un
 `--driver daemon` still picks the daemon's own loop for one member. The setting is read at each new
 member, so no restart is needed.
 
+A worker added without a model does not get the lead's model. Set what it gets:
+
+```toml
+default_worker_model = "openrouter/some/small-model"   # daemon driver; default_model when unset
+
+[drivers.claude]
+worker_model = "sonnet"      # Claude Code workers; "sonnet" when unset
+```
+
+The lead's spawn tool offers only what can run on this machine: with no provider configured it has
+no driver choice and lists only Claude Code's models.
+
+The daemon's own files (`~/.daemon`, and its token and database in the state folder) are refused to
+members' file tools, and to Claude Code commands that name them. This is not a sandbox: a member
+runs as you, and a command that reaches a file without writing its path still reads it.
+
 - It needs the `claude` CLI, logged in, and the network door (`[server] http`, see below). Claude Code
   gets the board tools as its own tools (`mcp__daemon__board_post` and so on, from a small MCP server
   the daemon starts for each run, with a token for that run), so a long post needs no shell quoting.
