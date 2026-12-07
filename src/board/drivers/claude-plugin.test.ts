@@ -97,7 +97,7 @@ describe("the tool briefing", () => {
     expect(text).toMatch(/run without asking anyone/);
     const direct = claudeBriefing([POST], { codeMode: false, checked: true });
     expect(direct).toContain("Call them directly");
-    expect(direct).toContain("- board_post {thread, body, wake, kind?}: Post in a thread.\n"); // one sentence: it reads the schema itself
+    expect(direct).toContain("- board_post {thread, body, wake, kind?}: Post in a thread. It wakes exactly the handles in wake.");
     expect(direct).not.toContain("member_spawn {");
     expect(direct).toMatch(/one simple command per call/);
     expect(direct).not.toMatch(/Desktop tools/);

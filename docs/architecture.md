@@ -330,9 +330,10 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
       `DAEMON_BOARD`, `DAEMON_MEMBER` and a `TMPDIR` outside home
       (`<tmp>/daemon-harness-<uid>/b<id>-<handle>`, 0700).
     - System prompt, the same every run: `memberPrompt(..., "claude")`, which names no member, no
-      board and no folder, then `claudeBriefing`: the board tools as `name {arg, arg?}: first
-      sentence` from the same schemas (under Code Mode the model does not read tool descriptions),
-      how to call them, and the shell rules. Members with the same tools share it word for word.
+      board and no folder, then `claudeBriefing`, from the same schemas: each board tool as
+      `name {arg, arg?}` with its whole description and a line per argument (under Code Mode the
+      model reads no tool description and no schema; with one sentence each, in either mode, a
+      lead told its workers to report in `#main`); then how to call them, and the shell rules. Members with the same tools share it word for word.
       Who the member is (`memberIdentity`: handle, board, folder, owner) goes at the top of the
       first message of a new session, and is not sent again on resume.
     - Under Code Mode a model call that only runs a script has no line in the stream. The result's
