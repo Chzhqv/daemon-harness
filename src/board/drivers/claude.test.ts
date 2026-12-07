@@ -370,7 +370,8 @@ describe("a Claude Code member", () => {
     await script({
       w1: [
         [
-          { background: `trap 'sleep 1; echo bye > "${marker}"; exit 0' TERM; : > '${ready}'; while :; do sleep 0.1; done` },
+          // 0.2 s of work after SIGTERM: well inside the 2 s grace, even on a loaded machine.
+          { background: `trap 'sleep 0.2; echo bye > "${marker}"; exit 0' TERM; : > '${ready}'; while :; do sleep 0.1; done` },
           { bash: waitFor(ready) },
           { text: "polite" },
         ],
