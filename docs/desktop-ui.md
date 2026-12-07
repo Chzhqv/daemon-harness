@@ -73,4 +73,5 @@ talk to the lead, watch agents work, and read any member's diary, without a term
 | 2026-12-06 | Diary totals: live tokens read and written, cost so far, "+ this run" while a Claude Code run is open |
 | 2026-12-07 | Member cards: a "Now" box with the latest words and current tool call; self-test step 8 checks it |
 | 2026-12-07 | Diary: a run stopped at a usage limit reads "on hold until someone wakes it"; Claude Code run costs are now per run |
+| 2026-12-07 | Diary totals for Claude Code members are now right: a model call with several tool calls is counted once, and output tokens are the exact ones (no app change; runs recorded earlier still show the old rows) |
 | 2026-12-07 | Members list scrolls on its own and keeps its place and the Add form's text through refreshes; "+ Add a worker" folds away; self-test step 11 |

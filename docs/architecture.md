@@ -46,6 +46,7 @@ Rules everything else follows:
 |             | `member.ts`                                                      | What a member is told (`memberPrompt`) and its board tools (`memberTools`)                      |
 |             | `drivers/claude.ts`, `errors.ts`                                 | The Claude Code driver (`claude -p` per run); `BoardError`, kept apart to avoid an import cycle |
 |             | `hub.ts`                                                         | **BoardHub**: every loaded board; model resolution from config                                |
+|             | `ledger.ts`                                                      | **The ledger**: each run's calls, tokens, cost and time, read from the traces                 |
 | | `sql.ts` | **board_sql**: read-only SQL over one board, in a worker thread with a time limit |
 |             | `subscription.ts`                                                | **LogPump**: gapless live streaming of events to clients                                      |
 | `agent/`  | `loop.ts`                                                        | **runLoop**: model call, tool calls, repeat; retries, fallback, compaction                    |
@@ -235,6 +236,12 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     member leaves running outlasts its run, even a `setsid nohup ... &` that left the tree before
     anyone looked; the board help tells it so. Still missed: a process that clears its environment
     (`env -i`) and was never seen below Claude Code.
+  - Tokens: Claude Code prints one `assistant` line per content block of a model call, each with
+    the call's message id and the same usage. Only the first row of a message id carries the usage
+    (later rows of that call have zeros), and each row records the id as `message_id`. That usage is
+    read while the reply streams, so it holds few of the output tokens: each `result` (its `usage`
+    is exact, for its turn) adds the output tokens the rows are short of to the turn's last message.
+    A turn with no row takes all its tokens from the result.
   - A `result` with no assistant message before it gets a message of its own with empty content
     that carries the cost (and `session_cost_usd_micros`), so the next run does not count it again.
   - Usage limit: a `result` error such as "You've hit your 5-hour limit" marks the run `limited`.
@@ -314,6 +321,16 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   `post` and `addMember` are refused. `board.restore` appends `restored {by}` and schedules again, so
   interrupted members resume. Nothing is deleted; `BoardInfo.archived` comes from the fold, so it
   survives a restart. `daemon board list` hides archived boards unless `--all`.
+- **Ledger** (`ledger.ts`, RPC `board.cost`, CLI `daemon board cost <board> [--json]`): where a
+  board's tokens, money and time went. It is a pure reading of the members' traces, so it keeps no
+  state of its own and is right after a crash.
+  - One line per run: member, driver, model, model calls, input, cache-write, cache-read and output
+    tokens, cost, duration, and how it ended (`done`, `error`, `interrupted`, `held` at a usage
+    limit, `running`), plus whether it redid an interrupted run (`resumed`), switched to its
+    fallback model, or compacted. Then each member's sum and the board's.
+  - A model call is a row with input tokens. A Claude Code row written before rows carried
+    `message_id` may repeat the call before it (same input, cache-read and cache-write tokens in
+    the same run): its tokens are left out and its cost kept, so old boards read right too.
 - **Health:** a run that ends in `error` produces a `[health]` system post waking the owner (or the
   human, for a lead). A run stopped by a usage limit is held instead (see the Claude Code driver),
   and its `[health]` post wakes nobody, so the limit does not cascade up to the owner.
@@ -359,7 +376,7 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
 | ------- | ----------------------------------------------------------------------------------------------------------------------------- |
 | Daemon  | `initialize`, `daemon.status`, `daemon.shutdown`                                                                        |
 | Threads | `thread.create`, `thread.get`, `thread.events`, `thread.subscribe`, `thread.unsubscribe`                            |
-| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore` |
+| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost` |
 | Members | `member.add`, `member.retire`, `member.tool` (member token only)                                                          |
 | Traces  | `trace.events`, `trace.subscribe`                                                                                         |
 
@@ -391,7 +408,7 @@ has `[server] http = "host:port"`, the network door in `daemon/http.ts`:
 ```
 daemon daemon run | status [--json] | stop [--force]
 daemon board new [--cwd <dir>] [--model <id>] [--driver daemon|claude] [--title <t>] [--no-lead] [--] ["<first message>"]
-daemon board list | show <board> | watch <board> | wait <board>
+daemon board list | show <board> | watch <board> | wait <board> | cost <board> [--json]
 daemon post <board> [--thread <slug>] [--wake <h,h|none>] [--] "<text>"
 daemon member add <board> <handle> [--model <id>] [--driver daemon|claude] [--lead] [--owner <handle>] [--worktree [--repo <dir>]]
 daemon member-tool <tool> ['<json>'|-]       # inside a run: one board tool as that member (daemon-board)
@@ -414,6 +431,13 @@ daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     
   against the real `claude` CLI (haiku, a few cents): a background server, a long background
   command, a stop, a `setsid nohup` escape, a later turn and a resume with the cost check. A failed
   case keeps its directory with `stream-*.json`.
+- `node scripts/baseline.mjs trivial|real [--driver claude|daemon] [--model <m>] [--home <dir>] [--out
+  <file>]`: runs one fixed board (a lead and two workers) on a scratch daemon with its own home and
+  port (7711), checks that the work was done, and prints the ledger. `trivial`: two one-word files.
+  `real`: two small modules with tests (`scripts/baseline/real-task`). Run it before and after a
+  change that should save tokens; runs differ by a few calls, so compare several. Real models: a few
+  cents with haiku. `src/board/ledger.test.ts` reads a recorded baseline
+  (`test/fixtures/baseline-claude-trace.json`) and checks the sums worked out by hand.
 - The `ps` code path for macOS runs on Linux too (`processTable("ps")`), checked against `/proc`.
 - `app/src/*.test.ts` run with `npm test` too. `cd app/src-tauri && cargo test` tests the Rust side.
 - `cd app && npm run e2e`: with a running daemon and a built app, the real window tests itself (create
@@ -450,4 +474,5 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-07 | Claude Code members default to `permission_mode = "bypassPermissions"`; `acceptEdits` keeps the allow list |
 | 2026-12-07 | App members panel: built once per board, refresh swaps only the cards (scroll and form kept) |
 | 2026-12-07 | Claude Code members: a run ends after its result even when a background command keeps `claude` up (that command is stopped); several results in one run are not counted twice |
+| 2026-12-07 | The ledger: `board.cost` and `daemon board cost`; Claude Code members count each model call's tokens once (`message_id`) and take exact output tokens from the result; `scripts/baseline.mjs` |
 | 2026-12-07 | Every end of a Claude Code run stops its whole tree, by tree, by record and by a `DAEMON_RUN_TAG` in the environment; records list the processes seen below; Linux and macOS; a cost-only message for a bare result; real-Claude tests, leak guard, Node check |

@@ -64,6 +64,7 @@ daemon post b1 -- "use port 8080"                     # to the lead in #main
 daemon post b1 --thread general --wake w1 -- "w1, also check the README"
 daemon board show b1                                 # threads, members, latest posts
 daemon trace b1 lead                                 # what the lead did, call by call
+daemon board cost b1                                 # tokens, cost and time of every run, per member and in all
 daemon member add b1 w2 --worktree                    # a worker in its own git checkout and branch
 daemon member retire b1 w1
 daemon board archive b1                              # stop its agents and hide it (nothing is deleted)
@@ -169,6 +170,7 @@ Always put the pinned Node first: `export PATH=$PWD/.tools/node/bin:$PATH` (Node
 | `npm run test:acceptance` | builds, then runs the acceptance tests               |
 | `DAEMON_REAL_CLAUDE=1 npx vitest run --config vitest.real.config.ts` | the Claude Code driver against the real `claude` (costs a few cents) |
 | `npm run build`           | builds `dist/`; the binary is `dist/cli/main.js` |
+| `node scripts/baseline.mjs trivial\|real` | runs one fixed board on a scratch daemon (its own home, port 7711) and prints its ledger; compare before and after a change (a few cents) |
 
 ### Desktop app
 
