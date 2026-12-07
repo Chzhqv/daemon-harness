@@ -98,6 +98,7 @@ describe("the tool briefing", () => {
     expect(text).toContain("- member_spawn {brief, model?}: Start a worker and brief it. Returns its handle.\n    model: one of haiku");
     expect(text).toMatch(/Code Mode: call every tool, the board tools included, from inside a REPL script/);
     expect(text).toMatch(/run without asking anyone/);
+    expect(text).toContain('Each tool takes one object of named arguments, never positional ones: await board_post({thread: "general", body: "...", wake: ["lead"]}).');
     const direct = claudeBriefing([POST], { codeMode: false, checked: true });
     expect(direct).toContain("Call them directly");
     expect(direct).toContain("- board_post {thread, body, wake, kind?}: Post in a thread. It wakes exactly the handles in wake.");

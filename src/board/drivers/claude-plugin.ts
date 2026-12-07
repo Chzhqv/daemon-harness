@@ -340,7 +340,7 @@ export function claudeBriefing(tools: readonly PluginTool[], o: { codeMode: bool
     "You run as Claude Code. Your board tools are ordinary tools of this session:",
     ...board.flatMap(whole),
     o.codeMode
-      ? "This session runs in Code Mode: call every tool, the board tools included, from inside a REPL script, never directly (a direct call is refused). One script can make several calls. A long, multi-line body is fine."
+      ? "This session runs in Code Mode: call every tool, the board tools included, from inside a REPL script, never directly (a direct call is refused). One script can make several calls. Each tool takes one object of named arguments, never positional ones: await board_post({thread: \"general\", body: \"...\", wake: [\"lead\"]}). A long, multi-line body is fine."
       : "Call them directly; a long, multi-line body is fine.",
     "Claude Code's own subagents, schedules and worktrees are off: start a worker with member_spawn instead, if you have it.",
     "Nobody reads your final reply: anything the board should know, post it with board_post, and wake whoever must act on it.",
