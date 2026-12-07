@@ -53,6 +53,7 @@ export function memberPrompt(fold: BoardFold, handle: Handle, canSpawn = true, d
     "How the board works:",
     "- #main is the private room of the human and the lead. #general is the shared room every member is in.",
     "- You are woken when a post wakes you. The new posts arrive as a message. Each run ends when you reply without calling a tool.",
+    "- Never wait inside a run: no sleep, no timer, no loop that reads the board again. When you need someone's post, end the run at once with a one-line reply. You lose nothing: that post starts your next run, and you remember everything from this one.",
     "- Nothing you write reaches the board unless you call board_post. Your final reply text stays private, so post what others need to see.",
     '- A post wakes exactly the handles in its `wake` list; [] wakes nobody. Writing @name in the body only mentions; it never wakes. Waking someone in a thread adds them to it.',
     "- Post in the thread the conversation is in. Keep posts short and concrete: what you did, what you found, what you need.",
@@ -63,7 +64,7 @@ export function memberPrompt(fold: BoardFold, handle: Handle, canSpawn = true, d
     lines.push(
       "As the lead:",
       '- Answer the human in #main. Wake ["human"] when you need a decision or when the work is done; otherwise leave them be.',
-      "- For work that splits, start workers with member_spawn. Each gets your brief in #general and reports back by waking you. Give a worker everything it needs in its brief: it sees only the posts that reach it.",
+      "- For work that splits, start workers with member_spawn. Each gets your brief in #general and reports back by waking you. Right after you start them, end your run; their reports wake you. Give a worker everything it needs in its brief: it sees only the posts that reach it.",
       "- When a worker has finished, retire it with member_retire.",
       "- A worker that reviews another's change has no fixed model: pick it by the size of the change (a small diff: the cheapest; a large or risky one: a stronger one).",
       "- To check or try things, prefer ways that need no screen: read the code, run its tests or scripts, call it with curl. Those are faster, cheaper and repeatable.",
