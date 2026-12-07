@@ -1,8 +1,11 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { capResult, resolvePath, ToolError, type ToolContext } from "./common.js";
+import { processStartTime, stopTree } from "./processes.js";
+
+export { processStartTime } from "./processes.js";
 
 export interface ShellContext extends ToolContext {
   processGroupsDir: string;
@@ -25,26 +28,6 @@ const ArgsSchema = z.object({
   workdir: z.string().optional(),
   timeoutMs: z.number().int().positive().optional(),
 });
-
-/**
- * Field 22 (starttime) of /proc/<pid>/stat, as a string. Null when the process is gone or a zombie.
- * Field 2 is "(comm)" and comm may hold spaces and ")", so the fields after it start after the last ")".
- */
-export function processStartTime(pid: number): string | null {
-  let stat: string;
-  try {
-    stat = readFileSync(`/proc/${pid}/stat`, "latin1");
-  } catch {
-    return null;
-  }
-  const close = stat.lastIndexOf(")");
-  if (close < 0) return null;
-  // After ")" come fields 3, 4, ...: the state is fields[0], so field 22 is fields[19].
-  const fields = stat.slice(close + 1).trim().split(/\s+/);
-  if (fields[0] === "Z" || fields[0] === "X") return null;
-  const start = fields[19];
-  return start !== undefined && /^\d+$/.test(start) ? start : null;
-}
 
 /** The first and last KEEP_BYTES of a stream; the middle is counted and dropped. */
 class Capture {
@@ -157,7 +140,7 @@ export async function shellTool(ctx: ShellContext, args: unknown): Promise<Shell
     let timedOut = false;
     let aborted = false;
     let timeoutTimer: NodeJS.Timeout | undefined;
-    let killTimer: NodeJS.Timeout | undefined;
+    let stopping = false;
     let closeTimer: NodeJS.Timeout | undefined;
 
     function onAbort(): void {
@@ -168,7 +151,6 @@ export async function shellTool(ctx: ShellContext, args: unknown): Promise<Shell
 
     const cleanup = (): void => {
       clearTimeout(timeoutTimer);
-      clearTimeout(killTimer);
       clearTimeout(closeTimer);
       ctx.signal.removeEventListener("abort", onAbort);
       if (recordPath !== null) {
@@ -192,8 +174,10 @@ export async function shellTool(ctx: ShellContext, args: unknown): Promise<Shell
     };
 
     function stop(): void {
-      killGroup(pid as number, "SIGTERM");
-      killTimer ??= setTimeout(() => killGroup(pid as number, "SIGKILL"), KILL_GRACE_MS);
+      if (stopping) return;
+      stopping = true;
+      // The whole tree, while the shell still holds it: a `setsid` child has a group of its own.
+      void stopTree(pid, [], KILL_GRACE_MS);
     }
 
     try {
