@@ -172,11 +172,15 @@ export async function runSelfTest(ctx: Ctx): Promise<void> {
     const finished = [...document.querySelectorAll("[data-e2e=trace] .tl")].find((l) => /Run 1 /.test(l.textContent ?? "") && !/started/.test(l.textContent ?? ""));
     if (!/finished/.test(finished?.textContent ?? "")) throw new Error(`the run did not finish well: ${finished?.textContent ?? "?"}`);
     await waitFor("@w1's pong in the feed", () => feedHas(/pong/i, "w1"), 30_000);
+    const totals = el("[data-e2e=diary-cost]")?.textContent ?? "";
+    if (!/^\$[\d.]+ · [\d.]+[kM]? read · [\d.]+[kM]? written$/.test(totals) || /· 0 read/.test(totals)) throw new Error(`the diary totals read "${totals}"`);
   });
 
-  await step("the diary goes back to the members, and Retire (two clicks) retires the worker", async () => {
+  await step("the diary goes back to the members, the card shows what it last did, and Retire (two clicks) retires the worker", async () => {
     click("[data-e2e=diary-back]");
     await waitFor("the members panel", () => el('[data-retire="w1"]'));
+    // The card's "Now" box shows what @w1 last said or did (it is read every 2 s).
+    await waitFor("@w1's Now box on its card", () => el('[data-now="w1"]')?.textContent?.trim(), 10_000);
     click('[data-retire="w1"]');
     click('[data-retire="w1"]');
     await waitFor("@w1 to show retired", () => el('[data-member="w1"][data-state="retired"]'), 40_000);
