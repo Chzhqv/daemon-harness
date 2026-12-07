@@ -2,11 +2,17 @@
  * `daemon member-mcp`: the board tools as an MCP server, for a Claude Code member. Claude Code starts
  * it (from the run's MCP config) and talks JSON-RPC over stdin and stdout, one message per line. Each
  * tool call goes to the daemon's `member.tool`, as the member whose run this is, so the board checks
- * it exactly as it checks `daemon-board`. Posting this way needs no shell quoting at all.
+ * it exactly as it checks `daemon-board`. Posting this way needs no shell quoting at all. The tools
+ * and their schemas come from the daemon too (`member.tools`), which builds them for this member.
  */
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
-import { boardToolSchemas } from "../board/member.js";
+
+export interface BoardToolSchema {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
 
 export interface ToolCaller {
   (name: string, args: unknown): Promise<{ text: string; isError: boolean }>;
@@ -17,9 +23,10 @@ const PROTOCOL = "2025-06-18";
 type Msg = { jsonrpc?: string; id?: number | string | null; method?: string; params?: Record<string, unknown> };
 
 /** Serves MCP on these streams until the input ends. */
-export async function serveMcp(o: { input: Readable; output: Writable; call: ToolCaller; desktop: boolean }): Promise<void> {
-  const tools = boardToolSchemas(o.desktop).map((t) => ({ name: t.name, description: t.description, inputSchema: t.parameters }));
-  const names = new Set(tools.map((t) => t.name));
+export async function serveMcp(o: { input: Readable; output: Writable; call: ToolCaller; tools: () => Promise<BoardToolSchema[]> }): Promise<void> {
+  // Asked once, at the first need, and kept: the list is this member's for the whole run.
+  let listed: Promise<{ name: string; description: string; inputSchema: Record<string, unknown> }[]> | undefined;
+  const list = (): NonNullable<typeof listed> => (listed ??= o.tools().then((ts) => ts.map((t) => ({ name: t.name, description: t.description, inputSchema: t.parameters }))));
   const send = (m: unknown): void => {
     o.output.write(`${JSON.stringify(m)}\n`);
   };
@@ -49,11 +56,17 @@ export async function serveMcp(o: { input: Readable; output: Writable; call: Too
         reply(id, {});
         break;
       case "tools/list":
-        reply(id, { tools });
+        try {
+          reply(id, { tools: await list() });
+        } catch (err) {
+          listed = undefined; // ask again next time
+          fail(id, -32603, `cannot reach the daemon: ${err instanceof Error ? err.message : String(err)}`);
+        }
         break;
       case "tools/call": {
         const name = String(m.params?.["name"] ?? "");
-        if (!names.has(name)) {
+        const known = await list().then((ts) => ts.some((t) => t.name === name), () => true); // unreachable: let the call say so
+        if (!known) {
           reply(id, { content: [{ type: "text", text: `EINVALID: no board tool ${name}` }], isError: true });
           break;
         }

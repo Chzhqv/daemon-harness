@@ -226,6 +226,11 @@ function boardMethods() {
       result: z.looseObject({ retired: z.array(HandleSchema) }),
     },
     /** One board tool, as the member whose token is used: only over HTTP/WS with a member token. */
+    /** The board tools this member is offered, with their schemas (member token only). */
+    "member.tools": {
+      params: z.looseObject({}).prefault({}),
+      result: z.looseObject({ tools: z.array(z.looseObject({ name: z.string(), description: z.string(), parameters: z.record(z.string(), z.unknown()) })) }),
+    },
     "member.tool": {
       params: z.looseObject({ name: z.string(), args: z.unknown().optional() }),
       result: z.looseObject({ text: z.string(), is_error: z.boolean() }),

@@ -3,7 +3,10 @@ import { PassThrough } from "node:stream";
 import { describe, expect, it } from "vitest";
 import { serveMcp } from "./mcp.js";
 
-async function session(messages: unknown[], desktop = false): Promise<{ answers: Record<string, unknown>[]; calls: [string, unknown][] }> {
+const schema = (name: string, required: string[] = []) => ({ name, description: name, parameters: { type: "object", properties: {}, required } });
+const TOOLS = [schema("board_post", ["thread", "body", "wake"]), schema("board_read"), schema("board_sql"), schema("member_spawn"), schema("member_retire"), schema("skill")];
+
+async function session(messages: unknown[], tools: typeof TOOLS | null = TOOLS): Promise<{ answers: Record<string, unknown>[]; calls: [string, unknown][] }> {
   const input = new PassThrough();
   const output = new PassThrough();
   const calls: [string, unknown][] = [];
@@ -12,7 +15,10 @@ async function session(messages: unknown[], desktop = false): Promise<{ answers:
   const done = serveMcp({
     input,
     output,
-    desktop,
+    tools: async () => {
+      if (tools === null) throw new Error("connection refused");
+      return tools;
+    },
     call: async (name, args) => {
       calls.push([name, args]);
       return name === "board_read" ? { text: "EPERM: no", isError: true } : { text: `posted #9`, isError: false };
@@ -50,8 +56,26 @@ describe("member-mcp", () => {
     expect(by(6)["error"]).toMatchObject({ code: -32601 });
   });
 
-  it("offers the desktop tools only to a member given the desktop", async () => {
-    const { answers } = await session([{ jsonrpc: "2.0", id: 1, method: "tools/list" }], true);
-    expect((answers[0]!["result"] as { tools: { name: string }[] }).tools.map((t) => t.name)).toContain("desktop_screenshot");
+  it("offers exactly the tools the daemon lists for this member, and asks for them once", async () => {
+    let asked = 0;
+    const mine = [schema("board_post"), schema("desktop_screenshot")];
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let text = "";
+    output.on("data", (d: Buffer) => (text += d.toString("utf8")));
+    const done = serveMcp({ input, output, call: async () => ({ text: "ok", isError: false }), tools: async () => (asked++, mine) });
+    for (const id of [1, 2]) input.write(`${JSON.stringify({ jsonrpc: "2.0", id, method: "tools/list" })}\n`);
+    input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "member_spawn", arguments: {} } })}\n`);
+    input.end();
+    await done;
+    const answers = text.trim().split("\n").map((l) => JSON.parse(l) as { id: number; result: { tools?: { name: string }[]; isError?: boolean } });
+    expect(answers[0]!.result.tools!.map((t) => t.name)).toEqual(["board_post", "desktop_screenshot"]);
+    expect(answers.find((a) => a.id === 3)!.result.isError).toBe(true); // not offered to this member: not callable
+    expect(asked).toBe(1);
+  });
+
+  it("answers tools/list with an error when the daemon cannot be reached", async () => {
+    const { answers } = await session([{ jsonrpc: "2.0", id: 1, method: "tools/list" }], null);
+    expect(answers[0]!["error"]).toMatchObject({ code: -32603 });
   });
 });

@@ -27,7 +27,8 @@ export function renderPost(p: PostView, fold: BoardFold): string {
   return `#${slug} · post ${p.seq} · @${p.author}${kind}${reply}${wake}\n${p.body}`;
 }
 
-export function memberPrompt(fold: BoardFold, handle: Handle): string {
+/** `canSpawn`: whether this member is offered `member_spawn` (a worker on the cheapest tier is not). */
+export function memberPrompt(fold: BoardFold, handle: Handle, canSpawn = true): string {
   const m = fold.members.get(handle);
   const lead = m?.permission === "orchestrator";
   const lines = [
@@ -50,15 +51,17 @@ export function memberPrompt(fold: BoardFold, handle: Handle): string {
       "- For work that splits, start workers with member_spawn. Each gets your brief in #general and reports back by waking you. Give a worker everything it needs in its brief: it sees only the posts that reach it.",
       "- When a worker has finished, retire it with member_retire.",
       "- To check or try things, prefer ways that need no screen: read the code, run its tests or scripts, call it with curl. Those are faster, cheaper and repeatable.",
-      '- Only for what truly needs the screen (a desktop app\'s windows, a page you cannot reach another way, seeing how something looks), spawn one worker with desktop: true, driver "claude" and a sonnet-tier model. Give it one focused task and what to report. One member uses the desktop at a time, so retire it when it is done.',
+      '- Only for what truly needs the screen (a desktop app\'s windows, a page you cannot reach another way, seeing how something looks), spawn one Claude Code worker with desktop: true and a sonnet-tier model. Give it one focused task and what to report. One member uses the desktop at a time, so retire it when it is done.',
     );
   } else {
     lines.push(
       "As a worker:",
       `- You were started by ${m?.owner ? `@${m.owner}` : "the human"}. Do the task in your brief.`,
       `- When you are done or blocked, report with board_post in the thread you were briefed in, waking @${m?.owner ?? "your lead"}. You cannot wake the human.`,
-      "- You may split off a helper with member_spawn, but only on a cheaper model tier than your own (haiku < sonnet < opus). Helpers report to you; retire them with member_retire when they are done.",
     );
+    if (canSpawn) {
+      lines.push("- You may split off a helper with member_spawn, but only on a cheaper model tier than your own (haiku < sonnet < opus). Helpers report to you; retire them with member_retire when they are done.");
+    }
   }
   if (m?.options["desktop"] === true) {
     lines.push(
@@ -108,38 +111,72 @@ const READ_SCHEMA = {
   ),
 };
 
-const SPAWN_SCHEMA = {
-  name: "member_spawn",
-  description:
-    "Start a worker and brief it. The brief is posted by you in #general and wakes the new worker. Returns its handle.",
-  parameters: object(
-    {
-      handle: { type: "string", description: "Its handle: lowercase, e.g. tests-1." },
-      brief: { type: "string", description: "The complete task: goal, files, constraints, and when to report back." },
-      model: { type: "string", description: "Model id; omit for the default model. A worker may only pick a lower tier than its own." },
-      effort: { type: "string", enum: ["minimal", "low", "medium", "high", "xhigh", "max"], description: "Reasoning effort; omit for the model's default." },
-      workspace: {
-        type: "string",
-        enum: ["shared", "worktree"],
-        description:
-          'Where it works. "shared" (default): your directory. "worktree": its own git checkout on its own branch daemon/b<board>/<handle>, so workers editing the same repository never overwrite each other. It must commit its work; you then merge its branch (git merge daemon/b<board>/<handle>) before retiring it.',
-      },
-      repo: { type: "string", description: 'With workspace "worktree": the repository folder, relative to the board directory, when it is not the board directory itself.' },
-      desktop: {
-        type: "boolean",
-        description:
-          'Let it use this computer\'s screen, mouse and keyboard (desktop_* tools). Only for tasks that need the real screen; needs driver "claude". Only a lead can give it.',
-      },
-      driver: {
-        type: "string",
-        enum: ["daemon", "claude"],
-        description:
-          '"daemon": a member like you. "claude": Claude Code runs it (model: an alias such as sonnet or haiku, or omit for its default); good for longer coding work in a repository. Omit to use the configured default driver.',
-      },
+/**
+ * What one member may ask of `member_spawn`, worked out by the board (`BoardRuntime.spawnOffer`). The
+ * tool's schema is built from it, so it offers nothing the board would refuse: a driver that cannot
+ * run here is not in it, nor a model the member may not pick, nor the desktop for one who cannot give it.
+ */
+export interface SpawnOffer {
+  /** The drivers it can use for a worker, the default first. Never empty. */
+  drivers: ("daemon" | "claude")[];
+  /** With the Claude Code driver: the models it may pick, cheapest first (a worker: lower tiers only). */
+  claudeModels: string[];
+  /** With the Claude Code driver: the model of a spawn that names none. */
+  claudeDefault: string;
+  /** With the daemon driver: the provider names a model id starts with. */
+  providers: string[];
+  /** With the daemon driver: the model of a spawn that names none. */
+  daemonDefault: string | null;
+  /** A worker: it may pick only a lower tier than its own. */
+  lowerOnly: boolean;
+  /** It may give the worker the desktop. */
+  desktop: boolean;
+}
+
+/** The `member_spawn` schema for one member: only what `offer` holds. */
+export function spawnSchema(offer: SpawnOffer): { name: string; description: string; parameters: Record<string, unknown> } {
+  const claude = offer.drivers.includes("claude");
+  const daemon = offer.drivers.includes("daemon");
+  const both = claude && daemon;
+  const lower = offer.lowerOnly ? " Only a cheaper model tier than your own." : "";
+  const daemonModel = `"<provider>/<model>"${offer.providers.length > 0 ? ` (providers: ${offer.providers.join(", ")})` : ""}; omit for ${offer.daemonDefault ?? "the default model"}`;
+  const model = both
+    ? { type: "string", description: `Omit for the driver's default. Driver "claude": one of ${offer.claudeModels.join(", ")} (default ${offer.claudeDefault}). Driver "daemon": ${daemonModel}.${lower}` }
+    : claude
+      ? { type: "string", enum: offer.claudeModels, description: `Default ${offer.claudeDefault}.${lower}` }
+      : { type: "string", description: `A model id, ${daemonModel}.${lower}` };
+  const properties: Record<string, unknown> = {
+    brief: { type: "string", description: "The complete task: goal, files, constraints, and when to report back." },
+    handle: { type: "string", description: "Its handle: lowercase, e.g. tests-1. Omit for the next free w<n>." },
+    model,
+    effort: { type: "string", enum: ["minimal", "low", "medium", "high", "xhigh", "max"], description: "Reasoning effort; omit for the model's default." },
+    workspace: {
+      type: "string",
+      enum: ["shared", "worktree"],
+      description:
+        '"shared" (default): your directory. "worktree": its own git checkout on its own branch daemon/b<board>/<handle>, so workers editing the same repository never overwrite each other. It must commit its work; you then merge its branch (git merge daemon/b<board>/<handle>) before retiring it.',
     },
-    ["handle", "brief"],
-  ),
-};
+    repo: { type: "string", description: 'With workspace "worktree": the repository folder, relative to the board directory, when it is not the board directory itself.' },
+  };
+  if (both) {
+    properties["driver"] = {
+      type: "string",
+      enum: offer.drivers,
+      description: `Who runs it; default "${offer.drivers[0]}". "claude": Claude Code, good for longer coding work in a repository. "daemon": the daemon's own model loop, on any configured provider.`,
+    };
+  }
+  if (offer.desktop) {
+    properties["desktop"] = {
+      type: "boolean",
+      description: `Let it use this computer's screen, mouse and keyboard (desktop_* tools). Only for tasks that need the real screen${both ? '; needs driver "claude"' : ""}.`,
+    };
+  }
+  return {
+    name: "member_spawn",
+    description: "Start a worker and brief it. The brief is posted by you in #general and wakes the new worker. Returns its handle.",
+    parameters: object(properties, ["brief"]),
+  };
+}
 
 const SQL_SCHEMA = {
   name: "board_sql",
@@ -171,7 +208,7 @@ const PostArgs = z.object({
 });
 const ReadArgs = z.object({ thread: z.string().optional(), limit: z.number().int().positive().optional() });
 const SpawnArgs = z.object({
-  handle: z.string(),
+  handle: z.string().optional(),
   brief: z.string(),
   model: z.string().optional(),
   effort: z.string().optional(),
@@ -226,23 +263,35 @@ export async function boardTool(
     }
     case "member_spawn": {
       const a = parse(SpawnArgs, args);
-      if (!isMemberHandle(a.handle)) throw new BoardError("EINVALID", `"${a.handle}" is not a valid handle`);
+      // The same limits its schema was built from, checked again: the schema is advice to the model.
+      const offer = board.spawnOffer(handle);
+      if (offer === null) throw new BoardError("EPERM", "you cannot start a worker: there is no cheaper model tier than your own; ask your lead");
+      const driver = a.driver ?? offer.drivers[0]!;
+      if (!offer.drivers.includes(driver)) {
+        throw new BoardError("EINVALID", `driver "${driver}" cannot be used here; ${offer.drivers.length === 1 ? `leave driver out (it is "${offer.drivers[0]}")` : `use one of ${offer.drivers.join(", ")}`}`);
+      }
+      const model = a.model?.replace(/^claude\//, "");
+      if (driver === "claude" && model !== undefined && !offer.claudeModels.includes(model)) {
+        throw new BoardError("EINVALID", `model "${a.model}" cannot be used for a Claude Code worker here; use one of ${offer.claudeModels.join(", ")}, or leave model out for ${offer.claudeDefault}`);
+      }
+      const name = a.handle ?? board.freeHandle("w");
+      if (!isMemberHandle(name)) throw new BoardError("EINVALID", `"${name}" is not a valid handle`);
       const added = await board.spawnMember({
-        handle: a.handle,
+        handle: name,
         permission: "worker",
         owner: handle,
+        driver,
         ...(a.model ? { model: a.model } : {}),
         ...(a.effort ? { effort: a.effort } : {}),
         ...(a.workspace ? { workspace: a.workspace } : {}),
         ...(a.repo ? { repo: a.repo } : {}),
-        ...(a.driver ? { driver: a.driver } : {}),
         ...(a.desktop === true ? { desktop: true } : {}),
       });
-      const wt = board.worktreeOf(a.handle);
+      const wt = board.worktreeOf(name);
       const brief = wt === null ? a.brief : `${a.brief}\n\n[worktree] You work in ${added.cwd}, on branch \`${wt.branch}\`. Commit your work there before you report.`;
-      const r = board.post({ author: handle, thread: "general", body: brief, wake: [a.handle] });
+      const r = board.post({ author: handle, thread: "general", body: brief, wake: [name] });
       const where = wt === null ? "" : `; it works on branch ${wt.branch} at ${wt.path}`;
-      return { text: `spawned @${a.handle}${where}; brief posted #${r.seq} in #general`, isError: false };
+      return { text: `spawned @${name} (${added.options["model"]})${where}; brief posted #${r.seq} in #general`, isError: false };
     }
     case "board_sql": {
       const a = parse(SqlArgs, args);
@@ -266,15 +315,29 @@ export async function boardTool(
   }
 }
 
-/** The board tools a member is offered: the desktop ones only when it was given the desktop. */
-export function boardToolSchemas(desktop: boolean): { name: string; description: string; parameters: Record<string, unknown> }[] {
-  return [POST_SCHEMA, READ_SCHEMA, SQL_SCHEMA, SPAWN_SCHEMA, RETIRE_SCHEMA, SKILL_SCHEMA, ...(desktop ? DESKTOP_SCHEMAS : [])];
+/**
+ * The board tools one member is offered, the same in a run and over MCP. `member_spawn` is built for
+ * this member and left out when it cannot start anyone (and `member_retire` with it, unless it
+ * already has workers); the desktop tools are there only when it was given the desktop.
+ */
+export function boardToolSchemas(board: BoardRuntime, handle: Handle): { name: string; description: string; parameters: Record<string, unknown> }[] {
+  const offer = board.spawnOffer(handle);
+  const owns = [...board.fold.members.values()].some((m) => m.owner === handle && m.retired === null);
+  return [
+    POST_SCHEMA,
+    READ_SCHEMA,
+    SQL_SCHEMA,
+    ...(offer !== null ? [spawnSchema(offer)] : []),
+    ...(offer !== null || owns ? [RETIRE_SCHEMA] : []),
+    SKILL_SCHEMA,
+    ...(board.fold.members.get(handle)?.options["desktop"] === true ? DESKTOP_SCHEMAS : []),
+  ];
 }
 
 /** The tools of one member's runs: the board tools for its permission, then the native tools. */
 export function memberTools(board: BoardRuntime, handle: Handle): ToolSet {
   // Everyone may spawn (a worker only a lower tier, checked by the board) and retire what it started.
-  const schemas = boardToolSchemas(board.fold.members.get(handle)?.options["desktop"] === true);
+  const schemas = boardToolSchemas(board, handle);
 
   const boardCall = (name: string, args: unknown, signal: AbortSignal): Promise<ToolOutcome | null> =>
     boardTool(board, handle, name, args, signal);

@@ -8,7 +8,7 @@ import { code, methods, notify, PROTOCOL, type MethodName } from "../proto/rpc.j
 import { RpcError } from "../rpc/error.js";
 import type { Connection, RequestContext, RpcHandler } from "../rpc/server.js";
 import { BoardError } from "../board/board.js";
-import { boardTool } from "../board/member.js";
+import { boardTool, boardToolSchemas } from "../board/member.js";
 import type { BoardHub } from "../board/hub.js";
 import type { BoardStore } from "../board/store.js";
 import { LogPump } from "../board/subscription.js";
@@ -106,11 +106,12 @@ export class DaemonHandler implements RpcHandler {
     if (!isMethod(method)) throw new RpcError(code.METHOD_NOT_FOUND, `method not found: ${method}`);
     // A member token may only act as its member; member.tool needs one, since it says who acts.
     const principal = context.principal;
-    if (principal !== undefined && method !== "initialize" && method !== "member.tool") {
+    const asMember = method === "member.tool" || method === "member.tools";
+    if (principal !== undefined && method !== "initialize" && !asMember) {
       throw new RpcError(code.REFUSED, `EPERM: a member token can only call member.tool, not ${method}`);
     }
-    if (principal === undefined && method === "member.tool") {
-      throw new RpcError(code.REFUSED, "EPERM: member.tool needs a member token (DAEMON_TOKEN inside a run)");
+    if (principal === undefined && asMember) {
+      throw new RpcError(code.REFUSED, `EPERM: ${method} needs a member token (DAEMON_TOKEN inside a run)`);
     }
 
     const parsed = methods[method].params.safeParse(rawParams ?? undefined);
@@ -291,6 +292,8 @@ export class DaemonHandler implements RpcHandler {
         });
         return { member };
       }
+      case "member.tools":
+        return { tools: boardToolSchemas(this.#hub.get(principal!.board), principal!.handle) };
       case "member.tool": {
         const who = principal!;
         const board = this.#hub.get(who.board);

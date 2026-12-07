@@ -33,7 +33,8 @@ const specMethods = [
   "board.unsubscribe",
   "member.add",
   "member.retire",
-      "member.tool",
+  "member.tools",
+  "member.tool",
   "trace.events",
   "trace.subscribe",
 ];

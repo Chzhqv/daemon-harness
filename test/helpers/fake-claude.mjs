@@ -13,7 +13,9 @@
  *   {"parallel": ["<cmd>", ...]}  one model call with several Bash calls: like Claude Code, one
  *                                 assistant line per call, all with the same message id and usage
  *   {"resultUsage": {...}}        the usage the final result reports (default: one message's)
- *   {"mcp": {name, arguments}}    calls one tool of the MCP server named in --mcp-config, like Claude Code
+ *   {"mcp": {name, arguments}}    calls one tool of the MCP server named in --mcp-config, like Claude Code;
+ *                                 with `schema: true` its result also shows that tool's input schema,
+ *                                 as the server listed it
  *   {"background": "<command>"}   starts it in its own process group; like Claude Code, this process
  *                                 then stays up after its result for as long as the command runs
  *   {"afterBackground": {text, total, bare?}}  once that command ends, one more turn with its own
@@ -86,7 +88,7 @@ async function mcpCall(name, toolArgs) {
   const list = await ask(2, "tools/list", {});
   const res = await ask(3, "tools/call", { name, arguments: toolArgs });
   child.stdin.end();
-  return { tools: list.result.tools.map((t) => t.name), ...res.result };
+  return { tools: list.result.tools.map((t) => t.name), schema: list.result.tools.find((t) => t.name === name)?.inputSchema, ...res.result };
 }
 const usage = { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 2, cache_creation_input_tokens: 1 };
 for (const step of steps) {
@@ -128,7 +130,7 @@ for (const step of steps) {
     const callId = `toolu_${id}`;
     out({ type: "assistant", message: { id: `msg_${id}`, model: "claude-fake-1", content: [{ type: "tool_use", id: callId, name: `mcp__daemon__${step.mcp.name}`, input: step.mcp.arguments }], stop_reason: "tool_use", usage } });
     const r = await mcpCall(step.mcp.name, step.mcp.arguments);
-    out({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: callId, content: `${r.content[0].text}\n[tools: ${r.tools.join(",")}]`, is_error: r.isError === true } ] } });
+    out({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: callId, content: `${r.content[0].text}\n[tools: ${r.tools.join(",")}]${step.mcp.schema === true ? `\n[schema: ${JSON.stringify(r.schema)}]` : ""}`, is_error: r.isError === true } ] } });
   } else if (step.sleep !== undefined) {
     await new Promise((r) => setTimeout(r, step.sleep));
   } else if (step.error !== undefined) {

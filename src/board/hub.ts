@@ -29,6 +29,8 @@ export interface BoardHubOptions {
   defaultDriver?: Driver;
   /** For tests: a desktop already configured (with a fake runner), instead of `[desktop]`. */
   desktop?: Desktop;
+  /** For tests, which run from the sources: the built CLI that `daemon-board` and `daemon-mcp` start. */
+  cli?: string;
 }
 
 /** The CLI next to this module (dist/cli/main.js), which `daemon-board` runs; null when not built. */
@@ -49,6 +51,7 @@ export class BoardHub {
   readonly #tier: (id: string) => number | null;
   readonly #retireGraceMs: number | undefined;
   readonly #boards = new Map<BoardId, BoardRuntime>();
+  readonly #resolveOption: boolean;
   /** Set by the daemon once its HTTP door is open; runs started after that get member tokens. */
   memberAccess: MemberAccess | null = null;
 
@@ -56,10 +59,12 @@ export class BoardHub {
     this.#store = options.store;
     this.#paths = options.paths;
     this.#logMessage = options.logMessage;
+    this.#resolveOption = options.resolveModel !== undefined;
     this.#resolve = options.resolveModel ?? ((id) => this.#resolveFromConfig(id));
     this.#tier = options.modelTier ?? ((id) => this.#tierFromConfig(id));
     this.#retireGraceMs = options.retireGraceMs;
     this.#claude = options.claude;
+    this.#cli = options.cli;
     this.#defaultDriverOption = options.defaultDriver;
     this.#desktopOption = options.desktop;
     this.#desk = options.desktop ?? new Desktop({ screensDir: join(this.#paths.stateDir, "screens") });
@@ -101,6 +106,7 @@ export class BoardHub {
   }
 
   readonly #claude: ClaudeDriverConfig | undefined;
+  readonly #cli: string | undefined;
   #boardBin: string | null | undefined;
 
   #claudeConfig(): ClaudeDriverConfig {
@@ -115,7 +121,7 @@ export class BoardHub {
   /** Writes `<stateDir>/bin/daemon-board` once, pointing at this daemon's CLI. */
   #boardBinDir(): string | null {
     if (this.#boardBin !== undefined) return this.#boardBin;
-    const cli = builtCli();
+    const cli = this.#cli ?? builtCli();
     try {
       this.#boardBin = cli === null ? null : dirname(writeBoardCommand(join(this.#paths.stateDir, "bin"), process.execPath, cli));
     } catch (err) {
@@ -123,6 +129,16 @@ export class BoardHub {
       this.#boardBin = null;
     }
     return this.#boardBin;
+  }
+
+  /** One value of the config, read now; undefined when the config cannot be read. */
+  #fromConfig<T>(pick: (config: ReturnType<typeof loadConfig>) => T): T | undefined {
+    if (this.#resolveOption) return undefined; // tests that resolve models themselves have no config file
+    try {
+      return pick(loadConfig(this.#paths));
+    } catch {
+      return undefined;
+    }
   }
 
   #tierFromConfig(id: string): number | null {
@@ -134,10 +150,13 @@ export class BoardHub {
   }
 
   #resolveFromConfig(requested?: string): ResolvedModel {
-    const file = this.#paths.configFile;
+    // What this says can reach a member (a refused spawn), so it never names the config file.
     let model: ResolvedModel | null;
+    let providers: string[] = [];
     try {
-      model = resolveModel(loadConfig(this.#paths), requested);
+      const config = loadConfig(this.#paths);
+      providers = [...config.providers.keys()];
+      model = resolveModel(config, requested);
     } catch (err) {
       if (err instanceof ConfigError) throw new Error(`cannot resolve a model: ${err.message}`);
       throw err;
@@ -145,8 +164,8 @@ export class BoardHub {
     if (model === null) {
       throw new Error(
         requested === undefined
-          ? `no model given and no usable default_model in ${file}`
-          : `unknown model "${requested}": it must be <provider>/<model> with a provider defined in ${file}`,
+          ? "no model given, and the daemon's config names no usable default_model"
+          : `unknown model "${requested}": the daemon driver takes <provider>/<model>${providers.length > 0 ? `, with one of these providers: ${providers.join(", ")}` : ", and no provider is configured"}`,
       );
     }
     return model;
@@ -164,6 +183,8 @@ export class BoardHub {
       boardBin: () => this.#boardBinDir(),
       defaultDriver: () => this.#defaultDriver(),
       desktop: () => this.#desktop(),
+      defaultWorkerModel: () => this.#fromConfig((c) => c.defaultWorkerModel),
+      providerIds: () => this.#fromConfig((c) => [...c.providers.keys()]) ?? [],
       ...(this.#retireGraceMs !== undefined ? { retireGraceMs: this.#retireGraceMs } : {}),
     });
   }

@@ -10,7 +10,16 @@
  */
 import { rmSync } from "node:fs";
 import { join, resolve as resolvePath } from "node:path";
-import { CLAUDE_DEFAULT_PERMISSION_MODE, claudeAllowedTools, EFFORTS, type ClaudeDriverConfig, type ResolvedModel } from "../config.js";
+import {
+  CLAUDE_DEFAULT_PERMISSION_MODE,
+  CLAUDE_DEFAULT_WORKER_MODEL,
+  CLAUDE_MODEL_ALIASES,
+  claudeAllowedTools,
+  claudeDeniedTools,
+  EFFORTS,
+  type ClaudeDriverConfig,
+  type ResolvedModel,
+} from "../config.js";
 import { CLAUDE_SESSION_KIND, claudeBoardHelp, runClaude, writeMcpConfig, type ClaudeRunResult } from "./drivers/claude.js";
 import { runLoop, type RunLog, type RunResult } from "../agent/loop.js";
 import { COMPACTED_PREFIX, INTERRUPTED_TEXT } from "../agent/context.js";
@@ -46,7 +55,7 @@ import {
 import { BoardError } from "./errors.js";
 import { BoardFold, deliverable, type Deliverable, type FoldMember, type FoldThread } from "./fold.js";
 import { boardLedger } from "./ledger.js";
-import { memberPrompt, memberTools, renderPost } from "./member.js";
+import { boardToolSchemas, memberPrompt, memberTools, renderPost, type SpawnOffer } from "./member.js";
 import { boardSql, type SqlOutcome } from "./sql.js";
 import { cleanupWorktree, createWorktree, worktreeOf, WorktreeError, type WorktreeInfo } from "./worktree.js";
 import type { BoardStore } from "./store.js";
@@ -75,6 +84,10 @@ export interface BoardDeps {
   defaultDriver?: () => Driver;
   /** The machine's desktop, shared by every board, configured from `[desktop]`. */
   desktop?: () => Desktop;
+  /** The model of a daemon-driver worker added without one (`default_worker_model`); unset: the default model. */
+  defaultWorkerModel?: () => string | undefined;
+  /** The configured provider names, for the spawn tool's description. */
+  providerIds?: () => string[];
 }
 
 export type Driver = "daemon" | "claude";
@@ -300,9 +313,11 @@ export class BoardRuntime {
     const driver = params.driver ?? this.#deps.defaultDriver?.() ?? "daemon";
     if (!DRIVERS.includes(driver)) throw new BoardError("EINVALID", `driver "${String(driver)}" is not one of ${DRIVERS.join(", ")}`);
     // A Claude Code member's model is Claude Code's to resolve (an alias like sonnet, or an id).
+    // A worker added without a model gets the configured worker model, never the lead's default.
     let model: { id: string };
     try {
-      model = driver === "claude" ? { id: claudeModelId(params.model) } : this.#deps.resolveModel(params.model);
+      const asked = params.model ?? (permission === "worker" ? this.#workerModel(driver, ownerMember) : undefined);
+      model = driver === "claude" ? { id: claudeModelId(asked) } : this.#deps.resolveModel(asked);
     } catch (err) {
       throw new BoardError("EINVALID", describe(err));
     }
@@ -357,6 +372,74 @@ export class BoardRuntime {
       await cleanupWorktree(info); // nothing was done in it yet
       throw err;
     }
+  }
+
+  /**
+   * The model of a worker added without one: `[drivers.claude] worker_model` (default sonnet) for
+   * Claude Code, `default_worker_model` for the daemon driver (undefined: the default model). Below a
+   * worker, a Claude Code default that is not a lower tier gives way to the best tier that is.
+   */
+  #workerModel(driver: Driver, owner: FoldMember | null): string | undefined {
+    if (driver !== "claude") return this.#deps.defaultWorkerModel?.();
+    const configured = this.#deps.claude?.().workerModel ?? CLAUDE_DEFAULT_WORKER_MODEL;
+    if (owner === null || owner.permission !== "worker") return configured;
+    const allowed = this.#lowerClaudeModels(owner);
+    const tier = this.#deps.modelTier(claudeModelId(configured));
+    const mine = typeof owner.options["model"] === "string" ? this.#deps.modelTier(owner.options["model"]) : null;
+    if (tier !== null && mine !== null && tier < mine) return configured;
+    return allowed.at(-1) ?? configured; // none allowed: the tier rule refuses it, with its own message
+  }
+
+  /** The Claude Code models on a strictly lower tier than `owner`'s own, cheapest first. */
+  #lowerClaudeModels(owner: FoldMember): string[] {
+    const mine = typeof owner.options["model"] === "string" ? this.#deps.modelTier(owner.options["model"]) : null;
+    if (mine === null) return [];
+    return CLAUDE_MODEL_ALIASES.filter((a) => {
+      const t = this.#deps.modelTier(claudeModelId(a));
+      return t !== null && t < mine;
+    });
+  }
+
+  /**
+   * What `handle` may ask of member_spawn, or null when it can start nobody. A driver is offered only
+   * when it can run here (Claude Code needs the network door, the daemon driver a model that
+   * resolves), and a worker only the models on a lower tier than its own.
+   */
+  spawnOffer(handle: Handle): SpawnOffer | null {
+    const m = this.fold.members.get(handle);
+    if (m === undefined || m.retired !== null) return null;
+    const worker = m.permission !== "orchestrator";
+    const mine = typeof m.options["model"] === "string" ? this.#deps.modelTier(m.options["model"]) : null;
+    if (worker && mine === null) return null; // no known tier: nothing is provably cheaper
+    let daemonDefault: string | null = null;
+    try {
+      daemonDefault = this.#deps.resolveModel(this.#deps.defaultWorkerModel?.()).id;
+    } catch {
+      daemonDefault = null; // no usable provider: the daemon driver cannot run a worker here
+    }
+    const claudeModels = worker ? this.#lowerClaudeModels(m) : [...CLAUDE_MODEL_ALIASES];
+    const usable = new Set<Driver>();
+    if ((this.#deps.memberAccess?.() ?? null) !== null && claudeModels.length > 0) usable.add("claude");
+    // Below a worker the daemon driver needs a default that is itself a lower tier, or a named model.
+    if (daemonDefault !== null && (!worker || (mine !== null && mine > 1))) usable.add("daemon");
+    const first = this.#deps.defaultDriver?.() ?? "daemon";
+    const drivers = [...DRIVERS].sort((a, b) => Number(b === first) - Number(a === first)).filter((d) => usable.has(d));
+    if (drivers.length === 0) return null;
+    const desktop = !worker && usable.has("claude") && this.#deps.desktop?.().unavailable() === null;
+    return {
+      drivers,
+      claudeModels,
+      claudeDefault: usable.has("claude") ? (this.#workerModel("claude", m) ?? CLAUDE_DEFAULT_WORKER_MODEL) : CLAUDE_DEFAULT_WORKER_MODEL,
+      providers: this.#deps.providerIds?.() ?? [],
+      daemonDefault,
+      lowerOnly: worker,
+      desktop,
+    };
+  }
+
+  /** The next handle `<prefix><n>` that no member, active or retired, has had. */
+  freeHandle(prefix: string): Handle {
+    for (let n = 1; ; n++) if (!this.fold.members.has(`${prefix}${n}`)) return `${prefix}${n}`;
   }
 
   /** The worktree a member works in, or null. */
@@ -421,7 +504,7 @@ export class BoardRuntime {
         log: this.#runLog(handle),
         ...(env !== undefined ? { env } : {}),
         tools: memberTools(this, handle),
-        systemPrompt: memberPrompt(this.fold, handle),
+        systemPrompt: memberPrompt(this.fold, handle, this.spawnOffer(handle) !== null),
         model,
         cwd: m.cwd,
         home: this.#deps.paths.home,
@@ -446,7 +529,7 @@ export class BoardRuntime {
       return {
         reason: "error",
         error:
-          'a Claude Code member reaches the board through the daemon\'s network door, which is off: add [server] http = "127.0.0.1:7700" to ~/.daemon/config.toml and restart the daemon',
+          'a Claude Code member reaches the board through the daemon\'s network door, which is off: the human must turn it on ([server] http in the daemon\'s config, see the README) and restart the daemon',
       };
     }
     const cfg = this.#deps.claude?.() ?? {};
@@ -486,7 +569,8 @@ export class BoardRuntime {
     };
     // The board tools as Claude Code tools (mcp__daemon__*), through a config only this run can read.
     const mcpFile = join(this.#deps.paths.stateDir, "mcp", `${formatBoardId(this.id)}-${handle}.json`);
-    const mcpConfig = bin !== null ? writeMcpConfig(mcpFile, bin, { ...env, ...(m.options["desktop"] === true ? { DAEMON_DESKTOP: "1" } : {}) }) : undefined;
+    const mcpConfig = bin !== null ? writeMcpConfig(mcpFile, bin, env) : undefined;
+    const toolNames = boardToolSchemas(this, handle).map((t) => t.name);
     const append = (event: Parameters<BoardStore["appendTrace"]>[2]): void => {
       this.#store.appendTrace(this.id, handle, event);
     };
@@ -495,12 +579,13 @@ export class BoardRuntime {
         command: cfg.command ?? "claude",
         permissionMode: cfg.permissionMode ?? CLAUDE_DEFAULT_PERMISSION_MODE,
         allowedTools: claudeAllowedTools(cfg),
+        deniedTools: claudeDeniedTools(this.#deps.paths),
         cwd: m.cwd,
         env: { ...env, ...(bin !== null ? { PATH: `${bin}:${process.env["PATH"] ?? ""}` } : {}) },
         ...(alias !== "default" ? { model: alias } : {}),
         ...(resume !== undefined ? { sessionId: resume, sessionCostMicros: sessionCost } : {}),
         ...(mcpConfig !== undefined ? { mcpConfig } : {}),
-        systemPrompt: `${memberPrompt(this.fold, handle)}\n\n${claudeBoardHelp(m.options["desktop"] === true, (cfg.permissionMode ?? CLAUDE_DEFAULT_PERMISSION_MODE) !== "bypassPermissions")}`,
+        systemPrompt: `${memberPrompt(this.fold, handle, toolNames.includes("member_spawn"))}\n\n${claudeBoardHelp(toolNames, m.options["desktop"] === true, (cfg.permissionMode ?? CLAUDE_DEFAULT_PERMISSION_MODE) !== "bypassPermissions")}`,
         input,
         processGroupsDir: this.#deps.paths.processGroupsDir,
         ...(cfg.resultGraceMs !== undefined ? { resultGraceMs: cfg.resultGraceMs } : {}),

@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { startFakeModel, type FakeModel } from "../../../test/helpers/fake-model.js";
-import type { ResolvedModel } from "../../config.js";
+import type { ClaudeDriverConfig, ResolvedModel } from "../../config.js";
 import { DaemonHandler, type DaemonControl } from "../../daemon/handler.js";
 import { openHttpDoor, type HttpDoor } from "../../daemon/http.js";
 import { ThreadRegistry } from "../../daemon/registry.js";
@@ -23,9 +23,12 @@ import type { BoardRuntime } from "../board.js";
 import { BoardHub } from "../hub.js";
 import { BoardStore } from "../store.js";
 import { claudeArgs, writeBoardCommand } from "./claude.js";
+import { boardTool, boardToolSchemas, memberPrompt } from "../member.js";
 import { Desktop, type DesktopRunner } from "../../desktop/desktop.js";
 
 const FAKE = fileURLToPath(new URL("../../../test/helpers/fake-claude.mjs", import.meta.url));
+/** The built CLI (test/setup/build.ts builds it before any test): the board's MCP server runs from it. */
+const CLI = fileURLToPath(new URL("../../../dist/cli/main.js", import.meta.url));
 
 let root: string;
 let paths: StatePaths;
@@ -37,6 +40,9 @@ let work: string;
 let scenario: string;
 let log: string;
 let desktop: Desktop;
+/** False: no provider is configured, so the daemon driver cannot run anyone. */
+let providers: boolean;
+let claudeConfig: ClaudeDriverConfig;
 
 async function until(cond: () => boolean, what: string, ms = 10_000): Promise<void> {
   const end = Date.now() + ms;
@@ -98,6 +104,8 @@ beforeEach(async () => {
   process.env["FAKE_CLAUDE_SCENARIO"] = scenario;
   process.env["FAKE_CLAUDE_LOG"] = log;
   fake = await startFakeModel();
+  providers = true;
+  claudeConfig = { command: FAKE, resultGraceMs: 500 };
   desktop = new Desktop({ screensDir: join(paths.stateDir, "screens"), runner: fakeScreen });
   desktop.configure({ enabled: true, display: ":9" });
   store = BoardStore.open(join(paths.stateDir, "daemon.db"));
@@ -105,9 +113,13 @@ beforeEach(async () => {
     store,
     paths,
     logMessage: () => {},
-    resolveModel: (): ResolvedModel => ({ id: "fake/fake-model", provider: { id: "fake", url: fake.url }, upstream: "fake-model" }),
-    modelTier: (id) => (id.includes("haiku") ? 1 : id.includes("sonnet") ? 2 : id.includes("opus") ? 3 : null),
-    claude: { command: FAKE, resultGraceMs: 500 },
+    resolveModel: (): ResolvedModel => {
+      if (!providers) throw new Error("no model given, and the daemon's config names no usable default_model");
+      return { id: "fake/fake-model", provider: { id: "fake", url: fake.url }, upstream: "fake-model" };
+    },
+    modelTier: (id) => (id.includes("haiku") ? 1 : id.includes("sonnet") ? 2 : /opus|fable/.test(id) ? 3 : null),
+    claude: claudeConfig,
+    cli: CLI,
     desktop,
   });
   const control: DaemonControl = { info: { version: "t", build: "t", pid: 1, started_ms: Date.now() }, connections: 0, stopping: false, shutdown: () => {} };
@@ -193,7 +205,7 @@ describe("a Claude Code member", () => {
     await until(() => settles(b, "w1").length === 2, "run 2");
     const [one, two] = await runs();
     expect(one!.args).not.toContain("--resume");
-    expect(one!.args).not.toContain("--model"); // claude/default: Claude Code picks
+    expect(one!.args[one!.args.indexOf("--model") + 1]).toBe("sonnet"); // a worker added without a model: the worker default
     expect(two!.args[two!.args.indexOf("--resume") + 1]).toMatch(/^sess-w1-/);
     expect(two!.input).toMatch(/second task/);
     expect(two!.input).not.toMatch(/first task|\[environment\]/);
@@ -467,7 +479,8 @@ describe("a Claude Code member", () => {
     b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
     b.post({ author: "human", thread: "general", body: "go", wake: ["w1"] });
     await until(() => settles(b, "w1").length === 1, "the run");
-    expect(settles(b, "w1")[0]).toMatch(/network door, which is off: add \[server\] http/);
+    expect(settles(b, "w1")[0]).toMatch(/network door, which is off: the human must turn it on/);
+    expect(settles(b, "w1")[0]).not.toMatch(/config\.toml|\.daemon\//); // a member reads this: it names no file
     expect(await runs()).toEqual([]);
   });
 
@@ -486,7 +499,7 @@ describe("a Claude Code member", () => {
     expect([lead.driver, lead.options["model"]]).toEqual(["claude", "claude/default"]);
     b.addMember({ handle: "w1", permission: "worker" });
     b.addMember({ handle: "w2", permission: "worker", driver: "daemon" });
-    expect(b.fold.members.get("w1")!.driver).toBe("claude");
+    expect([b.fold.members.get("w1")!.driver, b.fold.members.get("w1")!.options["model"]]).toEqual(["claude", "claude/sonnet"]);
     expect([b.fold.members.get("w2")!.driver, b.fold.members.get("w2")!.options["model"]]).toEqual(["daemon", "fake/fake-model"]);
     h2.closeAll();
   });
@@ -494,9 +507,143 @@ describe("a Claude Code member", () => {
   it("keeps the tier rule: a worker spawns only a lower tier of Claude Code", () => {
     b.addMember({ handle: "boss", permission: "worker", driver: "claude", model: "sonnet" });
     expect(() => b.addMember({ handle: "c1", permission: "worker", driver: "claude", model: "opus", owner: "boss" })).toThrow(/lower-tier/);
-    expect(() => b.addMember({ handle: "c2", permission: "worker", driver: "claude", owner: "boss" })).toThrow(/claude\/default has no known tier/);
+    // Without a model, below a sonnet worker: the worker default (sonnet) is not lower, so the best lower tier.
+    expect(b.addMember({ handle: "c2", permission: "worker", driver: "claude", owner: "boss" }).options["model"]).toBe("claude/haiku");
     expect(b.addMember({ handle: "c3", permission: "worker", driver: "claude", model: "haiku", owner: "boss" })).toMatchObject({ driver: "claude" });
     expect(() => b.addMember({ handle: "c4", permission: "worker", driver: "nope" as never })).toThrow(/driver "nope"/);
+  });
+});
+
+describe("the spawn tool of a Claude Code member", () => {
+  let b: BoardRuntime;
+  const results = (handle: string): string[] =>
+    store
+      .traceEnvelopes(b.id, handle)
+      .flatMap((t) => (t.event.type === "tool_result" ? [t.event.content.map((c) => (c.type === "text" ? c.text : "")).join("")] : []));
+  const spawnSchemaOf = (handle: string): { properties: Record<string, { enum?: string[]; description?: string }>; required: string[] } =>
+    boardToolSchemas(b, handle).find((t) => t.name === "member_spawn")!.parameters as never;
+
+  it("offers a lead with no provider only Claude Code and its models, so the daemon driver cannot be chosen", async () => {
+    providers = false; // like a config with default_driver = "claude" and no [providers]
+    desktop.configure({ enabled: false });
+    b = hub.create({ cwd: work, leadDriver: "claude", leadModel: "haiku" });
+    await script({
+      lead: [
+        [
+          // What the lead did before this was fixed: the daemon driver with a Claude Code model name.
+          { mcp: { name: "member_spawn", arguments: { handle: "w1", brief: "make a.txt", driver: "daemon", model: "haiku" }, schema: true } },
+          { mcp: { name: "member_spawn", arguments: { brief: "make a.txt", model: "haiku" } } },
+          { text: "spawned" },
+        ],
+      ],
+      w1: [[{ text: "done" }]],
+    });
+    b.post({ author: "human", thread: "main", body: "start a worker", wake: ["lead"] });
+    await until(() => settles(b, "lead").length === 1, "the lead's run");
+    const [refused, spawned] = results("lead");
+
+    // The schema Claude Code was given, over MCP: no driver to pick, and only Claude Code's models.
+    const schema = JSON.parse(/\[schema: (.*)\]$/s.exec(refused!)![1]!) as ReturnType<typeof spawnSchemaOf>;
+    expect(Object.keys(schema.properties).sort()).toEqual(["brief", "effort", "handle", "model", "repo", "workspace"]);
+    expect(schema.properties["model"]!.enum).toEqual(["haiku", "sonnet", "opus", "fable"]);
+    expect(schema.required).toEqual(["brief"]);
+    expect(schema).toEqual(spawnSchemaOf("lead"));
+
+    // A model that ignores the schema is told what to do, and nothing points it at the daemon's config.
+    expect(refused).toMatch(/^EINVALID: driver "daemon" cannot be used here; leave driver out \(it is "claude"\)/);
+    expect(refused).not.toMatch(/config\.toml|\.daemon|provider/);
+    // Without a handle the worker is the next free w<n>, on the model that was asked for.
+    expect(spawned).toMatch(/^spawned @w1 \(claude\/haiku\); brief posted #\d+ in #general/);
+    expect(b.fold.members.get("w1")).toMatchObject({ driver: "claude", owner: "lead" });
+  });
+
+  it("offers both drivers when both can run, the default first, and says which model goes with which", () => {
+    b = hub.create({ cwd: work, leadDriver: "claude", leadModel: "sonnet" });
+    const s = spawnSchemaOf("lead");
+    expect(s.properties["driver"]!.enum).toEqual(["daemon", "claude"]); // this hub's default driver is the daemon's
+    expect(s.properties["model"]!.enum).toBeUndefined();
+    expect(s.properties["model"]!.description).toMatch(/Driver "claude": one of haiku, sonnet, opus, fable \(default sonnet\)\. Driver "daemon": "<provider>\/<model>"; omit for fake\/fake-model/);
+    expect(Object.keys(s.properties)).toContain("desktop"); // a lead may give the desktop while it is on
+  });
+
+  it("gives a spawn with no model the configured worker model", async () => {
+    providers = false;
+    b = hub.create({ cwd: work, leadDriver: "claude", leadModel: "opus" });
+    expect((await boardTool(b, "lead", "member_spawn", { brief: "a task" }, new AbortController().signal))!.text).toMatch(/^spawned @w1 \(claude\/sonnet\)/);
+    claudeConfig.workerModel = "haiku"; // [drivers.claude] worker_model, read at each spawn
+    expect((await boardTool(b, "lead", "member_spawn", { brief: "a task" }, new AbortController().signal))!.text).toMatch(/^spawned @w2 \(claude\/haiku\)/);
+    expect(spawnSchemaOf("lead").properties["model"]!.description).toMatch(/^Default haiku\./);
+    // The human's `member add` without a model gets it too; a lead added without one keeps Claude Code's own default.
+    expect(b.addMember({ handle: "w9", permission: "worker" , driver: "claude" }).options["model"]).toBe("claude/haiku");
+    expect(b.fold.members.get("lead")!.options["model"]).toBe("claude/opus");
+    await hub.interruptAll();
+  });
+
+  it("offers a worker only cheaper models, and none to a worker on the cheapest", async () => {
+    providers = false;
+    b = hub.create({ cwd: work, lead: false });
+    b.addMember({ handle: "mid", permission: "worker", driver: "claude", model: "sonnet" });
+    b.addMember({ handle: "low", permission: "worker", driver: "claude", model: "haiku" });
+    const s = spawnSchemaOf("mid");
+    expect(s.properties["model"]!.enum).toEqual(["haiku"]);
+    expect(s.properties["model"]!.description).toBe("Default haiku. Only a cheaper model tier than your own.");
+    expect(Object.keys(s.properties)).not.toContain("desktop"); // only a lead gives the desktop
+    // Nothing is cheaper than haiku: no spawn tool, no retire tool, and the prompt does not mention them.
+    expect(boardToolSchemas(b, "low").map((t) => t.name)).toEqual(["board_post", "board_read", "board_sql", "skill"]);
+    expect(memberPrompt(b.fold, "low", b.spawnOffer("low") !== null)).not.toMatch(/member_spawn/);
+    expect(memberPrompt(b.fold, "mid", b.spawnOffer("mid") !== null)).toMatch(/member_spawn/);
+    await expect(boardTool(b, "low", "member_spawn", { brief: "x" }, new AbortController().signal)).rejects.toThrow(/no cheaper model tier/);
+    await expect(boardTool(b, "mid", "member_spawn", { brief: "x", model: "opus" }, new AbortController().signal)).rejects.toThrow(/use one of haiku/);
+    await hub.interruptAll();
+  });
+});
+
+describe("the daemon's own files", () => {
+  it("are denied to every Claude Code run, and nothing a member is told names them", async () => {
+    const b = hub.create({ cwd: work, lead: false });
+    await script({ w1: [[{ text: "hello" }]] });
+    b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
+    b.post({ author: "human", thread: "general", body: "go", wake: ["w1"] });
+    await until(() => settles(b, "w1").length === 1, "the run");
+    const [run] = await runs();
+    const at = run!.args.indexOf("--disallowedTools");
+    const denied = run!.args.slice(at + 1, run!.args.findIndex((a, i) => i > at && a.startsWith("--")));
+    const home = paths.home;
+    expect(denied).toEqual([
+      `Read(/${home}/.daemon/**)`,
+      `Edit(/${home}/.daemon/**)`,
+      `Read(/${paths.stateDir}/token)`,
+      `Edit(/${paths.stateDir}/token)`,
+      `Read(/${paths.stateDir}/daemon.db*)`,
+      `Edit(/${paths.stateDir}/daemon.db*)`,
+      `Read(/${paths.stateDir}/mcp/**)`,
+      `Edit(/${paths.stateDir}/mcp/**)`,
+      "Bash(*/.daemon*)",
+      "Bash(*daemon-harness/token*)",
+      "Bash(*daemon-harness/daemon.db*)",
+      "Bash(*daemon-harness/mcp/*)",
+    ]);
+    // Its own board command lives in the state folder too, and no rule may catch it.
+    expect(denied.some((d) => `Bash(${run!.path0}/daemon-board board_read)`.includes(d.slice(6, -2)))).toBe(false);
+    const prompt = run!.args[run!.args.indexOf("--append-system-prompt") + 1]!;
+    expect(prompt).toMatch(/The daemon's own files \(its config, token and database\) are not yours to read/);
+    expect(prompt).not.toMatch(/config\.toml/);
+  });
+});
+
+describe("what a member is told about models", () => {
+  it("names the providers, never the config file", () => {
+    // A hub that reads the real config path of this test's home: there is none, so no provider.
+    const h2 = new BoardHub({ store, paths, logMessage: () => {} });
+    let said = "";
+    try {
+      h2.create({ cwd: work, leadDriver: "daemon", leadModel: "haiku" });
+    } catch (err) {
+      said = err instanceof Error ? err.message : String(err);
+    }
+    expect(said).toBe('unknown model "haiku": the daemon driver takes <provider>/<model>, and no provider is configured');
+    expect(() => h2.create({ cwd: work, leadDriver: "daemon" })).toThrow(/^no model given, and the daemon's config names no usable default_model$/);
+    h2.closeAll();
   });
 });
 

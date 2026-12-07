@@ -2,7 +2,7 @@
  * The board commands of the CLI. Each returns its exit code and prints only through `Output`.
  * Exit codes: 0 fine, 1 refused or failed, 2 usage or the daemon cannot be reached.
  */
-import { serveMcp } from "./mcp.js";
+import { serveMcp, type BoardToolSchema } from "./mcp.js";
 import type { StatePaths } from "../paths.js";
 import { formatBoardId, type BoardId, type BoardLedger } from "../proto/board.js";
 import { nativeParts } from "../proto/events.js";
@@ -382,8 +382,8 @@ export async function followLog(
 /** Why a member's board-tool call could not even be asked. */
 class CannotAsk extends Error {}
 
-/** One board tool, as the run's member, through the daemon's network door. */
-async function callMemberTool(name: string, args: unknown): Promise<{ text: string; isError: boolean }> {
+/** One call as the run's member, through the daemon's network door. */
+async function askAsMember<T>(method: string, params: unknown): Promise<{ result?: T; error?: { message: string }; status: number }> {
   const url = process.env["DAEMON_URL"];
   const token = process.env["DAEMON_TOKEN"];
   if (url === undefined || token === undefined || url === "" || token === "") {
@@ -394,16 +394,29 @@ async function callMemberTool(name: string, args: unknown): Promise<{ text: stri
     res = await fetch(`${url.replace(/\/$/, "")}/rpc`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "member.tool", params: { name, args } }),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
     });
   } catch (err) {
     throw new CannotAsk(`cannot reach the daemon at ${url}: ${err instanceof Error ? err.message : String(err)}`);
   }
   if (res.status === 401) throw new CannotAsk("the daemon refused the token: it is good only while this member's run lasts");
-  const body = (await res.json().catch(() => null)) as { result?: { text: string; is_error: boolean }; error?: { message: string } } | null;
-  if (body?.result !== undefined) return { text: body.result.text, isError: body.result.is_error };
-  if (body?.error !== undefined) return { text: body.error.message, isError: true };
-  throw new CannotAsk(`the daemon answered HTTP ${res.status}`);
+  const body = (await res.json().catch(() => null)) as { result?: T; error?: { message: string } } | null;
+  return { ...(body?.result !== undefined ? { result: body.result } : {}), ...(body?.error !== undefined ? { error: body.error } : {}), status: res.status };
+}
+
+/** One board tool, as the run's member. */
+async function callMemberTool(name: string, args: unknown): Promise<{ text: string; isError: boolean }> {
+  const r = await askAsMember<{ text: string; is_error: boolean }>("member.tool", { name, args });
+  if (r.result !== undefined) return { text: r.result.text, isError: r.result.is_error };
+  if (r.error !== undefined) return { text: r.error.message, isError: true };
+  throw new CannotAsk(`the daemon answered HTTP ${r.status}`);
+}
+
+/** The board tools the run's member is offered, as the daemon builds them for it. */
+async function memberToolSchemas(): Promise<BoardToolSchema[]> {
+  const r = await askAsMember<{ tools: BoardToolSchema[] }>("member.tools", {});
+  if (r.result !== undefined) return r.result.tools;
+  throw new CannotAsk(r.error?.message ?? `the daemon answered HTTP ${r.status}`);
 }
 
 /**
@@ -442,7 +455,7 @@ export async function memberMcp(): Promise<number> {
   await serveMcp({
     input: process.stdin,
     output: process.stdout,
-    desktop: process.env["DAEMON_DESKTOP"] === "1",
+    tools: memberToolSchemas,
     call: async (name, args) => {
       try {
         return await callMemberTool(name, args);

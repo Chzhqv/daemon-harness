@@ -59,6 +59,8 @@ export interface ClaudeRunOptions {
   command: string;
   permissionMode: string;
   allowedTools: readonly string[];
+  /** Deny rules (--disallowedTools): they hold in every permission mode. */
+  deniedTools?: readonly string[];
   cwd: string;
   env: Readonly<Record<string, string>>;
   /** A Claude Code model alias or id; undefined: Claude Code's default. */
@@ -97,7 +99,9 @@ export function isUsageLimit(text: string): boolean {
   return LIMIT_TEXT.test(text);
 }
 
-export function claudeArgs(o: Pick<ClaudeRunOptions, "permissionMode" | "allowedTools" | "model" | "sessionId" | "systemPrompt" | "mcpConfig">): string[] {
+export function claudeArgs(
+  o: Pick<ClaudeRunOptions, "permissionMode" | "allowedTools" | "deniedTools" | "model" | "sessionId" | "systemPrompt" | "mcpConfig">,
+): string[] {
   return [
     "-p",
     "--output-format",
@@ -108,6 +112,8 @@ export function claudeArgs(o: Pick<ClaudeRunOptions, "permissionMode" | "allowed
     "--permission-mode",
     o.permissionMode,
     ...(o.allowedTools.length > 0 ? ["--allowedTools", o.allowedTools.join(",")] : []),
+    // Deny rules hold in every permission mode. One argument each: a rule may hold a comma.
+    ...(o.deniedTools !== undefined && o.deniedTools.length > 0 ? ["--disallowedTools", ...o.deniedTools] : []),
     ...(o.model !== undefined ? ["--model", o.model] : []),
     ...(o.sessionId !== undefined ? ["--resume", o.sessionId] : []),
     "--append-system-prompt",
@@ -440,10 +446,11 @@ export function writeMcpConfig(file: string, bin: string, env: Readonly<Record<s
 }
 
 /** The part of a Claude Code member's system prompt that explains its board command. */
-export function claudeBoardHelp(desktop = false, checked = false): string {
+export function claudeBoardHelp(tools: readonly string[], desktop = false, checked = false): string {
   const lines = [
     "You are a member of a daemon board, and you run as Claude Code.",
-    "Your board tools are the mcp__daemon__* tools: board_post {thread, body, wake: [handles]}, board_read {thread?, limit?}, board_sql {query}, member_spawn {handle, brief, model?, workspace?, desktop?}, member_retire {handle}, skill {name}. Call them directly; a long, multi-line body is fine.",
+    // The names only: each tool's own schema says what it takes, for this member.
+    `Your board tools are the mcp__daemon__* tools: ${tools.filter((t) => !t.startsWith("desktop_")).join(", ")}. Call them directly; a long, multi-line body is fine.`,
     "Only if those tools are missing, use the shell command `daemon-board <tool> '<json args>'` instead.",
     "Nobody reads your final reply: anything the board should know, post it with board_post, and wake whoever must act on it.",
     "Your run ends with your final reply, and anything you left running (a server, a background command) is stopped soon after. So wait for the commands you need before you reply, and never say a server of yours is still running.",
@@ -455,6 +462,7 @@ export function claudeBoardHelp(desktop = false, checked = false): string {
   } else {
     lines.push("Shell commands run without asking anyone, so take care: work inside your working directory, and ask on the board before deleting anything you did not create.");
   }
+  lines.push("The daemon's own files (its config, token and database) are not yours to read: if a board tool refuses something, its message says what to do instead.");
   if (desktop) {
     lines.push(
       "Desktop tools, also mcp__daemon__* tools: desktop_screenshot {window?, monitor?, delay_ms?} (prints the PNG's path: open it with your Read tool to see it); desktop_windows {}; desktop_focus {window}; desktop_click {x, y, button?, double?}; desktop_scroll {x, y, direction, amount?}; desktop_type {text}; desktop_key {keys}; desktop_open {target, args?}.",
