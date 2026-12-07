@@ -2,12 +2,12 @@
  * The daemon as a real process: lock, start order, serving, shutdown and surviving. Every daemon here
  * is `runDaemon` from the built dist/, in its own process, with only PATH and HOME in its environment.
  */
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { processStartTime } from "../agent/tools/shell.js";
 import { statePaths, type StatePaths } from "../paths.js";
 import { nativeToolCall } from "../proto/events.js";
@@ -253,15 +253,6 @@ const FINISHED_RUN = [
 ];
 
 // ------------------------------------------------------------------ lifecycle
-
-beforeAll(() => {
-  execFileSync("npm", ["run", "build"], {
-    cwd: ROOT,
-    env: { ...process.env, PATH },
-    stdio: "pipe",
-    timeout: 180_000,
-  });
-}, 200_000);
 
 afterEach(async () => {
   for (const client of clients.splice(0)) {

@@ -5,13 +5,13 @@
  * paths are limited to 108 bytes), its own fake model and daemon. Every wait has a deadline and every
  * process and directory is cleaned up in afterEach, also when the test failed.
  */
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { startFakeModel, type FakeModel } from "../../test/helpers/fake-model.js";
 import { eventsFile, statePaths } from "../paths.js";
 import { NO_DAEMON_MESSAGE, connectDaemon } from "./connect.js";
@@ -618,10 +618,6 @@ async function teardown(ctx: Ctx): Promise<void> {
 }
 
 let ctx: Ctx | undefined;
-
-beforeAll(() => {
-  execFileSync("npm", ["run", "build"], { cwd: REPO, env: process.env, stdio: "pipe" });
-}, 180_000);
 
 beforeEach(async () => {
   ctx = await setup();

@@ -3,12 +3,12 @@
  * its own HOME under /tmp (socket paths are limited to 108 bytes), its own fake model and its own
  * daemon. Every wait has a deadline; every process is cleaned up in afterEach.
  */
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { startFakeModel, type FakeModel } from "../../test/helpers/fake-model.js";
 import { NO_DAEMON_MESSAGE } from "./connect.js";
 import { statePaths } from "../paths.js";
@@ -259,10 +259,6 @@ async function teardown(ctx: Ctx): Promise<void> {
 }
 
 let ctx: Ctx | undefined;
-
-beforeAll(() => {
-  execFileSync("npm", ["run", "build"], { cwd: REPO, env: process.env, stdio: "pipe" });
-}, 180_000);
 
 beforeEach(async () => {
   ctx = await setup();
