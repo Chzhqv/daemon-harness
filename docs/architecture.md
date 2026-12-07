@@ -413,3 +413,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-07 | App member cards: "Now" box from the trace tail (`trace.events` after the last seq read) |
 | 2026-12-07 | Claude Code members: board tools over MCP (`daemon member-mcp`), per-run cost from the session total, usage-limit hold without a cascade, curl and board tools always allowed |
 | 2026-12-07 | Claude Code members default to `permission_mode = "bypassPermissions"`; `acceptEdits` keeps the allow list |
+| 2026-12-07 | App members panel: built once per board, refresh swaps only the cards (scroll and form kept) |
