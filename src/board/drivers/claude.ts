@@ -7,14 +7,18 @@
  *   keeps its own history; the session id is recorded as a `context` row of kind "claude_session".
  * - Its stream-json output becomes the member's trace: `assistant_message` and `tool_result` rows, in
  *   the same shapes as a daemon member's, with the run's cost from the final `result`.
- * - Board tools are reached from Claude Code's shell: `daemon-board <tool> '<json>'`, a small script
- *   that calls `member.tool` on the daemon's network door with the run's member token.
+ * - Board tools are Claude Code tools: a small MCP server (`daemon member-mcp`, as `daemon-mcp`) offers
+ *   them as `mcp__daemon__board_post` and so on, and calls `member.tool` on the daemon's network door
+ *   with the run's member token. The shell command `daemon-board <tool> '<json>'` does the same.
+ * - Claude Code reports the whole session's cost when a run ends; the run's own cost is that total less
+ *   the total the run started from, and the total is kept in the usage as `session_cost_usd_micros`.
+ * - A run stopped by Claude Code's usage limit is marked `limited`, so the board holds the member.
  * - The process runs in its own process group, recorded like a shell command's, so a stop kills all of
  *   it and a crash's leftovers are killed at the next start.
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { mkdirSync, unlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { processStartTime } from "../../agent/tools/shell.js";
 import { emptyUsage, nativeToolCall, type Content, type SettleReason, type Stop, type Usage } from "../../proto/events.js";
@@ -39,6 +43,10 @@ export interface ClaudeRunOptions {
   model?: string;
   /** The session to continue. */
   sessionId?: string;
+  /** What that session had cost before this run (micro-dollars): Claude Code reports a session's total. */
+  sessionCostMicros?: number;
+  /** An MCP config file giving the board's tools; none: no MCP servers at all. */
+  mcpConfig?: string;
   systemPrompt: string;
   input: string;
   processGroupsDir: string;
@@ -53,9 +61,19 @@ export interface ClaudeRunResult {
   sessionId?: string;
   /** `--resume` named a session Claude Code no longer has; run again without it. */
   resumeFailed?: boolean;
+  /** Stopped by a usage limit: trying again before it resets fails the same way. */
+  limited?: boolean;
 }
 
-export function claudeArgs(o: Pick<ClaudeRunOptions, "permissionMode" | "allowedTools" | "model" | "sessionId" | "systemPrompt">): string[] {
+/** How Claude Code says a usage or rate limit stopped it. */
+const LIMIT_TEXT = /hit your .*limit|usage limit|limit reached|rate limit|out of extra usage/i;
+
+/** True when Claude Code's error says a usage limit stopped it. */
+export function isUsageLimit(text: string): boolean {
+  return LIMIT_TEXT.test(text);
+}
+
+export function claudeArgs(o: Pick<ClaudeRunOptions, "permissionMode" | "allowedTools" | "model" | "sessionId" | "systemPrompt" | "mcpConfig">): string[] {
   return [
     "-p",
     "--output-format",
@@ -70,10 +88,10 @@ export function claudeArgs(o: Pick<ClaudeRunOptions, "permissionMode" | "allowed
     ...(o.sessionId !== undefined ? ["--resume", o.sessionId] : []),
     "--append-system-prompt",
     o.systemPrompt,
-    // Only the tools Claude Code has itself; the board is reached through daemon-board.
+    // Only the board's MCP server (or none): never the user's own MCP servers.
     "--strict-mcp-config",
     "--mcp-config",
-    '{"mcpServers":{}}',
+    o.mcpConfig ?? '{"mcpServers":{}}',
   ];
 }
 
@@ -251,8 +269,14 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
           return;
         }
         case "result": {
-          const costMicros = Math.round((typeof m["total_cost_usd"] === "number" ? m["total_cost_usd"] : 0) * 1_000_000);
-          if (pending !== null) pending.usage.cost_usd_micros += costMicros;
+          // The session's total so far; a resumed session's total includes its earlier runs.
+          const total = Math.round((typeof m["total_cost_usd"] === "number" ? m["total_cost_usd"] : 0) * 1_000_000);
+          const resumed = o.sessionId !== undefined && sessionId === o.sessionId;
+          const costMicros = resumed ? Math.max(0, total - (o.sessionCostMicros ?? 0)) : total;
+          if (pending !== null) {
+            pending.usage.cost_usd_micros += costMicros;
+            pending.usage["session_cost_usd_micros"] = total;
+          }
           flush();
           result = { isError: m["is_error"] === true, text: typeof m["result"] === "string" ? m["result"] : String(m["subtype"] ?? ""), costMicros };
           return;
@@ -279,7 +303,7 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
         return;
       }
       if (result.isError) {
-        finish({ reason: "error", error: `claude: ${result.text.slice(0, 500) || "error"}` });
+        finish({ reason: "error", error: `claude: ${result.text.slice(0, 500) || "error"}`, ...(isUsageLimit(result.text) ? { limited: true } : {}) });
         return;
       }
       finish({ reason: "done" });
@@ -293,21 +317,33 @@ export function writeBoardCommand(dir: string, node: string, cli: string): strin
   const path = join(dir, "daemon-board");
   const q = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
   writeFileSync(path, `#!/bin/sh\nexec ${q(node)} ${q(cli)} member-tool "$@"\n`, { mode: 0o755 });
+  writeFileSync(join(dir, "daemon-mcp"), `#!/bin/sh\nexec ${q(node)} ${q(cli)} member-mcp "$@"\n`, { mode: 0o755 });
   return path;
+}
+
+/**
+ * Writes the MCP config for one run (0600: it holds the run's token) and returns its path. Claude Code
+ * starts `daemon-mcp` from it, which offers the board tools as `mcp__daemon__<tool>`.
+ */
+export function writeMcpConfig(file: string, bin: string, env: Readonly<Record<string, string>>): string {
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  writeFileSync(file, JSON.stringify({ mcpServers: { daemon: { type: "stdio", command: join(bin, "daemon-mcp"), args: [], env } } }), { mode: 0o600 });
+  return file;
 }
 
 /** The part of a Claude Code member's system prompt that explains its board command. */
 export function claudeBoardHelp(desktop = false): string {
   const lines = [
     "You are a member of a daemon board, and you run as Claude Code.",
-    "Your board tools are reached through the shell command `daemon-board <tool> '<json args>'` (or `daemon-board <tool> - <<'EOF'` with the JSON on stdin, for long text). It prints the result; it exits 1 when the board refuses.",
-    "Tools: board_post {thread, body, wake: [handles]}; board_read {thread?, limit?}; board_sql {query}; member_spawn {handle, brief, model?, workspace?, desktop?}; member_retire {handle}; skill {name}.",
-    "Nobody reads your final reply: anything the board should know, post it with daemon-board board_post, and wake whoever must act on it.",
+    "Your board tools are the mcp__daemon__* tools: board_post {thread, body, wake: [handles]}, board_read {thread?, limit?}, board_sql {query}, member_spawn {handle, brief, model?, workspace?, desktop?}, member_retire {handle}, skill {name}. Call them directly; a long, multi-line body is fine.",
+    "Only if those tools are missing, use the shell command `daemon-board <tool> '<json args>'` instead.",
+    "Nobody reads your final reply: anything the board should know, post it with board_post, and wake whoever must act on it.",
+    "Shell commands: some are allowed without asking and the rest are refused, since nobody is there to approve them. So run one simple command per call from your working directory: no `cd other/dir && ...`, no `(...)` subshells, no `;` chains, and use relative paths like `.venv/bin/pytest`. Write files only inside your working directory (not /tmp). If a command is refused, do not retry variations of it: do without it, or ask on the board.",
   ];
   if (desktop) {
     lines.push(
-      "Desktop tools, through the same command: desktop_screenshot {window?, monitor?, delay_ms?} (prints the PNG's path: open it with your Read tool to see it); desktop_windows {}; desktop_focus {window}; desktop_click {x, y, button?, double?}; desktop_scroll {x, y, direction, amount?}; desktop_type {text}; desktop_key {keys}; desktop_open {target, args?}.",
-      `Example: daemon-board desktop_open '{"target":"https://example.com"}' then daemon-board desktop_screenshot '{"delay_ms":2000}' then Read the printed path.`,
+      "Desktop tools, also mcp__daemon__* tools: desktop_screenshot {window?, monitor?, delay_ms?} (prints the PNG's path: open it with your Read tool to see it); desktop_windows {}; desktop_focus {window}; desktop_click {x, y, button?, double?}; desktop_scroll {x, y, direction, amount?}; desktop_type {text}; desktop_key {keys}; desktop_open {target, args?}.",
+      "Example: desktop_open {target: \"https://example.com\"}, then desktop_screenshot {delay_ms: 2000}, then Read the printed path.",
     );
   }
   return lines.join("\n");
