@@ -1,0 +1,237 @@
+/**
+ * Talking to the daemon: calls over `POST /rpc`, live views over one WebSocket (`/ws`). The app holds
+ * no truth of its own; it shows what the daemon sends.
+ *
+ * Each live view remembers the last seq it showed. When the WebSocket drops (the daemon restarts, the
+ * laptop sleeps), the app reconnects and subscribes again from that seq, so there are no gaps and no
+ * duplicates.
+ */
+import { invoke } from "@tauri-apps/api/core";
+
+export interface Connection {
+  url: string;
+  token: string;
+  e2e: boolean;
+  e2e_cwd: string | null;
+}
+
+export function loadConnection(): Promise<Connection> {
+  return invoke<Connection>("connection");
+}
+
+export class RpcError extends Error {
+  constructor(
+    readonly code: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+// ------------------------------------------------------------ the daemon's shapes (what the app reads)
+
+export interface BoardInfo {
+  id: number;
+  cwd: string;
+  title: string | null;
+  head_seq: number;
+  working: number;
+  updated_ms: number;
+}
+
+export interface MemberInfo {
+  handle: string;
+  permission: string;
+  owner: string | null;
+  driver: string | null;
+  cwd: string;
+  options: Record<string, unknown>;
+  board_cursor: number;
+  status: { state: string };
+}
+
+export interface ThreadInfo {
+  id: number;
+  slug: string;
+  title: string | null;
+  participants: "all" | string[];
+}
+
+export interface PostView {
+  seq: number;
+  thread: number;
+  at_ms: number;
+  author: string;
+  kind: string;
+  body: string;
+  wake: string[];
+}
+
+export interface BoardGet {
+  board: BoardInfo;
+  threads: ThreadInfo[];
+  members: MemberInfo[];
+  posts: PostView[];
+}
+
+/** A `board.event` or `trace.event` notification. */
+export interface LiveNote {
+  subscription: number;
+  seq: number;
+  at_ms: number;
+  event: Record<string, unknown> & { type: string };
+}
+
+export type LinkState = "connecting" | "open" | "down";
+
+interface Live {
+  method: "board.subscribe" | "trace.subscribe";
+  params: Record<string, unknown>;
+  /** The last seq handed to `onNote`; a resubscribe starts after it. */
+  after: number;
+  onNote: (note: LiveNote) => void;
+  serverId: number | null;
+  closed: boolean;
+}
+
+export class Daemon {
+  readonly #conn: Connection;
+  #ws: WebSocket | null = null;
+  #open = false;
+  #nextId = 1;
+  readonly #waiting = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+  readonly #lives = new Set<Live>();
+  readonly #byServerId = new Map<number, Live>();
+  #retryMs = 500;
+  #stopped = false;
+  onLink: (state: LinkState) => void = () => {};
+
+  constructor(conn: Connection) {
+    this.#conn = conn;
+  }
+
+  /** One call over HTTP. Rejects with RpcError when the daemon refuses. */
+  async call<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+    const res = await fetch(`${this.#conn.url}/rpc`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${this.#conn.token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+    if (res.status === 401) throw new RpcError(401, "The daemon refused the token. Was its token file replaced? Restart the app.");
+    const body = (await res.json()) as { result?: T; error?: { code: number; message: string } };
+    if (body.error !== undefined) throw new RpcError(body.error.code, body.error.message);
+    return body.result as T;
+  }
+
+  /** A live view: `onNote` gets every event after `after`, in order, once each, across reconnects. */
+  live(method: Live["method"], params: Record<string, unknown>, after: number, onNote: (note: LiveNote) => void): { close(): void } {
+    const live: Live = { method, params, after, onNote, serverId: null, closed: false };
+    this.#lives.add(live);
+    if (this.#open) void this.#subscribe(live);
+    else this.#connect();
+    return {
+      close: () => {
+        live.closed = true;
+        this.#lives.delete(live);
+        if (live.serverId !== null) {
+          this.#byServerId.delete(live.serverId);
+          if (this.#open) void this.#send("board.unsubscribe", { subscription: live.serverId }).catch(() => {});
+        }
+      },
+    };
+  }
+
+  stop(): void {
+    this.#stopped = true;
+    this.#ws?.close();
+  }
+
+  /** Drops the live socket and connects again; every live view resumes from its last seq. */
+  reconnect(): void {
+    this.#ws?.close();
+  }
+
+  #connect(): void {
+    if (this.#ws !== null || this.#stopped) return;
+    this.onLink("connecting");
+    const ws = new WebSocket(`${this.#conn.url.replace(/^http/, "ws")}/ws?token=${encodeURIComponent(this.#conn.token)}`);
+    this.#ws = ws;
+    ws.onopen = () => {
+      void (async () => {
+        try {
+          await this.#send("initialize", { protocol: 1, client: { name: "daemon-app", version: "0.1.0" } });
+          this.#open = true;
+          this.#retryMs = 500;
+          this.onLink("open");
+          for (const live of this.#lives) await this.#subscribe(live);
+        } catch {
+          ws.close();
+        }
+      })();
+    };
+    ws.onmessage = (e) => this.#onMessage(String(e.data));
+    ws.onclose = () => {
+      this.#ws = null;
+      this.#open = false;
+      this.#byServerId.clear();
+      for (const live of this.#lives) live.serverId = null;
+      for (const w of this.#waiting.values()) w.reject(new Error("the connection to the daemon closed"));
+      this.#waiting.clear();
+      this.onLink("down");
+      if (this.#stopped) return;
+      // Reconnect while anything is live; calls use HTTP and need no socket.
+      setTimeout(() => {
+        if (this.#lives.size > 0) this.#connect();
+      }, this.#retryMs);
+      this.#retryMs = Math.min(this.#retryMs * 2, 5000);
+    };
+  }
+
+  async #subscribe(live: Live): Promise<void> {
+    try {
+      const r = (await this.#send(live.method, { ...live.params, after_seq: live.after })) as { subscription: number };
+      if (live.closed) {
+        void this.#send("board.unsubscribe", { subscription: r.subscription }).catch(() => {});
+        return;
+      }
+      live.serverId = r.subscription;
+      this.#byServerId.set(r.subscription, live);
+    } catch {
+      // The socket dropped: the reconnect subscribes again.
+    }
+  }
+
+  #send(method: string, params: Record<string, unknown>): Promise<unknown> {
+    const ws = this.#ws;
+    if (ws === null || ws.readyState !== WebSocket.OPEN) return Promise.reject(new Error("not connected"));
+    const id = this.#nextId++;
+    return new Promise((resolve, reject) => {
+      this.#waiting.set(id, { resolve, reject });
+      ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+    });
+  }
+
+  #onMessage(text: string): void {
+    let m: { id?: number; result?: unknown; error?: { code: number; message: string }; method?: string; params?: unknown };
+    try {
+      m = JSON.parse(text);
+    } catch {
+      return;
+    }
+    if (m.id !== undefined && m.id !== null) {
+      const w = this.#waiting.get(m.id);
+      if (w === undefined) return;
+      this.#waiting.delete(m.id);
+      if (m.error !== undefined) w.reject(new RpcError(m.error.code, m.error.message));
+      else w.resolve(m.result);
+      return;
+    }
+    if (m.method === "board.event" || m.method === "trace.event") {
+      const note = m.params as LiveNote;
+      const live = this.#byServerId.get(note.subscription);
+      if (live === undefined || note.seq <= live.after) return; // gone, or already shown
+      live.after = note.seq;
+      live.onNote(note);
+    }
+  }
+}
