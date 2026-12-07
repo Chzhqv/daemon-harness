@@ -2,7 +2,7 @@
  * Phase B: project context (environment, instructions, skills, memory, @refs) and compaction, both
  * as pure functions and on a running board.
  */
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -77,6 +77,43 @@ afterEach(async () => {
 function place(cwd = project): ProjectPlace {
   return { cwd, projectRoot: project, home };
 }
+
+describe("project instructions for a Claude Code member", () => {
+  const forClaude = (cwd?: string): string | null => instructionsText(place(cwd), "claude");
+
+  it("are the AGENTS.md files alone, capped like any other, when the project has only those", async () => {
+    await writeFile(join(project, "AGENTS.md"), "root rules");
+    await writeFile(join(project, "pkg", "AGENTS.md"), "x".repeat(FILE_CAP_BYTES + 10));
+    const text = forClaude(join(project, "pkg"))!;
+    expect(text).toContain(`--- ${join(project, "AGENTS.md")} ---\nroot rules`);
+    expect(text).toMatch(/\[\.\.\. cut: 10 more bytes; read the file to see the rest\]/);
+  });
+
+  it("leave CLAUDE.md to Claude Code when the project has both", async () => {
+    await writeFile(join(project, "AGENTS.md"), "agents rules");
+    await writeFile(join(project, "CLAUDE.md"), "claude rules, and a mention of `@AGENTS.md` in code:\n```\n@AGENTS.md\n```\nmail me@AGENTS.md");
+    const text = forClaude()!;
+    expect(text).toContain("agents rules");
+    expect(text).not.toContain("claude rules");
+    expect(instructionsText(place())).toContain("claude rules"); // the daemon driver reads both itself
+  });
+
+  it("send nothing that a CLAUDE.md imports, is a link to, or imports through another file", async () => {
+    await writeFile(join(project, "AGENTS.md"), "agents rules");
+    await writeFile(join(project, "CLAUDE.md"), "See @AGENTS.md for the rules.");
+    expect(forClaude()).toBeNull();
+    await writeFile(join(project, "CLAUDE.md"), "@docs.md");
+    await writeFile(join(project, "docs.md"), "more\n@./AGENTS.md");
+    expect(forClaude()).toBeNull();
+    await rm(join(project, "CLAUDE.md"));
+    await symlink(join(project, "AGENTS.md"), join(project, "CLAUDE.md"));
+    expect(forClaude()).toBeNull();
+    // A deeper AGENTS.md that nothing imports is still sent.
+    await writeFile(join(project, "pkg", "AGENTS.md"), "pkg rules");
+    expect(forClaude(join(project, "pkg"))).toContain("pkg rules");
+    expect(forClaude(join(project, "pkg"))).not.toContain("agents rules");
+  });
+});
 
 describe("project context: reading files", () => {
   it("finds instructions from the root down to cwd, outermost first", async () => {

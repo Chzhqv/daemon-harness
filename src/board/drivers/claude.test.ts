@@ -226,6 +226,34 @@ describe("a Claude Code member", () => {
     expect(two!.input).not.toMatch(/first task|\[environment\]/);
   });
 
+  it("gets AGENTS.md from the daemon once per session, again only when it changes, and never what Claude Code reads itself", async () => {
+    await writeFile(join(work, "AGENTS.md"), "Rule A: sign every post with -- w.");
+    await script({ w1: [[{ text: "1" }], [{ text: "2" }], [{ text: "3" }], [{ text: "4" }], [{ text: "5" }]] });
+    b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
+    const next = async (n: number): Promise<string> => {
+      b.post({ author: "human", thread: "general", body: `task ${n}`, wake: ["w1"] });
+      await until(() => settles(b, "w1").length === n, `run ${n}`);
+      return (await runs())[n - 1]!.input;
+    };
+    // Only AGENTS.md: delivered in the first message, by its path.
+    const one = await next(1);
+    expect(one).toContain(`[instructions]`);
+    expect(one).toContain(`--- ${join(work, "AGENTS.md")} ---\nRule A: sign every post with -- w.`);
+    // Unchanged: not sent again.
+    expect(await next(2)).not.toMatch(/\[instructions\]|Rule A/);
+    // Both files: AGENTS.md again because it changed; CLAUDE.md is Claude Code's own, never the daemon's to send.
+    await writeFile(join(work, "AGENTS.md"), "Rule B: sign every post with -- w2.");
+    await writeFile(join(work, "CLAUDE.md"), "Claude-only rule: use tabs.");
+    const three = await next(3);
+    expect(three).toContain("Rule B");
+    expect(three).not.toMatch(/Claude-only rule|Rule A/);
+    // CLAUDE.md imports AGENTS.md: Claude Code reads it there, so the daemon sends none, and says so once.
+    await writeFile(join(work, "CLAUDE.md"), "Claude-only rule: use tabs.\n\n@AGENTS.md\n");
+    const four = await next(4);
+    expect(four).not.toMatch(/Rule B|Claude-only rule/);
+    expect(await next(5)).not.toMatch(/\[instructions\]/);
+  });
+
   it("starts a new session, with the whole standing context, when its old one is gone", async () => {
     await script({ w1: [[{ text: "fresh start" }]] });
     b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
@@ -663,7 +691,7 @@ describe("the daemon's own files", () => {
 });
 
 describe("a Claude Code member's session", () => {
-  it("is strict and lean for a worker, full for the lead, and each switch turns per role", async () => {
+  it("is strict and lean with Code Mode for the lead and for a worker, and each switch turns per role", async () => {
     const b = hub.create({ cwd: work, leadDriver: "claude", leadModel: "haiku" });
     await script({ lead: [[{ text: "hi" }], [{ text: "hi" }]], w1: [[{ text: "hi" }], [{ text: "hi" }]] });
     b.addMember({ handle: "w1", permission: "worker", driver: "claude", owner: "lead" });
@@ -678,11 +706,11 @@ describe("a Claude Code member's session", () => {
       return { strict: r.strict, lean: r.args.includes("--setting-sources"), codeMode: r.args.includes("--settings"), plugin: r.args.includes("--plugin-dir") };
     };
     expect(await of("w1", 0)).toEqual({ strict: "1", lean: true, codeMode: true, plugin: true });
-    expect(await of("lead", 0)).toEqual({ strict: "0", lean: false, codeMode: true, plugin: true }); // the lead keeps the user's own setup
-    Object.assign(claudeConfig, { strictTools: { lead: true, worker: false }, leanSession: { lead: true, worker: false }, codeMode: false });
+    expect(await of("lead", 0)).toEqual({ strict: "1", lean: true, codeMode: true, plugin: true }); // the same tools and session for both
+    Object.assign(claudeConfig, { strictTools: { lead: false }, leanSession: { worker: false }, codeMode: false });
     await both(2);
-    expect(await of("w1", 1)).toEqual({ strict: "0", lean: false, codeMode: false, plugin: true });
-    expect(await of("lead", 1)).toEqual({ strict: "1", lean: true, codeMode: false, plugin: true });
+    expect(await of("w1", 1)).toEqual({ strict: "1", lean: false, codeMode: false, plugin: true });
+    expect(await of("lead", 1)).toEqual({ strict: "0", lean: true, codeMode: false, plugin: true });
   });
 
   it("counts what a turn's unseen model calls read, from the result's exact usage", async () => {

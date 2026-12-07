@@ -7,7 +7,7 @@
  * events, so a later replay sees exactly what the model saw, even if the files have changed.
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { release } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
@@ -92,12 +92,62 @@ function dirsRootToCwd(place: ProjectPlace): string[] {
 
 const INSTRUCTION_FILES = ["AGENTS.md", "CLAUDE.md"];
 
-/** The project's instruction files, outermost first; null when there are none. */
-export function instructionsText(place: ProjectPlace): string | null {
+/** The files Claude Code reads by itself in a directory, as a project's own instructions. */
+const CLAUDE_OWN_FILES = ["CLAUDE.md", join(".claude", "CLAUDE.md"), "CLAUDE.local.md"];
+/** How deep Claude Code follows `@path` imports. */
+const IMPORT_DEPTH = 5;
+
+function real(file: string): string {
+  try {
+    return realpathSync(file);
+  } catch {
+    return resolve(file);
+  }
+}
+
+/**
+ * The files Claude Code already gives a member working here: its own instruction files from the
+ * root down to cwd, and what they import with `@path` (relative to the importing file, or `~/`),
+ * by real path, so a CLAUDE.md that is a link to AGENTS.md counts too.
+ */
+export function claudeOwnInstructions(place: ProjectPlace): Set<string> {
+  const seen = new Set<string>();
+  const visit = (file: string, depth: number): void => {
+    if (!existsSync(file)) return;
+    const at = real(file);
+    if (seen.has(at)) return;
+    seen.add(at);
+    if (depth >= IMPORT_DEPTH) return;
+    const text = readCapped(file);
+    if (text === null) return;
+    // Not inside code: a fenced block or a `span` only shows an @path, it does not import it.
+    const prose = text.replace(/```[\s\S]*?```/g, "").replace(/`[^`\n]*`/g, "");
+    for (const m of prose.matchAll(/(?:^|\s)@([^\s]+)/g)) {
+      const ref = m[1]!;
+      const target = ref.startsWith("~/") ? join(place.home, ref.slice(2)) : resolve(file, "..", ref);
+      try {
+        if (statSync(target).isFile()) visit(target, depth + 1);
+      } catch {
+        // not a file: a mention, not an import
+      }
+    }
+  };
+  for (const dir of dirsRootToCwd(place)) for (const name of CLAUDE_OWN_FILES) visit(join(dir, name), 0);
+  return seen;
+}
+
+/**
+ * The project's instruction files, outermost first; null when there are none. For a Claude Code
+ * member (`driver: "claude"`) only what Claude Code does not read by itself: every AGENTS.md that
+ * no CLAUDE.md of the project is, or imports.
+ */
+export function instructionsText(place: ProjectPlace, driver: "daemon" | "claude" = "daemon"): string | null {
   const parts: string[] = [];
+  const own = driver === "claude" ? claudeOwnInstructions(place) : null;
   for (const dir of dirsRootToCwd(place)) {
-    for (const name of INSTRUCTION_FILES) {
+    for (const name of own === null ? INSTRUCTION_FILES : ["AGENTS.md"]) {
       const file = join(dir, name);
+      if (own !== null && own.has(real(file))) continue;
       const text = readCapped(file);
       if (text !== null && text.trim() !== "") parts.push(`--- ${file} ---\n${text.trim()}`);
     }
@@ -183,9 +233,9 @@ export function memoryText(place: ProjectPlace): string | null {
 }
 
 /** Every standing context for this place, in STANDING_KINDS order; a kind with nothing to say is left out. */
-export function standingContext(place: ProjectPlace, now?: Date): { kind: StandingKind; text: string }[] {
+export function standingContext(place: ProjectPlace, now?: Date, driver: "daemon" | "claude" = "daemon"): { kind: StandingKind; text: string }[] {
   const out: { kind: StandingKind; text: string }[] = [{ kind: "environment", text: environmentText(place, now) }];
-  const instructions = instructionsText(place);
+  const instructions = instructionsText(place, driver);
   if (instructions !== null) out.push({ kind: "instructions", text: instructions });
   const skills = skillsText(place);
   if (skills !== null) out.push({ kind: "skills", text: skills });

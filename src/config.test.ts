@@ -157,7 +157,7 @@ effort = "minimal"
     expect(() => loadConfig(paths)).toThrow(/drivers.claude.effort is not valid/);
   });
 
-  it("reads the per-role session switches and code_mode; a worker is strict and lean unless set, a lead is not", async () => {
+  it("reads the per-role session switches and code_mode; both roles are strict and lean unless set", async () => {
     await writeConfig(`
 [drivers.claude]
 code_mode = false
@@ -171,8 +171,8 @@ worker = false
     const c = loadConfig(paths).claude!;
     expect(c).toEqual({ codeMode: false, strictTools: { lead: true }, leanSession: { worker: false } });
     expect([claudeRoleSwitch(c.strictTools, "lead"), claudeRoleSwitch(c.strictTools, "worker")]).toEqual([true, true]);
-    expect([claudeRoleSwitch(c.leanSession, "lead"), claudeRoleSwitch(c.leanSession, "worker")]).toEqual([false, false]);
-    expect([claudeRoleSwitch(undefined, "lead"), claudeRoleSwitch(undefined, "worker")]).toEqual([false, true]);
+    expect([claudeRoleSwitch(c.leanSession, "lead"), claudeRoleSwitch(c.leanSession, "worker")]).toEqual([true, false]);
+    expect([claudeRoleSwitch(undefined, "lead"), claudeRoleSwitch(undefined, "worker")]).toEqual([true, true]);
   });
 
   it("loads an old config that still names the MCP tools, or a key that is gone", async () => {

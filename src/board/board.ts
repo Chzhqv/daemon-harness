@@ -979,7 +979,7 @@ export class BoardRuntime {
     const last = new Map<string, string>();
     for (const t of trace) if (t.event.type === "context") last.set(t.event.kind, t.event.text);
     try {
-      return standingContext(this.place(m)).filter((c) => last.get(c.kind) !== c.text);
+      return standingContext(this.place(m), undefined, m.driver === "claude" ? "claude" : "daemon").filter((c) => last.get(c.kind) !== c.text);
     } catch (err) {
       this.#deps.logMessage(`${formatBoardId(this.id)} @${m.handle}: could not read project context: ${describe(err)}`);
       return [];

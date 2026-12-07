@@ -196,9 +196,9 @@ function perRole(t: { lead?: boolean | undefined; worker?: boolean | undefined }
   return { ...(t.lead !== undefined ? { lead: t.lead } : {}), ...(t.worker !== undefined ? { worker: t.worker } : {}) };
 }
 
-/** A per-role switch of `[drivers.claude]`: what is set, else on for a worker and off for a lead. */
+/** A per-role switch of `[drivers.claude]` (`strict_tools`, `lean_session`): what is set, else on. */
 export function claudeRoleSwitch(t: { lead?: boolean; worker?: boolean } | undefined, role: "lead" | "worker"): boolean {
-  return t?.[role] ?? role === "worker";
+  return t?.[role] ?? true;
 }
 
 function emptyConfig(): Config {
