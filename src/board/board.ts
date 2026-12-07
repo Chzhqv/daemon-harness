@@ -69,6 +69,17 @@ export interface BoardDeps {
   modelTier: (id: string) => number | null;
   /** For tests: how long a retire waits for a working run. Default RETIRE_GRACE_MS. */
   retireGraceMs?: number;
+  /** The daemon's network door, when it has one: each run gets a member token for it. */
+  memberAccess?: () => MemberAccess | null;
+}
+
+/**
+ * What a run needs to reach the daemon from outside it (its shell commands, or an outside agent):
+ * the URL, and a token that is good for this run only.
+ */
+export interface MemberAccess {
+  url: string;
+  mint(board: BoardId, handle: Handle): { token: string; revoke: () => void };
 }
 
 /** Worker posts in a row in one thread, waking someone, before the lead is told. */
@@ -669,14 +680,22 @@ export class BoardRuntime {
     const controller = working.controller;
     const handle = m.handle;
     let result: RunResult;
+    let grant: { token: string; revoke: () => void } | null = null;
     try {
       const resolved = this.#deps.resolveModel(typeof m.options["model"] === "string" ? m.options["model"] : undefined);
       // A member's own effort wins over the model's configured one; a fallback keeps its own.
       const model: ResolvedModel =
         typeof m.options["effort"] === "string" ? { ...resolved, effort: m.options["effort"] } : resolved;
+      const access = this.#deps.memberAccess?.() ?? null;
+      grant = access === null ? null : access.mint(this.id, handle);
+      const env =
+        access === null || grant === null
+          ? undefined
+          : { DAEMON_URL: access.url, DAEMON_TOKEN: grant.token, DAEMON_BOARD: formatBoardId(this.id), DAEMON_MEMBER: handle };
       result = await runLoop({
         run,
         log: this.#runLog(handle),
+        ...(env !== undefined ? { env } : {}),
         tools: memberTools(this, handle),
         systemPrompt: memberPrompt(this.fold, handle),
         model,
@@ -689,6 +708,8 @@ export class BoardRuntime {
       });
     } catch (err) {
       result = { reason: "error", error: describe(err) };
+    } finally {
+      grant?.revoke(); // the token dies with the run
     }
 
     this.#working.delete(handle);

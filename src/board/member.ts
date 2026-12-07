@@ -162,70 +162,86 @@ function parse<T>(schema: z.ZodType<T>, args: unknown): T {
   return r.data;
 }
 
+/** The board tools, by name, as `handle`: the same in a run and through `member.tool`. */
+export const BOARD_TOOLS: readonly string[] = ["board_post", "board_read", "board_sql", "member_spawn", "member_retire", "skill"];
+
+/**
+ * Runs one board tool as `handle`. Null when `name` is not a board tool. Throws a BoardError when the
+ * board refuses.
+ */
+export async function boardTool(
+  board: BoardRuntime,
+  handle: Handle,
+  name: string,
+  args: unknown,
+  signal: AbortSignal,
+): Promise<ToolOutcome | null> {
+  switch (name) {
+    case "board_post": {
+      const a = parse(PostArgs, args);
+      const r = board.post({ author: handle, thread: a.thread, body: a.body, wake: a.wake, ...(a.kind ? { kind: a.kind } : {}) });
+      const woke = r.woke.length > 0 ? r.woke.map((h) => `@${h}`).join(" ") : "nobody";
+      const added = r.added.length > 0 ? `; added to the thread: ${r.added.map((h) => `@${h}`).join(" ")}` : "";
+      return { text: `posted #${r.seq} in #${board.resolveThread(r.thread).slug} (t${r.thread}); woke ${woke}${added}`, isError: false };
+    }
+    case "board_read": {
+      const a = parse(ReadArgs, args);
+      const thread = a.thread === undefined ? undefined : board.resolveThread(a.thread).id;
+      const posts = board.posts({ ...(thread !== undefined ? { thread } : {}), limit: Math.min(a.limit ?? 20, 100) });
+      const members = board
+        .members()
+        .filter((m) => m.status.state !== "retired")
+        .map((m) => `@${m.handle} (${m.permission}, ${m.status.state})`)
+        .join(", ");
+      const body = posts.length === 0 ? "(no posts)" : posts.map((p) => renderPost(p, board.fold)).join("\n\n");
+      return { text: `members: ${members}\n\n${body}`, isError: false };
+    }
+    case "member_spawn": {
+      const a = parse(SpawnArgs, args);
+      if (!isMemberHandle(a.handle)) throw new BoardError("EINVALID", `"${a.handle}" is not a valid handle`);
+      const added = await board.spawnMember({
+        handle: a.handle,
+        permission: "worker",
+        owner: handle,
+        ...(a.model ? { model: a.model } : {}),
+        ...(a.effort ? { effort: a.effort } : {}),
+        ...(a.workspace ? { workspace: a.workspace } : {}),
+        ...(a.repo ? { repo: a.repo } : {}),
+      });
+      const wt = board.worktreeOf(a.handle);
+      const brief = wt === null ? a.brief : `${a.brief}\n\n[worktree] You work in ${added.cwd}, on branch \`${wt.branch}\`. Commit your work there before you report.`;
+      const r = board.post({ author: handle, thread: "general", body: brief, wake: [a.handle] });
+      const where = wt === null ? "" : `; it works on branch ${wt.branch} at ${wt.path}`;
+      return { text: `spawned @${a.handle}${where}; brief posted #${r.seq} in #general`, isError: false };
+    }
+    case "board_sql": {
+      const a = parse(SqlArgs, args);
+      return board.sql(handle, a.query, signal);
+    }
+    case "skill": {
+      const a = parse(SkillArgs, args);
+      const m = board.fold.members.get(handle);
+      if (m === undefined) throw new BoardError("ENOTFOUND", `no member @${handle}`);
+      const r = loadSkill(board.place(m), a.name);
+      return { text: r.text, isError: !r.found };
+    }
+    case "member_retire": {
+      const a = parse(RetireArgs, args);
+      const gone = await board.retire(a.handle.replace(/^@/, ""), handle);
+      return { text: gone.length > 0 ? `retired ${gone.map((h) => `@${h}`).join(", ")}` : "already retired", isError: false };
+    }
+    default:
+      return null;
+  }
+}
+
 /** The tools of one member's runs: the board tools for its permission, then the native tools. */
 export function memberTools(board: BoardRuntime, handle: Handle): ToolSet {
   // Everyone may spawn (a worker only a lower tier, checked by the board) and retire what it started.
   const schemas = [POST_SCHEMA, READ_SCHEMA, SQL_SCHEMA, SPAWN_SCHEMA, RETIRE_SCHEMA, SKILL_SCHEMA];
 
-  const boardCall = async (name: string, args: unknown, signal: AbortSignal): Promise<ToolOutcome | null> => {
-    switch (name) {
-      case "board_post": {
-        const a = parse(PostArgs, args);
-        const r = board.post({ author: handle, thread: a.thread, body: a.body, wake: a.wake, ...(a.kind ? { kind: a.kind } : {}) });
-        const woke = r.woke.length > 0 ? r.woke.map((h) => `@${h}`).join(" ") : "nobody";
-        const added = r.added.length > 0 ? `; added to the thread: ${r.added.map((h) => `@${h}`).join(" ")}` : "";
-        return { text: `posted #${r.seq} in t${r.thread}; woke ${woke}${added}`, isError: false };
-      }
-      case "board_read": {
-        const a = parse(ReadArgs, args);
-        const thread = a.thread === undefined ? undefined : board.resolveThread(a.thread).id;
-        const posts = board.posts({ ...(thread !== undefined ? { thread } : {}), limit: Math.min(a.limit ?? 20, 100) });
-        const members = board
-          .members()
-          .filter((m) => m.status.state !== "retired")
-          .map((m) => `@${m.handle} (${m.permission}, ${m.status.state})`)
-          .join(", ");
-        const body = posts.length === 0 ? "(no posts)" : posts.map((p) => renderPost(p, board.fold)).join("\n\n");
-        return { text: `members: ${members}\n\n${body}`, isError: false };
-      }
-      case "member_spawn": {
-        const a = parse(SpawnArgs, args);
-        if (!isMemberHandle(a.handle)) throw new BoardError("EINVALID", `"${a.handle}" is not a valid handle`);
-        const added = await board.spawnMember({
-          handle: a.handle,
-          permission: "worker",
-          owner: handle,
-          ...(a.model ? { model: a.model } : {}),
-          ...(a.effort ? { effort: a.effort } : {}),
-          ...(a.workspace ? { workspace: a.workspace } : {}),
-          ...(a.repo ? { repo: a.repo } : {}),
-        });
-        const wt = board.worktreeOf(a.handle);
-        const brief = wt === null ? a.brief : `${a.brief}\n\n[worktree] You work in ${added.cwd}, on branch \`${wt.branch}\`. Commit your work there before you report.`;
-        const r = board.post({ author: handle, thread: "general", body: brief, wake: [a.handle] });
-        const where = wt === null ? "" : `; it works on branch ${wt.branch} at ${wt.path}`;
-        return { text: `spawned @${a.handle}${where}; brief posted #${r.seq} in #general`, isError: false };
-      }
-      case "board_sql": {
-        const a = parse(SqlArgs, args);
-        return board.sql(handle, a.query, signal);
-      }
-      case "skill": {
-        const a = parse(SkillArgs, args);
-        const m = board.fold.members.get(handle);
-        if (m === undefined) throw new BoardError("ENOTFOUND", `no member @${handle}`);
-        const r = loadSkill(board.place(m), a.name);
-        return { text: r.text, isError: !r.found };
-      }
-      case "member_retire": {
-        const a = parse(RetireArgs, args);
-        const gone = await board.retire(a.handle.replace(/^@/, ""), handle);
-        return { text: gone.length > 0 ? `retired ${gone.map((h) => `@${h}`).join(", ")}` : "already retired", isError: false };
-      }
-      default:
-        return null;
-    }
-  };
+  const boardCall = (name: string, args: unknown, signal: AbortSignal): Promise<ToolOutcome | null> =>
+    boardTool(board, handle, name, args, signal);
 
   const runOne = async (ctx: ShellContext, name: string, args: unknown): Promise<ToolOutcome> => {
     try {

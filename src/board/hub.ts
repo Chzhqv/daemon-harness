@@ -7,7 +7,7 @@ import { isAbsolute } from "node:path";
 import { ConfigError, loadConfig, modelTier, resolveModel, type ResolvedModel } from "../config.js";
 import type { StatePaths } from "../paths.js";
 import { HUMAN, MAIN_THREAD, formatBoardId, type BoardId, type BoardInfo } from "../proto/board.js";
-import { BoardError, BoardRuntime } from "./board.js";
+import { BoardError, BoardRuntime, type MemberAccess } from "./board.js";
 import type { BoardStore } from "./store.js";
 
 export interface BoardHubOptions {
@@ -34,6 +34,8 @@ export class BoardHub {
   readonly #tier: (id: string) => number | null;
   readonly #retireGraceMs: number | undefined;
   readonly #boards = new Map<BoardId, BoardRuntime>();
+  /** Set by the daemon once its HTTP door is open; runs started after that get member tokens. */
+  memberAccess: MemberAccess | null = null;
 
   constructor(options: BoardHubOptions) {
     this.#store = options.store;
@@ -78,6 +80,7 @@ export class BoardHub {
       logMessage: this.#logMessage,
       resolveModel: this.#resolve,
       modelTier: this.#tier,
+      memberAccess: () => this.memberAccess,
       ...(this.#retireGraceMs !== undefined ? { retireGraceMs: this.#retireGraceMs } : {}),
     });
   }
