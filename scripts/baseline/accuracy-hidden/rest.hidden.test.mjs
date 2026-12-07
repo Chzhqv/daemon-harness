@@ -14,5 +14,4 @@ test("everything else still works", () => {
   assert.deepEqual(kit.topSkus([{ lines: [{ sku: "pen", qty: 1 }] }]), [{ sku: "pen", qty: 1 }]);
   assert.equal(kit.orderTotal({ customer: { spent: 0, region: "north" }, lines: [{ sku: "notebook", qty: 3 }] }), 23.49);
   assert.equal(typeof kit.dailyTotals, "function");
-  assert.equal(Object.keys(kit).length, 19);
 });

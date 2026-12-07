@@ -12,6 +12,6 @@ No dependencies. Tests use `node:test` and run with `npm test`.
 - `src/inventory/`: stock and reservations
 - `src/customers/`: customers and their tiers
 - `src/reports/`: totals per day
-- `docs/`: the rules each area follows
+- `docs/`: the rules each area follows (`docs/orders.md`: coupons, shipping and savings, new in 0.4 and not built yet)
 
 Read `docs/` before changing behaviour: the tests follow those rules.

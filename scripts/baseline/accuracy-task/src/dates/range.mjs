@@ -7,7 +7,7 @@ export function eachDay(start, end) {
   const from = parseDay(start);
   const to = parseDay(end);
   const days = [];
-  for (let at = from; at < to; at += ONE_DAY) days.push(formatDay(at));
+  for (let at = from; at <= to; at += ONE_DAY) days.push(formatDay(at));
   return days;
 }
 
