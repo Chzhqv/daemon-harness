@@ -2,12 +2,14 @@
  * Every board of the daemon. Boards are loaded and recovered at startup, before any client connects;
  * after recovery each board schedules, so members whose runs were cut short are woken again.
  */
-import { statSync } from "node:fs";
-import { isAbsolute } from "node:path";
-import { ConfigError, loadConfig, modelTier, resolveModel, type ResolvedModel } from "../config.js";
+import { existsSync, statSync } from "node:fs";
+import { dirname, isAbsolute, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { ConfigError, loadConfig, modelTier, resolveModel, type ClaudeDriverConfig, type ResolvedModel } from "../config.js";
 import type { StatePaths } from "../paths.js";
 import { HUMAN, MAIN_THREAD, formatBoardId, type BoardId, type BoardInfo } from "../proto/board.js";
-import { BoardError, BoardRuntime, type MemberAccess } from "./board.js";
+import { BoardError, BoardRuntime, type Driver, type MemberAccess } from "./board.js";
+import { writeBoardCommand } from "./drivers/claude.js";
 import type { BoardStore } from "./store.js";
 
 export interface BoardHubOptions {
@@ -20,6 +22,14 @@ export interface BoardHubOptions {
   modelTier?: (id: string) => number | null;
   /** For tests: how long a retire waits for a working run. */
   retireGraceMs?: number;
+  /** For tests: the Claude Code driver settings, instead of `[drivers.claude]` in the config. */
+  claude?: ClaudeDriverConfig;
+}
+
+/** The CLI next to this module (dist/cli/main.js), which `daemon-board` runs; null when not built. */
+function builtCli(): string | null {
+  const cli = fileURLToPath(new URL("../cli/main.js", import.meta.url));
+  return existsSync(cli) ? cli : null;
 }
 
 function describe(err: unknown): string {
@@ -44,6 +54,32 @@ export class BoardHub {
     this.#resolve = options.resolveModel ?? ((id) => this.#resolveFromConfig(id));
     this.#tier = options.modelTier ?? ((id) => this.#tierFromConfig(id));
     this.#retireGraceMs = options.retireGraceMs;
+    this.#claude = options.claude;
+  }
+
+  readonly #claude: ClaudeDriverConfig | undefined;
+  #boardBin: string | null | undefined;
+
+  #claudeConfig(): ClaudeDriverConfig {
+    if (this.#claude !== undefined) return this.#claude;
+    try {
+      return loadConfig(this.#paths).claude ?? {};
+    } catch {
+      return {};
+    }
+  }
+
+  /** Writes `<stateDir>/bin/daemon-board` once, pointing at this daemon's CLI. */
+  #boardBinDir(): string | null {
+    if (this.#boardBin !== undefined) return this.#boardBin;
+    const cli = builtCli();
+    try {
+      this.#boardBin = cli === null ? null : dirname(writeBoardCommand(join(this.#paths.stateDir, "bin"), process.execPath, cli));
+    } catch (err) {
+      this.#logMessage(`could not write the daemon-board command: ${describe(err)}`);
+      this.#boardBin = null;
+    }
+    return this.#boardBin;
   }
 
   #tierFromConfig(id: string): number | null {
@@ -81,6 +117,8 @@ export class BoardHub {
       resolveModel: this.#resolve,
       modelTier: this.#tier,
       memberAccess: () => this.memberAccess,
+      claude: () => this.#claudeConfig(),
+      boardBin: () => this.#boardBinDir(),
       ...(this.#retireGraceMs !== undefined ? { retireGraceMs: this.#retireGraceMs } : {}),
     });
   }
@@ -120,7 +158,7 @@ export class BoardHub {
     }
   }
 
-  create(params: { cwd: string; title?: string | null; leadModel?: string; lead?: boolean; text?: string }): BoardRuntime {
+  create(params: { cwd: string; title?: string | null; leadModel?: string; leadDriver?: Driver; lead?: boolean; text?: string }): BoardRuntime {
     const { cwd } = params;
     if (!isAbsolute(cwd)) throw new BoardError("EINVALID", `cwd must be an absolute path: ${cwd}`);
     let isDir = false;
@@ -131,7 +169,7 @@ export class BoardHub {
     }
     if (!isDir) throw new BoardError("EINVALID", `cwd is not an existing directory: ${cwd}`);
     const withLead = params.lead ?? true;
-    if (withLead) {
+    if (withLead && params.leadDriver !== "claude") {
       // Refuse before anything is written, so a bad model leaves no half-made board behind.
       try {
         this.#resolve(params.leadModel);
@@ -148,6 +186,7 @@ export class BoardHub {
         handle: "lead",
         permission: "orchestrator",
         ...(params.leadModel !== undefined ? { model: params.leadModel } : {}),
+        ...(params.leadDriver !== undefined ? { driver: params.leadDriver } : {}),
       });
       if (params.text !== undefined && params.text.trim() !== "") {
         runtime.post({ author: HUMAN, thread: MAIN_THREAD, body: params.text, wake: ["lead"] });

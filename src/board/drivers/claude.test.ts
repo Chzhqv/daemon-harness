@@ -1,0 +1,230 @@
+/**
+ * Phase H: Claude Code members. A fake `claude` (test/helpers/fake-claude.mjs) speaks stream-json;
+ * the driver must start it with the right flags, record its steps in the trace, resume its session,
+ * stop it on interrupt, and let it reach the board through the network door.
+ */
+import { existsSync, readdirSync, statSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { startFakeModel, type FakeModel } from "../../../test/helpers/fake-model.js";
+import type { ResolvedModel } from "../../config.js";
+import { DaemonHandler, type DaemonControl } from "../../daemon/handler.js";
+import { openHttpDoor, type HttpDoor } from "../../daemon/http.js";
+import { ThreadRegistry } from "../../daemon/registry.js";
+import { MemberTokens, ownerToken } from "../../daemon/tokens.js";
+import { statePaths, type StatePaths } from "../../paths.js";
+import type { BoardRuntime } from "../board.js";
+import { BoardHub } from "../hub.js";
+import { BoardStore } from "../store.js";
+import { claudeArgs, writeBoardCommand } from "./claude.js";
+
+const FAKE = fileURLToPath(new URL("../../../test/helpers/fake-claude.mjs", import.meta.url));
+
+let root: string;
+let paths: StatePaths;
+let fake: FakeModel;
+let store: BoardStore;
+let hub: BoardHub;
+let door: HttpDoor;
+let work: string;
+let scenario: string;
+let log: string;
+
+async function until(cond: () => boolean, what: string, ms = 10_000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!cond()) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+async function script(s: Record<string, unknown[][]>): Promise<void> {
+  await writeFile(scenario, JSON.stringify(s));
+}
+
+async function runs(): Promise<{ member: string; args: string[]; input: string; cwd: string; hasToken: boolean; path0: string }[]> {
+  if (!existsSync(log)) return [];
+  return (await readFile(log, "utf8"))
+    .trim()
+    .split("\n")
+    .map((l) => JSON.parse(l));
+}
+
+/** A curl that posts as the run's member through the door: what `daemon-board board_post` does. */
+function curlPost(body: string, wake: string[] = []): string {
+  const req = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "member.tool", params: { name: "board_post", args: { thread: "general", body, wake } } });
+  return `curl -s -H "Authorization: Bearer $DAEMON_TOKEN" -H "Content-Type: application/json" "$DAEMON_URL/rpc" -d '${req}'`;
+}
+
+function settles(b: BoardRuntime, handle: string): string[] {
+  return store
+    .traceEnvelopes(b.id, handle)
+    .filter((t) => t.event.type === "run_settled")
+    .map((t) => (t.event.type === "run_settled" ? `${t.event.reason}${t.event.error ? `: ${t.event.error}` : ""}` : ""));
+}
+
+beforeEach(async () => {
+  root = await mkdtemp(join(tmpdir(), "daemon-claude-"));
+  paths = statePaths(join(root, "home"));
+  await mkdir(paths.stateDir, { recursive: true });
+  work = join(root, "work");
+  await mkdir(work);
+  scenario = join(root, "scenario.json");
+  log = join(root, "claude-log.ndjson");
+  process.env["FAKE_CLAUDE_SCENARIO"] = scenario;
+  process.env["FAKE_CLAUDE_LOG"] = log;
+  fake = await startFakeModel();
+  store = BoardStore.open(join(paths.stateDir, "daemon.db"));
+  hub = new BoardHub({
+    store,
+    paths,
+    logMessage: () => {},
+    resolveModel: (): ResolvedModel => ({ id: "fake/fake-model", provider: { id: "fake", url: fake.url }, upstream: "fake-model" }),
+    modelTier: (id) => (id.includes("haiku") ? 1 : id.includes("sonnet") ? 2 : id.includes("opus") ? 3 : null),
+    claude: { command: FAKE },
+  });
+  const control: DaemonControl = { info: { version: "t", build: "t", pid: 1, started_ms: Date.now() }, connections: 0, stopping: false, shutdown: () => {} };
+  const handler = new DaemonHandler({ registry: new ThreadRegistry({ paths, logMessage: () => {} }), control, boards: { hub, store } });
+  const tokens = new MemberTokens();
+  door = await openHttpDoor({ address: "127.0.0.1:0", handler, ownerToken: ownerToken(paths.stateDir), memberTokens: tokens, log: () => {} });
+  hub.memberAccess = { url: door.url, mint: (b, h) => tokens.mint(b, h) };
+});
+
+afterEach(async () => {
+  await hub.interruptAll();
+  hub.closeAll();
+  await door.close(null);
+  store.close();
+  await fake.close();
+  delete process.env["FAKE_CLAUDE_SCENARIO"];
+  delete process.env["FAKE_CLAUDE_LOG"];
+  await rm(root, { recursive: true, force: true });
+});
+
+describe("claudeArgs", () => {
+  it("asks for stream-json, the permission mode, the tools, the model, the session and no MCP servers", () => {
+    const a = claudeArgs({ permissionMode: "acceptEdits", allowedTools: ["Read", "Bash(daemon-board:*)"], model: "sonnet", sessionId: "s1", systemPrompt: "P" });
+    expect(a.slice(0, 7)).toEqual(["-p", "--output-format", "stream-json", "--input-format", "stream-json", "--verbose", "--permission-mode"]);
+    expect(a).toContain("acceptEdits");
+    expect(a[a.indexOf("--allowedTools") + 1]).toBe("Read,Bash(daemon-board:*)");
+    expect(a[a.indexOf("--model") + 1]).toBe("sonnet");
+    expect(a[a.indexOf("--resume") + 1]).toBe("s1");
+    expect(a[a.indexOf("--append-system-prompt") + 1]).toBe("P");
+    expect(a.slice(-3)).toEqual(["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']);
+    expect(claudeArgs({ permissionMode: "default", allowedTools: [], systemPrompt: "P" })).not.toContain("--model");
+  });
+
+  it("writes an executable daemon-board that runs member-tool", async () => {
+    const path = writeBoardCommand(join(root, "bin"), "/usr/bin/node", "/opt/it's/cli/main.js");
+    expect(statSync(path).mode & 0o777).toBe(0o755);
+    expect(await readFile(path, "utf8")).toBe(`#!/bin/sh\nexec '/usr/bin/node' '/opt/it'\\''s/cli/main.js' member-tool "$@"\n`);
+  });
+});
+
+describe("a Claude Code member", () => {
+  let b: BoardRuntime;
+  beforeEach(() => {
+    b = hub.create({ cwd: work, lead: false });
+  });
+
+  it("runs claude -p, posts through the door as itself, and leaves a readable trace with the cost", async () => {
+    await script({ w1: [[{ bash: curlPost("hello from claude") }, { text: "posted my report" }]] });
+    const w1 = b.addMember({ handle: "w1", permission: "worker", driver: "claude", model: "sonnet" });
+    expect(w1).toMatchObject({ driver: "claude" });
+    b.post({ author: "human", thread: "general", body: "please say hello", wake: ["w1"] });
+    await until(() => settles(b, "w1").length === 1, "the run to settle");
+
+    expect(settles(b, "w1")).toEqual(["done"]);
+    expect(b.posts({}).find((p) => p.author === "w1")).toMatchObject({ body: "hello from claude" });
+    const [r] = await runs();
+    expect(r!.args).toEqual(expect.arrayContaining(["--model", "sonnet", "--permission-mode", "acceptEdits"]));
+    expect(r!.args[r!.args.indexOf("--append-system-prompt") + 1]).toMatch(/You are @w1[\s\S]*daemon-board <tool>/);
+    expect(r!.input).toMatch(/please say hello/);
+    expect(r!.input).toMatch(/\[environment\]/);
+    expect(r!.cwd).toBe(work);
+    expect(r!.hasToken).toBe(true);
+
+    const events = store.traceEnvelopes(b.id, "w1").map((t) => t.event);
+    expect(events.map((e) => e.type)).toEqual(["run_started", "context", "context", "context", "assistant_message", "tool_result", "assistant_message", "run_settled"]);
+    const session = events.find((e) => e.type === "context" && e.kind === "claude_session");
+    expect(session).toMatchObject({ text: expect.stringMatching(/^sess-w1-\d+$/) });
+    const calls = events.filter((e) => e.type === "assistant_message");
+    expect(JSON.stringify(calls[0])).toContain('"name\\":\\"Bash\\"');
+    expect(calls[1]).toMatchObject({ model: "claude/claude-fake-1", usage: { input: 10, output: 5, cost_usd_micros: 12300 } });
+    expect(events.find((e) => e.type === "tool_result")).toMatchObject({ is_error: false });
+    expect(b.members().find((m) => m.handle === "w1")!.status.state).toBe("waiting");
+    expect(store.cursor(b.id, "w1")).toBe(b.fold.head - 1); // its own post came after the run's posts
+  });
+
+  it("resumes its session on the next wake and sends only what is new", async () => {
+    await script({ w1: [[{ text: "one" }], [{ text: "two" }]] });
+    b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
+    b.post({ author: "human", thread: "general", body: "first task", wake: ["w1"] });
+    await until(() => settles(b, "w1").length === 1, "run 1");
+    b.post({ author: "human", thread: "general", body: "second task", wake: ["w1"] });
+    await until(() => settles(b, "w1").length === 2, "run 2");
+    const [one, two] = await runs();
+    expect(one!.args).not.toContain("--resume");
+    expect(one!.args).not.toContain("--model"); // claude/default: Claude Code picks
+    expect(two!.args[two!.args.indexOf("--resume") + 1]).toMatch(/^sess-w1-/);
+    expect(two!.input).toMatch(/second task/);
+    expect(two!.input).not.toMatch(/first task|\[environment\]/);
+  });
+
+  it("starts a new session, with the whole standing context, when its old one is gone", async () => {
+    await script({ w1: [[{ text: "fresh start" }]] });
+    b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
+    store.appendTrace(b.id, "w1", { type: "context", kind: "claude_session", text: "gone-session" });
+    b.post({ author: "human", thread: "general", body: "go", wake: ["w1"] });
+    await until(() => settles(b, "w1").length === 1, "the run");
+    const all = await runs();
+    expect(all).toHaveLength(2);
+    expect(all[0]!.args).toContain("gone-session");
+    expect(all[1]!.args).not.toContain("--resume");
+    expect(all[1]!.input).toMatch(/\[environment\][\s\S]*go/);
+    expect(settles(b, "w1")).toEqual(["done"]);
+  });
+
+  it("is stopped with its whole process group, and the cursor stays for the next run", async () => {
+    await script({ w1: [[{ bash: "sleep 30 & echo started; wait" }]] });
+    b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
+    const cursor = store.cursor(b.id, "w1");
+    b.post({ author: "human", thread: "general", body: "long job", wake: ["w1"] });
+    await until(() => readdirSync(paths.processGroupsDir, { withFileTypes: true }).length > 0, "the process group record", 5000).catch(() => {});
+    await until(() => (existsSync(log) ? true : false), "claude to start");
+    await hub.interruptAll();
+    expect(settles(b, "w1")).toEqual(["interrupted"]);
+    expect(store.cursor(b.id, "w1")).toBe(cursor);
+    expect(existsSync(paths.processGroupsDir) ? readdirSync(paths.processGroupsDir) : []).toEqual([]);
+  });
+
+  it("settles with an error when Claude Code fails, or exits without an answer", async () => {
+    await script({ w1: [[{ error: "Credit balance is too low" }]], w2: [[{ exit: 3 }]] });
+    b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
+    b.addMember({ handle: "w2", permission: "worker", driver: "claude" });
+    b.post({ author: "human", thread: "general", body: "go", wake: ["w1", "w2"] });
+    await until(() => settles(b, "w1").length === 1 && settles(b, "w2").length === 1, "both runs");
+    expect(settles(b, "w1")).toEqual(["error: claude: Credit balance is too low"]);
+    expect(settles(b, "w2")[0]).toMatch(/^error: .*fake-claude.mjs exited with 3 before finishing: fake claude: exiting early/);
+  });
+
+  it("needs the network door, and says how to open it", async () => {
+    hub.memberAccess = null;
+    b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
+    b.post({ author: "human", thread: "general", body: "go", wake: ["w1"] });
+    await until(() => settles(b, "w1").length === 1, "the run");
+    expect(settles(b, "w1")[0]).toMatch(/network door, which is off: add \[server\] http/);
+    expect(await runs()).toEqual([]);
+  });
+
+  it("keeps the tier rule: a worker spawns only a lower tier of Claude Code", () => {
+    b.addMember({ handle: "boss", permission: "worker", driver: "claude", model: "sonnet" });
+    expect(() => b.addMember({ handle: "c1", permission: "worker", driver: "claude", model: "opus", owner: "boss" })).toThrow(/lower-tier/);
+    expect(() => b.addMember({ handle: "c2", permission: "worker", driver: "claude", owner: "boss" })).toThrow(/claude\/default has no known tier/);
+    expect(b.addMember({ handle: "c3", permission: "worker", driver: "claude", model: "haiku", owner: "boss" })).toMatchObject({ driver: "claude" });
+    expect(() => b.addMember({ handle: "c4", permission: "worker", driver: "nope" as never })).toThrow(/driver "nope"/);
+  });
+});

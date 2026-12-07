@@ -9,7 +9,8 @@
  * A run holds no reference to any client connection: closing a client never stops a run.
  */
 import { resolve as resolvePath } from "node:path";
-import { EFFORTS, type ResolvedModel } from "../config.js";
+import { CLAUDE_DEFAULT_ALLOWED_TOOLS, EFFORTS, type ClaudeDriverConfig, type ResolvedModel } from "../config.js";
+import { CLAUDE_SESSION_KIND, claudeBoardHelp, runClaude, type ClaudeRunResult } from "./drivers/claude.js";
 import { runLoop, type RunLog, type RunResult } from "../agent/loop.js";
 import { COMPACTED_PREFIX, INTERRUPTED_TEXT } from "../agent/context.js";
 import { refsText, standingContext, STANDING_KINDS, type ProjectPlace } from "../agent/project.js";
@@ -40,24 +41,14 @@ import {
   type TraceEnvelope,
   type WakeReason,
 } from "../proto/board.js";
+import { BoardError } from "./errors.js";
 import { BoardFold, deliverable, type Deliverable, type FoldMember, type FoldThread } from "./fold.js";
 import { memberPrompt, memberTools, renderPost } from "./member.js";
 import { boardSql, type SqlOutcome } from "./sql.js";
 import { cleanupWorktree, createWorktree, worktreeOf, WorktreeError, type WorktreeInfo } from "./worktree.js";
 import type { BoardStore } from "./store.js";
 
-export type BoardErrorCode = "ENOTFOUND" | "EPERM" | "EINVALID";
-
-/** A refused board operation. The message is written for the agent or human who asked. */
-export class BoardError extends Error {
-  constructor(
-    readonly code: BoardErrorCode,
-    message: string,
-  ) {
-    super(message);
-    this.name = "BoardError";
-  }
-}
+export { BoardError, type BoardErrorCode } from "./errors.js";
 
 export interface BoardDeps {
   store: BoardStore;
@@ -71,6 +62,19 @@ export interface BoardDeps {
   retireGraceMs?: number;
   /** The daemon's network door, when it has one: each run gets a member token for it. */
   memberAccess?: () => MemberAccess | null;
+  /** How Claude Code members run (`[drivers.claude]`); read at each run. */
+  claude?: () => ClaudeDriverConfig;
+  /** The folder holding the `daemon-board` command for Claude Code members, or null. */
+  boardBin?: () => string | null;
+}
+
+export type Driver = "daemon" | "claude";
+export const DRIVERS: readonly Driver[] = ["daemon", "claude"];
+
+/** The model id recorded for a Claude Code member: `claude/<alias or id>`, or `claude/default`. */
+export function claudeModelId(model: string | undefined): string {
+  const m = (model ?? "").replace(/^claude\//, "").trim();
+  return `claude/${m === "" ? "default" : m}`;
 }
 
 /**
@@ -247,6 +251,8 @@ export class BoardRuntime {
     model?: string;
     effort?: string;
     owner?: Handle | null;
+    /** "daemon" (default): the daemon's own model loop. "claude": Claude Code, via `claude -p`. */
+    driver?: Driver;
     /** Where the member works; default the board's cwd. */
     cwd?: string;
     /** The worktree the member works in, recorded in its options. */
@@ -264,9 +270,12 @@ export class BoardRuntime {
     }
     const owner = params.owner ?? null;
     const ownerMember = owner !== null ? this.#activeMember(owner) : null;
-    let model: ResolvedModel;
+    const driver = params.driver ?? "daemon";
+    if (!DRIVERS.includes(driver)) throw new BoardError("EINVALID", `driver "${String(driver)}" is not one of ${DRIVERS.join(", ")}`);
+    // A Claude Code member's model is Claude Code's to resolve (an alias like sonnet, or an id).
+    let model: { id: string };
     try {
-      model = this.#deps.resolveModel(params.model);
+      model = driver === "claude" ? { id: claudeModelId(params.model) } : this.#deps.resolveModel(params.model);
     } catch (err) {
       throw new BoardError("EINVALID", describe(err));
     }
@@ -278,7 +287,7 @@ export class BoardRuntime {
       {
         type: "member_added",
         handle,
-        driver: "daemon",
+        driver,
         permission,
         owner,
         cwd: params.cwd ?? this.fold.cwd,
@@ -362,6 +371,122 @@ export class BoardRuntime {
       });
     } catch (err) {
       this.#deps.logMessage(`${formatBoardId(this.id)}: could not post the worktree note: ${describe(err)}`);
+    }
+  }
+
+  /** One run of the daemon's own model loop. */
+  async #driveNative(m: FoldMember, run: number, working: Working): Promise<RunResult> {
+    const handle = m.handle;
+    const resolved = this.#deps.resolveModel(typeof m.options["model"] === "string" ? m.options["model"] : undefined);
+    // A member's own effort wins over the model's configured one; a fallback keeps its own.
+    const model: ResolvedModel = typeof m.options["effort"] === "string" ? { ...resolved, effort: m.options["effort"] } : resolved;
+    const access = this.#deps.memberAccess?.() ?? null;
+    const grant = access === null ? null : access.mint(this.id, handle);
+    try {
+      const env =
+        access === null || grant === null
+          ? undefined
+          : { DAEMON_URL: access.url, DAEMON_TOKEN: grant.token, DAEMON_BOARD: formatBoardId(this.id), DAEMON_MEMBER: handle };
+      return await runLoop({
+        run,
+        log: this.#runLog(handle),
+        ...(env !== undefined ? { env } : {}),
+        tools: memberTools(this, handle),
+        systemPrompt: memberPrompt(this.fold, handle),
+        model,
+        cwd: m.cwd,
+        home: this.#deps.paths.home,
+        processGroupsDir: this.#deps.paths.processGroupsDir,
+        signal: working.controller.signal,
+        inbox: () => this.#inbox(m, working),
+        onDelta: () => {},
+      });
+    } finally {
+      grant?.revoke(); // the token dies with the run
+    }
+  }
+
+  /**
+   * One run of a Claude Code member: one `claude -p`, resuming its session. Posts that arrive while
+   * it works wait for its next run (Claude Code takes no input mid-run here).
+   */
+  async #driveClaude(m: FoldMember, run: number, signal: AbortSignal): Promise<RunResult> {
+    const handle = m.handle;
+    const access = this.#deps.memberAccess?.() ?? null;
+    if (access === null) {
+      return {
+        reason: "error",
+        error:
+          'a Claude Code member reaches the board through the daemon\'s network door, which is off: add [server] http = "127.0.0.1:7700" to ~/.daemon/config.toml and restart the daemon',
+      };
+    }
+    const cfg = this.#deps.claude?.() ?? {};
+    const trace = this.#store.traceEnvelopes(this.id, handle);
+    let sessionId: string | undefined;
+    let inRun = false;
+    const thisRun: string[] = [];
+    const latest = new Map<string, string>();
+    for (const t of trace) {
+      const e = t.event;
+      if (e.type === "run_started") inRun = e.run === run;
+      if (e.type !== "context") continue;
+      if (e.kind === CLAUDE_SESSION_KIND) {
+        sessionId = e.text;
+        continue;
+      }
+      if (e.kind !== "wake") latest.set(e.kind, e.text);
+      if (inRun) thisRun.push(e.kind === "wake" ? e.text : `[${e.kind}]\n${e.text}`);
+    }
+    const alias = typeof m.options["model"] === "string" ? m.options["model"].replace(/^claude\//, "") : "default";
+    const bin = this.#deps.boardBin?.() ?? null;
+    const grant = access.mint(this.id, handle);
+    const append = (event: Parameters<BoardStore["appendTrace"]>[2]): void => {
+      this.#store.appendTrace(this.id, handle, event);
+    };
+    const once = (resume: string | undefined, input: string): Promise<ClaudeRunResult> =>
+      runClaude({
+        command: cfg.command ?? "claude",
+        permissionMode: cfg.permissionMode ?? "acceptEdits",
+        allowedTools: cfg.allowedTools ?? CLAUDE_DEFAULT_ALLOWED_TOOLS,
+        cwd: m.cwd,
+        env: {
+          DAEMON_URL: access.url,
+          DAEMON_TOKEN: grant.token,
+          DAEMON_BOARD: formatBoardId(this.id),
+          DAEMON_MEMBER: handle,
+          ...(bin !== null ? { PATH: `${bin}:${process.env["PATH"] ?? ""}` } : {}),
+        },
+        ...(alias !== "default" ? { model: alias } : {}),
+        ...(resume !== undefined ? { sessionId: resume } : {}),
+        systemPrompt: `${memberPrompt(this.fold, handle)}\n\n${claudeBoardHelp()}`,
+        input,
+        processGroupsDir: this.#deps.paths.processGroupsDir,
+        signal,
+        sink: {
+          session: (id) => append({ type: "context", kind: CLAUDE_SESSION_KIND, text: id }),
+          assistant: (msg) => append({ type: "assistant_message", run, model: msg.model, content: msg.content, usage: msg.usage, stop: msg.stop }),
+          toolResult: (r) =>
+            append({
+              type: "tool_result",
+              call_id: r.callId,
+              cell: 0,
+              content: [{ type: "text", text: r.text.length > 40_000 ? `${r.text.slice(0, 40_000)}\n[... cut]` : r.text }],
+              is_error: r.isError,
+              ms: r.ms,
+            }),
+        },
+      });
+    try {
+      let r = await once(sessionId, thisRun.join("\n\n"));
+      if (r.resumeFailed === true) {
+        // Its session is gone: start a new one with the whole standing context, not only the changes.
+        const wake = thisRun.filter((t) => !t.startsWith("["));
+        const standing = [...latest].filter(([k]) => STANDING_KINDS.includes(k as never)).map(([k, t]) => `[${k}]\n${t}`);
+        r = await once(undefined, [...standing, ...wake].join("\n\n"));
+      }
+      return { reason: r.reason, ...(r.error !== undefined ? { error: r.error } : {}) };
+    } finally {
+      grant.revoke();
     }
   }
 
@@ -677,39 +802,12 @@ export class BoardRuntime {
   }
 
   async #drive(m: FoldMember, run: number, working: Working, first: Deliverable): Promise<void> {
-    const controller = working.controller;
     const handle = m.handle;
     let result: RunResult;
-    let grant: { token: string; revoke: () => void } | null = null;
     try {
-      const resolved = this.#deps.resolveModel(typeof m.options["model"] === "string" ? m.options["model"] : undefined);
-      // A member's own effort wins over the model's configured one; a fallback keeps its own.
-      const model: ResolvedModel =
-        typeof m.options["effort"] === "string" ? { ...resolved, effort: m.options["effort"] } : resolved;
-      const access = this.#deps.memberAccess?.() ?? null;
-      grant = access === null ? null : access.mint(this.id, handle);
-      const env =
-        access === null || grant === null
-          ? undefined
-          : { DAEMON_URL: access.url, DAEMON_TOKEN: grant.token, DAEMON_BOARD: formatBoardId(this.id), DAEMON_MEMBER: handle };
-      result = await runLoop({
-        run,
-        log: this.#runLog(handle),
-        ...(env !== undefined ? { env } : {}),
-        tools: memberTools(this, handle),
-        systemPrompt: memberPrompt(this.fold, handle),
-        model,
-        cwd: m.cwd,
-        home: this.#deps.paths.home,
-        processGroupsDir: this.#deps.paths.processGroupsDir,
-        signal: controller.signal,
-        inbox: () => this.#inbox(m, working),
-        onDelta: () => {},
-      });
+      result = m.driver === "claude" ? await this.#driveClaude(m, run, working.controller.signal) : await this.#driveNative(m, run, working);
     } catch (err) {
       result = { reason: "error", error: describe(err) };
-    } finally {
-      grant?.revoke(); // the token dies with the run
     }
 
     this.#working.delete(handle);
