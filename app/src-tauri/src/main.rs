@@ -3,7 +3,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use serde::Serialize;
-use std::{env, fs, path::PathBuf};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
 
 #[derive(Serialize)]
 struct Connection {
@@ -70,6 +73,58 @@ fn connection() -> Result<Connection, String> {
     })
 }
 
+#[derive(Serialize, Debug)]
+struct Folder {
+    name: String,
+    path: String,
+    /// A git repository (it holds `.git`): most likely a project.
+    git: bool,
+}
+
+#[derive(Serialize, Debug)]
+struct FolderListing {
+    path: String,
+    /// None at the root.
+    parent: Option<String>,
+    home: String,
+    folders: Vec<Folder>,
+}
+
+/// The folders inside `dir` (not files), sorted by name; dot-folders only when `hidden`.
+fn list_folders(dir: &Path, hidden: bool, home: &Path) -> Result<FolderListing, String> {
+    let dir = fs::canonicalize(dir).map_err(|e| format!("Cannot open {}: {e}", dir.display()))?;
+    let entries = fs::read_dir(&dir).map_err(|e| format!("Cannot read {}: {e}", dir.display()))?;
+    let mut folders = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !hidden && name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        // Follows links, so a link to a folder counts as a folder.
+        if !fs::metadata(&path).map(|m| m.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let git = path.join(".git").exists();
+        folders.push(Folder { name, path: path.to_string_lossy().into_owned(), git });
+    }
+    folders.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.name.cmp(&b.name)));
+    Ok(FolderListing {
+        parent: dir.parent().map(|p| p.to_string_lossy().into_owned()),
+        path: dir.to_string_lossy().into_owned(),
+        home: home.to_string_lossy().into_owned(),
+        folders,
+    })
+}
+
+/// For the folder picker: the folders inside `path` (home when none is given).
+#[tauri::command]
+async fn list_dirs(path: Option<String>, hidden: bool) -> Result<FolderListing, String> {
+    let home = home()?;
+    let dir = path.filter(|p| !p.trim().is_empty()).map(PathBuf::from).unwrap_or_else(|| home.clone());
+    list_folders(&dir, hidden, &home)
+}
+
 /// The self-test's result: printed for whoever started the app, which then exits 0 (all passed) or 1.
 #[tauri::command]
 fn e2e_report(app: tauri::AppHandle, ok: bool, lines: Vec<String>) {
@@ -85,14 +140,15 @@ fn e2e_report(app: tauri::AppHandle, ok: bool, lines: Vec<String>) {
 
 fn main() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![connection, e2e_report])
+        .invoke_handler(tauri::generate_handler![connection, e2e_report, list_dirs])
         .run(tauri::generate_context!())
         .expect("the window could not start");
 }
 
 #[cfg(test)]
 mod tests {
-    use super::server_address;
+    use super::{list_folders, server_address};
+    use std::{env, fs};
 
     #[test]
     fn reads_only_the_server_http_key() {
@@ -100,5 +156,27 @@ mod tests {
         assert_eq!(server_address(config).as_deref(), Some("127.0.0.1:7700"));
         assert_eq!(server_address("[server]\n"), None);
         assert_eq!(server_address(""), None);
+    }
+
+    #[test]
+    fn lists_folders_only_sorted_with_git_marks_and_hidden_on_request() {
+        let root = env::temp_dir().join(format!("daemon-app-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for d in ["Beta", "alpha/.git", ".secret", "gamma"] {
+            fs::create_dir_all(root.join(d)).unwrap();
+        }
+        fs::write(root.join("notes.txt"), "a file, not a folder").unwrap();
+
+        let l = list_folders(&root, false, &root).unwrap();
+        let names: Vec<_> = l.folders.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["alpha", "Beta", "gamma"]);
+        assert!(l.folders[0].git && !l.folders[1].git);
+        assert_eq!(l.parent.as_deref(), root.canonicalize().unwrap().parent().and_then(|p| p.to_str()));
+
+        let l = list_folders(&root, true, &root).unwrap();
+        assert!(l.folders.iter().any(|f| f.name == ".secret"));
+        assert!(list_folders(&root.join("nope"), false, &root).unwrap_err().starts_with("Cannot open"));
+        assert!(list_folders(std::path::Path::new("/"), false, &root).unwrap().parent.is_none());
+        fs::remove_dir_all(&root).unwrap();
     }
 }
