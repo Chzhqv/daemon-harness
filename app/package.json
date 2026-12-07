@@ -7,7 +7,8 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "tauri": "tauri",
-    "e2e": "sh scripts/e2e.sh"
+    "e2e": "sh scripts/e2e.sh",
+    "start": "sh scripts/start.sh"
   },
   "dependencies": {
     "@tauri-apps/api": "2.13.0"
