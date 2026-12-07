@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Content, Usage } from "../../src/proto/events.js";
 import { runClaude, type ClaudeRunResult } from "../../src/board/drivers/claude.js";
+import { proc, strays } from "../helpers/oracle.js";
 
 const enabled = process.env["DAEMON_REAL_CLAUDE"] === "1";
 const MODEL = process.env["DAEMON_REAL_CLAUDE_MODEL"] ?? "haiku";
@@ -89,6 +90,8 @@ async function expectNothingLeft(dir: string): Promise<void> {
   while (inside(dir).length > 0 && Date.now() < end) await new Promise((r) => setTimeout(r, 50));
   expect(inside(dir), "processes left running in the run's directory").toEqual([]);
   expect(readdirSync(join(dir, ".pg")), "process-group records left").toEqual([]);
+  // A survivor that changed directory is not "inside" any more: ask the oracle too.
+  expect(strays(proc(process.pid)!.start).map((p) => p.cmd), "orphaned processes left").toEqual([]);
 }
 
 async function run(
