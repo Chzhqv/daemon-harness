@@ -38,6 +38,8 @@ const state: State = { boards: [], boardId: null, data: null, posts: new Map(), 
 let daemon: Daemon;
 let boardLive: { close(): void } | null = null;
 let diaryLive: { close(): void } | null = null;
+/** Members whose Now box is unfolded; kept across refreshes. */
+const openNow = new Set<string>();
 /** Each member's "Now" note and the last trace seq read for it, keyed "board:handle". */
 const notes = new Map<string, { seq: number; note: NowNote | null }>();
 let refreshTimer: number | undefined;
@@ -526,7 +528,17 @@ function renderMembers(): void {
       ),
     );
   });
-  right.replaceChildren(h("div", { class: "section-head" }, h("span", {}, "Members")), h("div", { class: "members" }, ...cards), addMemberForm());
+  // The panel is built once per board; a refresh swaps only the cards, so your scroll position
+  // and anything typed in the Add form stay put.
+  let list = right.querySelector<HTMLElement>(".members");
+  if (list === null || right.dataset["board"] !== String(state.boardId)) {
+    list = h("div", { class: "members", dataset: { e2e: "members" } });
+    right.replaceChildren(h("div", { class: "section-head" }, h("span", {}, "Members")), list, addMemberForm());
+    right.dataset["board"] = String(state.boardId);
+  }
+  const top = list.scrollTop;
+  list.replaceChildren(...cards);
+  list.scrollTop = top;
 }
 
 /** The member's latest words and current tool call; click to read the whole text. */
@@ -540,7 +552,11 @@ function nowBox(handle: string): HTMLElement | null {
     n.said !== null ? h("div", { class: "now-said" }, n.said) : null,
     n.doing !== null && (n.busy || n.said === null) ? h("div", { class: "now-doing" }, n.doing) : null,
   );
-  box.addEventListener("click", () => box.classList.toggle("open"));
+  if (openNow.has(handle)) box.classList.add("open");
+  box.addEventListener("click", () => {
+    if (box.classList.toggle("open")) openNow.add(handle);
+    else openNow.delete(handle);
+  });
   return box;
 }
 
@@ -570,7 +586,7 @@ function addMemberForm(): HTMLElement {
   const model = h("input", { name: "model", placeholder: "model (blank: default)" });
   const worktree = h("input", { type: "checkbox", name: "worktree" });
   const desktop = h("input", { type: "checkbox", name: "desktop" });
-  return h(
+  const form = h(
     "form",
     {
       class: "add-member",
@@ -592,13 +608,14 @@ function addMemberForm(): HTMLElement {
         });
       },
     },
-    h("div", { class: "section-head" }, h("span", {}, "Add a worker")),
     handle,
     h("div", { class: "row" }, driver, model),
     h("label", { class: "check" }, worktree, " its own git worktree"),
     h("label", { class: "check", title: "It may see this computer's screen and use the mouse and keyboard. Claude Code only; needs [desktop] enabled = true." }, desktop, " may use the desktop"),
     h("button", { type: "submit", class: "small primary" }, "Add"),
   );
+  // Folded by default, so the members get the room.
+  return h("details", { class: "add-fold", dataset: { e2e: "add-fold" } }, h("summary", { class: "section-head" }, h("span", {}, "+ Add a worker")), form);
 }
 
 // ------------------------------------------------------------ a member's diary

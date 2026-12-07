@@ -67,7 +67,13 @@ textarea { resize: vertical; }
 /* Boards and threads scroll each on their own; the boards take at most about half the height. */
 #boards { flex: 0 1 auto; max-height: 55%; overflow-y: auto; min-height: 48px; }
 #threads { flex: 1 1 auto; overflow-y: auto; min-height: 0; }
-.right { grid-area: right; border-left: 1px solid var(--line); display: flex; flex-direction: column; }
+.right { grid-area: right; border-left: 1px solid var(--line); display: flex; flex-direction: column; overflow: hidden; }
+/* The members scroll on their own; the Add fold stays at the bottom and scrolls itself when open. */
+.right .members { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding-right: 2px; }
+.add-fold { flex: 0 1 auto; min-height: 0; max-height: 60%; overflow-y: auto; border-top: 1px solid var(--line); }
+.add-fold summary { cursor: pointer; list-style: none; }
+.add-fold summary::-webkit-details-marker { display: none; }
+.add-fold[open] summary span::after { content: " ▾"; }
 .section-head {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   margin: 10px 4px 6px; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em;
@@ -113,7 +119,7 @@ textarea { resize: vertical; }
 .dot.retired { background: transparent; border: 1px solid var(--muted); }
 @keyframes pulse { 50% { opacity: 0.35; } }
 @media (prefers-reduced-motion: reduce) { .dot.working { animation: none; } }
-.add-member { display: flex; flex-direction: column; gap: 6px; margin-top: 12px; }
+.add-member { display: flex; flex-direction: column; gap: 6px; margin: 4px 0 8px; }
 .row { display: flex; gap: 8px; }
 .row > * { flex: 1; }
 .row.end { justify-content: flex-end; }
