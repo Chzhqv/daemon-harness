@@ -44,7 +44,7 @@ if (!(task in TASKS)) fail("the first argument must be trivial or real");
 const opt = { driver: "claude", model: "haiku", port: "7711", timeout: "900" };
 for (let i = 0; i < rest.length; i += 2) {
   const name = rest[i].replace(/^--/, "");
-  if (!["driver", "model", "port", "home", "out", "timeout"].includes(name) || rest[i + 1] === undefined) fail(`unknown or incomplete option ${rest[i]}`);
+  if (!["driver", "model", "port", "home", "out", "timeout", "claude"].includes(name) || rest[i + 1] === undefined) fail(`unknown or incomplete option ${rest[i]}`);
   opt[name] = rest[i + 1];
 }
 if (!existsSync(CLI)) fail("dist/cli/main.js is missing: run npm run build first");
@@ -61,7 +61,7 @@ writeFileSync(wrapper, `#!/bin/sh\nHOME='${homedir()}' exec claude "$@"\n`, { mo
 const config = join(home, ".daemon", "config.toml");
 if (!existsSync(config)) {
   if (opt.driver !== "claude") fail(`the daemon driver needs a provider and its key: write ${config} yourself (with [server] http = "127.0.0.1:${opt.port}")`);
-  writeFileSync(config, `default_driver = "claude"\n\n[server]\nhttp = "127.0.0.1:${opt.port}"\n\n[drivers.claude]\ncommand = "${wrapper}"\n`, { mode: 0o600 });
+  writeFileSync(config, `default_driver = "claude"\n\n[server]\nhttp = "127.0.0.1:${opt.port}"\n\n[drivers.claude]\ncommand = "${wrapper}"\n${opt.claude !== undefined ? `${opt.claude}\n` : ""}`, { mode: 0o600 });
 }
 
 // The project the board works on, new each time.
