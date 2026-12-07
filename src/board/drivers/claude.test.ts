@@ -339,6 +339,25 @@ describe("a Claude Code member", () => {
     expect(costs).toEqual([0, 500_000, 300_000, 200_000]);
   });
 
+  it("counts a model call with several tool calls once, and takes the output tokens from the result", async () => {
+    // Each line of the fake reports input 10, cache read 2, cache write 1, output 5.
+    await script({ w1: [[{ parallel: ["echo one", "echo two"] }, { text: "both ran" }, { resultUsage: { input_tokens: 20, output_tokens: 300, cache_read_input_tokens: 4, cache_creation_input_tokens: 2 } }]] });
+    b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
+    b.post({ author: "human", thread: "general", body: "go", wake: ["w1"] });
+    await until(() => settles(b, "w1").length === 1, "the run");
+    const rows = store
+      .traceEnvelopes(b.id, "w1")
+      .map((t) => t.event)
+      .flatMap((e) => (e.type === "assistant_message" ? [e.usage] : []));
+    // Two rows for the first call (one per tool call), one for the reply: two calls in all.
+    expect(rows.map((u) => u.input)).toEqual([10, 0, 10]);
+    expect(rows.map((u) => u.cache_read)).toEqual([2, 0, 2]);
+    expect(rows.map((u) => u.cache_write)).toEqual([1, 0, 1]);
+    // The lines saw 5 + 5 output tokens; the result says 300, so the last row gets the other 290.
+    expect(rows.map((u) => u.output)).toEqual([5, 0, 295]);
+
+  });
+
   it("keeps a turn Claude Code starts after its result, and counts its cost once", async () => {
     await script({ w1: [[{ total: 0.5 }, { background: "sleep 0.1" }, { afterBackground: { text: "it finished", total: 0.8 } }, { text: "waiting for it" }]] });
     b.addMember({ handle: "w1", permission: "worker", driver: "claude" });

@@ -497,7 +497,8 @@ export class BoardRuntime {
         signal,
         sink: {
           session: (id) => append({ type: "context", kind: CLAUDE_SESSION_KIND, text: id }),
-          assistant: (msg) => append({ type: "assistant_message", run, model: msg.model, content: msg.content, usage: msg.usage, stop: msg.stop }),
+          assistant: (msg) =>
+            append({ type: "assistant_message", run, model: msg.model, content: msg.content, usage: msg.usage, stop: msg.stop, ...(msg.id !== undefined ? { message_id: msg.id } : {}) }),
           toolResult: (r) =>
             append({
               type: "tool_result",

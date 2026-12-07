@@ -10,6 +10,9 @@
  *   {"error": "..."}              ends with an error result
  *   {"exit": <code>}              exits without a result
  *   {"total": <usd>}              the session's total cost the final result reports (default 0.0123)
+ *   {"parallel": ["<cmd>", ...]}  one model call with several Bash calls: like Claude Code, one
+ *                                 assistant line per call, all with the same message id and usage
+ *   {"resultUsage": {...}}        the usage the final result reports (default: one message's)
  *   {"mcp": {name, arguments}}    calls one tool of the MCP server named in --mcp-config, like Claude Code
  *   {"background": "<command>"}   starts it in its own process group; like Claude Code, this process
  *                                 then stays up after its result for as long as the command runs
@@ -56,6 +59,7 @@ let last = "";
 let total = 0.0123;
 let background;
 let after;
+let resultUsage;
 
 /** Starts the "daemon" server from --mcp-config, initializes it and calls one tool. */
 async function mcpCall(name, toolArgs) {
@@ -102,6 +106,14 @@ for (const step of steps) {
       text = `${err.stdout ?? ""}${err.stderr ?? ""}`;
     }
     out({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: callId, content: text, is_error: isError }] } });
+  } else if (step.parallel !== undefined) {
+    step.parallel.forEach((command, i) => {
+      const callId = `toolu_${id}_${i}`;
+      out({ type: "assistant", message: { id: `msg_${id}`, model: "claude-fake-1", content: [{ type: "tool_use", id: callId, name: "Bash", input: { command } }], stop_reason: null, usage } });
+      out({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: callId, content: execSync(command, { encoding: "utf8", shell: "/bin/sh" }), is_error: false }] } });
+    });
+  } else if (step.resultUsage !== undefined) {
+    resultUsage = step.resultUsage;
   } else if (step.background !== undefined) {
     // Like Claude Code: the call, then a result saying it runs in the background.
     const callId = `toolu_${id}`;
@@ -127,7 +139,7 @@ for (const step of steps) {
     process.exit(step.exit);
   }
 }
-out({ type: "result", subtype: "success", is_error: false, result: last, total_cost_usd: total, usage });
+out({ type: "result", subtype: "success", is_error: false, result: last, total_cost_usd: total, usage: resultUsage ?? usage });
 if (background !== undefined && after !== undefined) {
   background.on("exit", () => {
     out({ type: "system", subtype: "init", model: "claude-fake-1", cwd: process.cwd() });

@@ -12,6 +12,10 @@
  *   with the run's member token. The shell command `daemon-board <tool> '<json>'` does the same.
  * - Claude Code reports the whole session's cost when a run ends; the run's own cost is that total less
  *   the total the run started from, and the total is kept in the usage as `session_cost_usd_micros`.
+ * - Tokens are counted once per model call. Claude Code prints one `assistant` line per content block,
+ *   each with the call's message id and the same usage, so only the first row of a message id carries
+ *   the usage. That usage is read while the reply streams and holds few of its output tokens, so each
+ *   `result` (whose usage is exact, for its turn) adds the output tokens the rows are short of.
  * - A run stopped by Claude Code's usage limit is marked `limited`, so the board holds the member.
  * - The process runs in its own process group, recorded like a shell command's. Claude Code gives
  *   each shell a group of its own, so the driver also looks below it every second and adds what it
@@ -30,7 +34,7 @@ import { mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { DEFAULT_SOURCE, descendants, processStartTime, processTable, RUN_TAG_VAR, recordText, stopTree, type TreeMember } from "../../agent/tools/processes.js";
-import { emptyUsage, nativeToolCall, type Content, type SettleReason, type Stop, type Usage } from "../../proto/events.js";
+import { addUsage, emptyUsage, nativeToolCall, type Content, type SettleReason, type Stop, type Usage } from "../../proto/events.js";
 
 export const CLAUDE_SESSION_KIND = "claude_session";
 const KILL_GRACE_MS = 2000;
@@ -46,7 +50,8 @@ const STDERR_KEEP = 4000;
 
 export interface ClaudeTraceSink {
   session(id: string): void;
-  assistant(message: { model: string; content: Content[]; usage: Usage; stop: Stop }): void;
+  /** `id`: Claude Code's id of the model call this row is part of; none for a row that only carries a cost. */
+  assistant(message: { id?: string; model: string; content: Content[]; usage: Usage; stop: Stop }): void;
   toolResult(result: { callId: string; text: string; isError: boolean; ms: number }): void;
 }
 
@@ -186,13 +191,17 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
     let trackSoon: NodeJS.Timeout | undefined;
     let recordPath: string | null = null;
     // An assistant message is held until the next event, so the run's cost can be added to the last one.
-    let pending: { id: string; model: string; content: Content[]; usage: Usage; stop: Stop } | null = null;
+    // `carries`: this row holds its model call's usage (the first row of its message id).
+    let pending: { id: string; carries: boolean; model: string; content: Content[]; usage: Usage; stop: Stop } | null = null;
     const callStarted = new Map<string, number>();
+    const counted = new Set<string>(); // message ids whose usage a row already carries
+    let reported = emptyUsage(); // the tokens rows have carried since the last result
 
     const flush = (): void => {
       if (pending === null) return;
-      const { id: _id, ...message } = pending;
+      const { carries, ...message } = pending;
       pending = null;
+      if (carries) reported = addUsage(reported, { ...message.usage, cost_usd_micros: 0 });
       o.sink.assistant(message);
     };
 
@@ -307,7 +316,11 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
           const id = typeof msg["id"] === "string" ? msg["id"] : `m${Date.now()}`;
           if (pending !== null && pending.id !== id) flush();
           lastModel = `claude/${String(msg["model"] ?? "unknown")}`;
-          pending ??= { id, model: lastModel, content: [], usage: emptyUsage(), stop: "end_turn" };
+          if (pending === null) {
+            // One model call arrives as several lines with the same id and usage: count it once.
+            pending = { id, carries: !counted.has(id), model: lastModel, content: [], usage: emptyUsage(), stop: "end_turn" };
+            counted.add(id);
+          }
           for (const c of Array.isArray(msg["content"]) ? msg["content"] : []) {
             if (!isRecord(c)) continue;
             if (c["type"] === "text" && typeof c["text"] === "string") pending.content.push({ type: "text", text: c["text"] });
@@ -317,7 +330,7 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
               callStarted.set(c["id"], Date.now());
             }
           }
-          pending.usage = usageOf(msg["usage"]);
+          if (pending.carries) pending.usage = usageOf(msg["usage"]);
           pending.stop = stopOf(msg["stop_reason"] ?? (pending.content.some((c) => c.type === "tool_call") ? "tool_use" : "end_turn"));
           return;
         }
@@ -341,14 +354,27 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
           // A run can have several results, each reporting all it has cost so far.
           const added = Math.max(0, costMicros - countedMicros);
           countedMicros = Math.max(countedMicros, costMicros);
+          // The result's usage is exact for its turn. The rows read theirs mid-stream, so they are
+          // short of output tokens; and a turn with no row at all has only the result's.
+          const exact = usageOf(m["usage"]);
+          const seen = pending !== null && pending.carries ? addUsage(reported, pending.usage) : reported;
+          const sawInput = seen.input + seen.cache_read + seen.cache_write > 0;
+          const short: Usage = {
+            ...emptyUsage(),
+            input: sawInput ? 0 : exact.input,
+            cache_read: sawInput ? 0 : exact.cache_read,
+            cache_write: sawInput ? 0 : exact.cache_write,
+            output: Math.max(0, exact.output - seen.output),
+            cost_usd_micros: added,
+          };
           if (pending !== null) {
-            pending.usage.cost_usd_micros += added;
-            pending.usage["session_cost_usd_micros"] = total;
-          } else if (added > 0) {
+            pending.usage = { ...addUsage(pending.usage, short), session_cost_usd_micros: total };
+          } else if (added > 0 || short.output + short.input + short.cache_read + short.cache_write > 0) {
             // A turn with no message of its own to carry its cost: record the cost alone.
-            o.sink.assistant({ model: lastModel, content: [], usage: { ...emptyUsage(), cost_usd_micros: added, session_cost_usd_micros: total }, stop: "end_turn" });
+            o.sink.assistant({ model: lastModel, content: [], usage: { ...short, session_cost_usd_micros: total }, stop: "end_turn" });
           }
           flush();
+          reported = emptyUsage();
           track(); // Claude Code may exit soon: see what it leaves while it is still the parent
           result = { isError: m["is_error"] === true, text: typeof m["result"] === "string" ? m["result"] : String(m["subtype"] ?? ""), costMicros };
           clearTimeout(resultTimer);
