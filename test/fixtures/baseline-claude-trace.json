@@ -1,0 +1,557 @@
+{
+"lead": [
+{
+"board": 1,
+"handle": "lead",
+"seq": 1,
+"at_ms": 1796666031286,
+"event": {
+"type": "run_started",
+"run": 1,
+"from_board_seq": 2,
+"to_board_seq": 4,
+"trigger": {
+"kind": "notified",
+"seq": 4,
+"from": "human"
+}
+}
+},
+{
+"board": 1,
+"handle": "lead",
+"seq": 5,
+"at_ms": 1796666033422,
+"event": {
+"type": "assistant_message",
+"run": 1,
+"model": "claude/claude-haiku-5-5",
+"content": [],
+"usage": {
+"input": 2,
+"output": 7,
+"cache_read": 11018,
+"cache_write": 17671,
+"reasoning": 0,
+"cost_usd_micros": 0
+},
+"stop": "tool_use"
+}
+},
+{
+"board": 1,
+"handle": "lead",
+"seq": 7,
+"at_ms": 1796666035009,
+"event": {
+"type": "assistant_message",
+"run": 1,
+"model": "claude/claude-haiku-5-5",
+"content": [],
+"usage": {
+"input": 2,
+"output": 25,
+"cache_read": 28689,
+"cache_write": 1512,
+"reasoning": 0,
+"cost_usd_micros": 0
+},
+"stop": "tool_use"
+}
+},
+{
+"board": 1,
+"handle": "lead",
+"seq": 9,
+"at_ms": 1796666035432,
+"event": {
+"type": "assistant_message",
+"run": 1,
+"model": "claude/claude-haiku-5-5",
+"content": [],
+"usage": {
+"input": 2,
+"output": 25,
+"cache_read": 28689,
+"cache_write": 1512,
+"reasoning": 0,
+"cost_usd_micros": 0
+},
+"stop": "tool_use"
+}
+},
+{
+"board": 1,
+"handle": "lead",
+"seq": 11,
+"at_ms": 1796666037114,
+"event": {
+"type": "assistant_message",
+"run": 1,
+"model": "claude/claude-haiku-5-5",
+"content": [],
+"usage": {
+"input": 2,
+"output": 4,
+"cache_read": 30201,
+"cache_write": 638,
+"reasoning": 0,
+"cost_usd_micros": 0
+},
+"stop": "tool_use"
+}
+},
+{
+"board": 1,
+"handle": "lead",
+"seq": 13,
+"at_ms": 1796666038913,
+"event": {
+"type": "assistant_message",
+"run": 1,
+"model": "claude/claude-haiku-5-5",
+"content": [],
+"usage": {
+"input": 2,
+"output": 8,
+"cache_read": 30839,
+"cache_write": 323,
+"reasoning": 0,
+"cost_usd_micros": 0
+},
+"stop": "tool_use"
+}
+},
+{
+"board": 1,
+"handle": "lead",
+"seq": 15,
+"at_ms": 1796666039381,
+"event": {
+"type": "assistant_message",
+"run": 1,
+"model": "claude/claude-haiku-5-5",
+"content": [],
+"usage": {
+"input": 2,
+"output": 8,
+"cache_read": 30839,
+"cache_write": 323,
+"reasoning": 0,
+"cost_usd_micros": 0
+},
+"stop": "tool_use"
+}
+},
+{
+"board": 1,
+"handle": "lead",
+"seq": 17,
+"at_ms": 1796666040545,
+"event": {
+"type": "assistant_message",
+"run": 1,
+"model": "claude/claude-haiku-5-5",
+"content": [],
+"usage": {
+"input": 2,
+"output": 3,
+"cache_read": 31162,
+"cache_write": 655,
+"reasoning": 0,
+"cost_usd_micros": 6200,
+"session_cost_usd_micros": 6200
+},
+"stop": "end_turn"
+}
+},
+{
+"board": 1,
+"handle": "lead",
+"seq": 18,
+"at_ms": 1796666040892,
+"event": {
+"type": "run_settled",
+"run": 1,
+"reason": "done",
+"cursor": 4
+}
+},
+{
+"board": 1,
+"handle": "lead",
+"seq": 19,
+"at_ms": 1796666042186,
+"event": {
+"type": "run_started",
+"run": 2,
+"from_board_seq": 4,
+"to_board_seq": 9,
+"trigger": {
+"kind": "notified",
+"seq": 9,
+"from": "w1"
+}
+}
+},
+{
+"board": 1,
+"handle": "lead",
+"seq": 21,
+"at_ms": 1796666043851,
+"event": {
+"type": "assistant_message",
+"run": 2,
+"model": "claude/claude-haiku-5-5",
+"content": [],
+"usage": {
+"input": 2,
+"output": 1,
+"cache_read": 31817,
+"cache_write": 203,
+"reasoning": 0,
+"cost_usd_micros": 379,
+"session_cost_usd_micros": 6579
+},
+"stop": "end_turn"
+}
+},
+{
+"board": 1,
+"handle": "lead",
+"seq": 22,
+"at_ms": 1796666044296,
+"event": {
+"type": "run_settled",
+"run": 2,
+"reason": "done",
+"cursor": 9
+}
+},
+{
+"board": 1,
+"handle": "lead",
+"seq": 23,
+"at_ms": 1796666044298,
+"event": {
+"type": "run_started",
+"run": 3,
+"from_board_seq": 9,
+"to_board_seq": 10,
+"trigger": {
+"kind": "notified",
+"seq": 10,
+"from": "w2"
+}
+}
+},
+{
+"board": 1,
+"handle": "lead",
+"seq": 25,
+"at_ms": 1796666046259,
+"event": {
+"type": "assistant_message",
+"run": 3,
+"model": "claude/claude-haiku-5-5",
+"content": [],
+"usage": {
+"input": 2,
+"output": 16,
+"cache_read": 32020,
+"cache_write": 167,
+"reasoning": 0,
+"cost_usd_micros": 0
+},
+"stop": "tool_use"
+}
+},
+{
+"board": 1,
+"handle": "lead",
+"seq": 27,
+"at_ms": 1796666046355,
+"event": {
+"type": "assistant_message",
+"run": 3,
+"model": "claude/claude-haiku-5-5",
+"content": [],
+"usage": {
+"input": 2,
+"output": 16,
+"cache_read": 32020,
+"cache_write": 167,
+"reasoning": 0,
+"cost_usd_micros": 0
+},
+"stop": "tool_use"
+}
+},
+{
+"board": 1,
+"handle": "lead",
+"seq": 29,
+"at_ms": 1796666046430,
+"event": {
+"type": "assistant_message",
+"run": 3,
+"model": "claude/claude-haiku-5-5",
+"content": [],
+"usage": {
+"input": 2,
+"output": 16,
+"cache_read": 32020,
+"cache_write": 167,
+"reasoning": 0,
+"cost_usd_micros": 0
+},
+"stop": "tool_use"
+}
+},
+{
+"board": 1,
+"handle": "lead",
+"seq": 31,
+"at_ms": 1796666047710,
+"event": {
+"type": "assistant_message",
+"run": 3,
+"model": "claude/claude-haiku-5-5",
+"content": [],
+"usage": {
+"input": 2,
+"output": 24,
+"cache_read": 32187,
+"cache_write": 464,
+"reasoning": 0,
+"cost_usd_micros": 0
+},
+"stop": "tool_use"
+}
+},
+{
+"board": 1,
+"handle": "lead",
+"seq": 33,
+"at_ms": 1796666048961,
+"event": {
+"type": "assistant_message",
+"run": 3,
+"model": "claude/claude-haiku-5-5",
+"content": [],
+"usage": {
+"input": 2,
+"output": 1,
+"cache_read": 32651,
+"cache_write": 201,
+"reasoning": 0,
+"cost_usd_micros": 1409,
+"session_cost_usd_micros": 7988
+},
+"stop": "end_turn"
+}
+},
+{
+"board": 1,
+"handle": "lead",
+"seq": 34,
+"at_ms": 1796666049358,
+"event": {
+"type": "run_settled",
+"run": 3,
+"reason": "done",
+"cursor": 10
+}
+}
+],
+"w1": [
+{
+"board": 1,
+"handle": "w1",
+"seq": 1,
+"at_ms": 1796666038893,
+"event": {
+"type": "run_started",
+"run": 1,
+"from_board_seq": 5,
+"to_board_seq": 6,
+"trigger": {
+"kind": "notified",
+"seq": 6,
+"from": "lead"
+}
+}
+},
+{
+"board": 1,
+"handle": "w1",
+"seq": 5,
+"at_ms": 1796666041057,
+"event": {
+"type": "assistant_message",
+"run": 1,
+"model": "claude/claude-haiku-5-5",
+"content": [],
+"usage": {
+"input": 2,
+"output": 3,
+"cache_read": 11018,
+"cache_write": 17395,
+"reasoning": 0,
+"cost_usd_micros": 0
+},
+"stop": "tool_use"
+}
+},
+{
+"board": 1,
+"handle": "w1",
+"seq": 7,
+"at_ms": 1796666042213,
+"event": {
+"type": "assistant_message",
+"run": 1,
+"model": "claude/claude-haiku-5-5",
+"content": [],
+"usage": {
+"input": 2,
+"output": 24,
+"cache_read": 28413,
+"cache_write": 211,
+"reasoning": 0,
+"cost_usd_micros": 0
+},
+"stop": "tool_use"
+}
+},
+{
+"board": 1,
+"handle": "w1",
+"seq": 9,
+"at_ms": 1796666043060,
+"event": {
+"type": "assistant_message",
+"run": 1,
+"model": "claude/claude-haiku-5-5",
+"content": [],
+"usage": {
+"input": 2,
+"output": 3,
+"cache_read": 28624,
+"cache_write": 191,
+"reasoning": 0,
+"cost_usd_micros": 4430,
+"session_cost_usd_micros": 4430
+},
+"stop": "end_turn"
+}
+},
+{
+"board": 1,
+"handle": "w1",
+"seq": 10,
+"at_ms": 1796666043567,
+"event": {
+"type": "run_settled",
+"run": 1,
+"reason": "done",
+"cursor": 6
+}
+}
+],
+"w2": [
+{
+"board": 1,
+"handle": "w2",
+"seq": 1,
+"at_ms": 1796666039362,
+"event": {
+"type": "run_started",
+"run": 1,
+"from_board_seq": 7,
+"to_board_seq": 8,
+"trigger": {
+"kind": "notified",
+"seq": 8,
+"from": "lead"
+}
+}
+},
+{
+"board": 1,
+"handle": "w2",
+"seq": 5,
+"at_ms": 1796666041391,
+"event": {
+"type": "assistant_message",
+"run": 1,
+"model": "claude/claude-haiku-5-5",
+"content": [],
+"usage": {
+"input": 2,
+"output": 20,
+"cache_read": 11018,
+"cache_write": 17394,
+"reasoning": 0,
+"cost_usd_micros": 0
+},
+"stop": "tool_use"
+}
+},
+{
+"board": 1,
+"handle": "w2",
+"seq": 7,
+"at_ms": 1796666042868,
+"event": {
+"type": "assistant_message",
+"run": 1,
+"model": "claude/claude-haiku-5-5",
+"content": [],
+"usage": {
+"input": 2,
+"output": 8,
+"cache_read": 28412,
+"cache_write": 158,
+"reasoning": 0,
+"cost_usd_micros": 0
+},
+"stop": "tool_use"
+}
+},
+{
+"board": 1,
+"handle": "w2",
+"seq": 9,
+"at_ms": 1796666043679,
+"event": {
+"type": "assistant_message",
+"run": 1,
+"model": "claude/claude-haiku-5-5",
+"content": [],
+"usage": {
+"input": 2,
+"output": 8,
+"cache_read": 28570,
+"cache_write": 266,
+"reasoning": 0,
+"cost_usd_micros": 4439,
+"session_cost_usd_micros": 4439
+},
+"stop": "end_turn"
+}
+},
+{
+"board": 1,
+"handle": "w2",
+"seq": 10,
+"at_ms": 1796666044056,
+"event": {
+"type": "run_settled",
+"run": 1,
+"reason": "done",
+"cursor": 8
+}
+}
+]
+}

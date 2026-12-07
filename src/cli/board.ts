@@ -4,7 +4,7 @@
  */
 import { serveMcp } from "./mcp.js";
 import type { StatePaths } from "../paths.js";
-import { formatBoardId, type BoardId } from "../proto/board.js";
+import { formatBoardId, type BoardId, type BoardLedger } from "../proto/board.js";
 import { nativeParts } from "../proto/events.js";
 import { notify } from "../proto/rpc.js";
 import { NO_DAEMON_MESSAGE, NoDaemon, connectDaemon } from "./connect.js";
@@ -136,6 +136,53 @@ export async function boardList(paths: StatePaths, opts: { json: boolean; all?: 
     }
     const hidden = every.length - boards.length;
     if (hidden > 0 && !opts.json) output.out(`(${hidden} archived; --all shows them)`);
+    return 0;
+  });
+}
+
+const thousands = (n: number): string => n.toLocaleString("en-US");
+const dollars = (micros: number): string => `$${(micros / 1_000_000).toFixed(4)}`;
+const seconds = (ms: number | null): string => (ms === null ? "-" : `${(ms / 1000).toFixed(1)}s`);
+
+/** The ledger as a table: one line per run, one per member, and the board's total. */
+export function renderLedger(l: BoardLedger): string[] {
+  const head = ["member", "run", "model", "calls", "input", "cache write", "cache read", "output", "cost", "time", "outcome"];
+  const tokens = (t: { calls: number; input: number; cache_write: number; cache_read: number; output: number; cost_usd_micros: number }): string[] => [
+    thousands(t.calls),
+    thousands(t.input),
+    thousands(t.cache_write),
+    thousands(t.cache_read),
+    thousands(t.output),
+    dollars(t.cost_usd_micros),
+  ];
+  const rows: string[][] = [head];
+  for (const r of l.runs) {
+    const notes = [r.outcome, ...(r.resumed ? ["resumed"] : []), ...(r.model_switches > 0 ? ["fallback"] : []), ...(r.compactions > 0 ? ["compacted"] : [])];
+    rows.push([`@${r.handle}`, String(r.run), r.model ?? "-", ...tokens(r), seconds(r.duration_ms), notes.join(", ")]);
+  }
+  if (l.members.length > 1) {
+    for (const m of l.members) rows.push([`@${m.handle}`, "all", m.model ?? "-", ...tokens(m), seconds(m.duration_ms), `${m.runs} run${m.runs === 1 ? "" : "s"}`]);
+  }
+  const t = l.total;
+  const odd = [
+    ...(t.running > 0 ? [`${t.running} running`] : []),
+    ...(t.errors > 0 ? [`${t.errors} failed`] : []),
+    ...(t.interrupted > 0 ? [`${t.interrupted} interrupted`] : []),
+    ...(t.held > 0 ? [`${t.held} held`] : []),
+    ...(t.resumed > 0 ? [`${t.resumed} resumed`] : []),
+  ];
+  rows.push([formatBoardId(l.board), "all", "", ...tokens(t), seconds(t.duration_ms), [`${t.runs} run${t.runs === 1 ? "" : "s"}`, ...odd].join(", ")]);
+  const numeric = new Set([1, 3, 4, 5, 6, 7, 8, 9]);
+  const width = head.map((_, i) => Math.max(...rows.map((r) => r[i]!.length)));
+  return rows.map((r) => r.map((c, i) => (numeric.has(i) ? c.padStart(width[i]!) : c.padEnd(width[i]!))).join("  ").trimEnd());
+}
+
+/** `daemon board cost`: where a board's tokens, money and time went. */
+export async function boardCost(paths: StatePaths, opts: { board: BoardId; json: boolean }, output: Output): Promise<number> {
+  return withDaemon(paths, output, 2, async ({ client }) => {
+    const { ledger } = await client.call("board.cost", { board: opts.board });
+    if (opts.json) output.out(JSON.stringify(ledger));
+    else for (const line of renderLedger(ledger)) output.out(line);
     return 0;
   });
 }

@@ -12,7 +12,7 @@ import { parseThreadId, type ThreadId } from "../proto/ids.js";
 import { createThread, daemonStatus, daemonStop, describeError, threadShow, type Output } from "./commands.js";
 import { monitor } from "./monitor.js";
 import { parseBoardId, type BoardId } from "../proto/board.js";
-import { boardArchive, boardList, boardNew, boardPost, boardShow, boardWait, followLog, memberAdd, memberMcp, memberRetire, memberTool } from "./board.js";
+import { boardArchive, boardCost, boardList, boardNew, boardPost, boardShow, boardWait, followLog, memberAdd, memberMcp, memberRetire, memberTool } from "./board.js";
 
 const USAGE = `usage:
   daemon daemon run
@@ -30,6 +30,7 @@ boards (a lead and workers that talk through posts):
   daemon board show <board> [--posts <n>] [--json]
   daemon board watch <board> [--after <seq>] [--json] [--no-follow]
   daemon board wait <board> [--timeout <seconds>]
+  daemon board cost <board> [--json]     (tokens, cost and time of every run)
   daemon post <board> [--thread <slug>] [--wake <h,h|none>] [--] "<text>"
   daemon member add <board> <handle> [--model <id>] [--driver daemon|claude] [--lead] [--owner <handle>] [--worktree [--repo <dir>]] [--desktop]
   daemon member-tool <tool> ['<json>'|-]     (inside a member's run: one board tool, as that member)
@@ -55,6 +56,7 @@ type Parsed =
   | { kind: "member-mcp" }
   | { kind: "board-list"; json: boolean; all: boolean }
   | { kind: "board-archive"; board: BoardId; restore: boolean }
+  | { kind: "board-cost"; board: BoardId; json: boolean }
   | { kind: "board-show"; board: BoardId; posts: number; json: boolean }
   | { kind: "board-watch"; board: BoardId; after: number; json: boolean; follow: boolean }
   | { kind: "board-wait"; board: BoardId; timeoutMs: number }
@@ -305,8 +307,14 @@ function parseBoard(rest: readonly string[]): Parsed {
       expectNoArgs(positionals.slice(1));
       return { kind: "board-wait", board, timeoutMs: countFlag(flags, "--timeout", 600) * 1000 };
     }
+    case "cost": {
+      const { flags, positionals } = scanArgs(tail, new Map<string, FlagKind>([["--json", "bool"]]));
+      const board = boardArg(positionals[0], "board cost");
+      expectNoArgs(positionals.slice(1));
+      return { kind: "board-cost", board, json: flags.has("--json") };
+    }
     case undefined:
-      throw new UsageError("board needs a command: new, list, show, watch or wait");
+      throw new UsageError("board needs a command: new, list, show, watch, wait or cost");
     default:
       throw new UsageError(`unknown board command ${sub}`);
   }
@@ -511,6 +519,8 @@ export async function main(argv: string[], output: Output): Promise<number> {
       return boardList(paths, { json: parsed.json, all: parsed.all }, output);
     case "board-archive":
       return boardArchive(paths, { board: parsed.board, restore: parsed.restore }, output);
+    case "board-cost":
+      return boardCost(paths, { board: parsed.board, json: parsed.json }, output);
     case "board-show":
       return boardShow(paths, { board: parsed.board, posts: parsed.posts, json: parsed.json }, output);
     case "board-watch":
