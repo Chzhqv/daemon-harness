@@ -154,3 +154,65 @@ export function selectClick(selected: ReadonlySet<number>, order: readonly numbe
   else next.add(id);
   return next;
 }
+
+/** Tokens in these trace events: what the model read (fresh and cached) and wrote. Updated each step. */
+export function tokensOf(events: readonly Raw[]): { read: number; written: number } {
+  let read = 0;
+  let written = 0;
+  for (const e of events) {
+    if (e["type"] !== "assistant_message" && e["type"] !== "compacted") continue;
+    const u = (e["usage"] ?? {}) as Raw;
+    const n = (k: string): number => (typeof u[k] === "number" ? (u[k] as number) : 0);
+    read += n("input") + n("cache_read") + n("cache_write");
+    written += n("output") + n("reasoning");
+  }
+  return { read, written };
+}
+
+/** 950, 12.3k, 4.1M. */
+export function count(n: number): string {
+  return n < 1000 ? String(n) : n < 1_000_000 ? `${(n / 1000).toFixed(n < 10_000 ? 1 : 0)}k` : `${(n / 1_000_000).toFixed(1)}M`;
+}
+
+/** True while the last run in these events has started and not settled. */
+export function runOpen(events: readonly Raw[]): boolean {
+  let open = false;
+  for (const e of events) {
+    if (e["type"] === "run_started") open = true;
+    else if (e["type"] === "run_settled") open = false;
+  }
+  return open;
+}
+
+/** What a member is doing now, for its card: its latest words and its latest tool call. */
+export interface NowNote {
+  /** The last thing it said, e.g. "Setup is done. Next I'm running the tests." */
+  said: string | null;
+  /** Its latest tool call, when made after those words: "→ shell {...}". */
+  doing: string | null;
+  /** Its latest run has started and not settled. */
+  busy: boolean;
+}
+
+/**
+ * Folds trace events (oldest first) into the "Now" note, starting from an earlier note so the app
+ * reads only the new events on each refresh.
+ */
+export function nowNote(prev: NowNote | null, events: readonly Raw[]): NowNote | null {
+  let note = prev;
+  for (const e of events) {
+    const base = note ?? { said: null, doing: null, busy: false };
+    if (e["type"] === "run_started") note = { ...base, doing: null, busy: true };
+    else if (e["type"] === "run_settled") note = { ...base, busy: false };
+    else if (e["type"] === "assistant_message") {
+      for (const c of (e["content"] as Raw[] | undefined) ?? []) {
+        if (c["type"] === "text" && String(c["text"]).trim() !== "") note = { ...(note ?? base), said: String(c["text"]).trim(), doing: null };
+        else if (c["type"] === "tool_call") {
+          const { name, args } = call(String(c["code"]));
+          note = { ...(note ?? base), doing: `→ ${name} ${oneLine(typeof args === "string" ? args : JSON.stringify(args), 120)}` };
+        }
+      }
+    }
+  }
+  return note;
+}

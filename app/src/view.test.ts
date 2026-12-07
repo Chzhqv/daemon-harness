@@ -1,6 +1,6 @@
 /** Phase I: the app's pure helpers (what the diary and panels show). */
 import { describe, expect, it } from "vitest";
-import { baseName, costOf, crumbs, defaultWake, filterFolders, modelLabel, money, oneLine, selectClick, traceLines } from "./view.ts";
+import { baseName, costOf, count, crumbs, defaultWake, filterFolders, modelLabel, money, nowNote, oneLine, runOpen, selectClick, tokensOf, traceLines } from "./view.ts";
 
 describe("traceLines", () => {
   it("tells a run's story in plain words", () => {
@@ -79,5 +79,35 @@ describe("multi-select", () => {
     expect([...selectClick(new Set([5]), order, 2, "range", 5)].sort()).toEqual([2, 3, 4, 5]);
     expect([...selectClick(new Set(), order, 5, "range", 3)].sort()).toEqual([3, 4, 5]); // upwards too
     expect([...selectClick(new Set(), order, 3, "range", null)]).toEqual([3]); // no anchor: a toggle
+  });
+});
+
+describe("diary totals", () => {
+  it("counts tokens each step, says whether a run is open, and shortens big numbers", () => {
+    const events = [
+      { type: "run_started", run: 1 },
+      { type: "assistant_message", usage: { input: 2, output: 49, cache_read: 102157, cache_write: 6920, reasoning: 0, cost_usd_micros: 0 } },
+      { type: "assistant_message", usage: { input: 10, output: 5, reasoning: 3 } },
+    ];
+    expect(tokensOf(events)).toEqual({ read: 109089, written: 57 });
+    expect(runOpen(events)).toBe(true);
+    expect(runOpen([...events, { type: "run_settled", run: 1 }])).toBe(false);
+    expect([count(950), count(1234), count(56_789), count(4_100_000)]).toEqual(["950", "1.2k", "57k", "4.1M"]);
+  });
+});
+
+describe("nowNote", () => {
+  it("keeps the member's latest words and the call it is making now", () => {
+    const shell = (cmd: string) => ({ type: "tool_call", id: "c", code: `$daemon-native {"name":"shell","args":{"command":"${cmd}"}}` });
+    let n = nowNote(null, [{ type: "run_started", run: 1, trigger: { kind: "notified", seq: 1, from: "lead" } }]);
+    expect(n).toEqual({ said: null, doing: null, busy: true });
+    n = nowNote(n, [{ type: "assistant_message", content: [{ type: "text", text: "Setup is done. Next I'm running the tests." }, shell("npm test")] }]);
+    expect(n).toEqual({ said: "Setup is done. Next I'm running the tests.", doing: '→ shell {"command":"npm test"}', busy: true });
+    // A reply with only a call keeps the words; new words clear the old call.
+    n = nowNote(n, [{ type: "tool_result", content: [] }, { type: "assistant_message", content: [shell("ls")] }]);
+    expect(n).toMatchObject({ said: "Setup is done. Next I'm running the tests.", doing: '→ shell {"command":"ls"}' });
+    n = nowNote(n, [{ type: "assistant_message", content: [{ type: "text", text: "All green." }] }, { type: "run_settled", run: 1, reason: "done" }]);
+    expect(n).toEqual({ said: "All green.", doing: null, busy: false });
+    expect(nowNote(null, [])).toBeNull();
   });
 });
