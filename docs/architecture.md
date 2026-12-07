@@ -63,10 +63,13 @@ methods as the CLI, over the network door.
 
 | Path | Job |
 | --- | --- |
-| `app/src-tauri/src/main.rs` | Tauri 2 shell: opens the window; `connection` (reads `[server] http` and the token file) and `e2e_report` (self-test only) |
+| `app/src-tauri/src/main.rs` | Tauri 2 shell: opens the window; `connection` (reads `[server] http` and the token file), `list_dirs` (folders for the picker) and `e2e_report` (self-test only) |
 | `app/src/api.ts` | `Daemon`: calls over `POST /rpc`; live views over one WebSocket, each resuming from its last seq after a reconnect |
 | `app/src/main.ts`, `style.css` | The screens: boards, threads, feed, composer with wake chips, members (add, retire), a member's live diary |
-| `app/src/view.ts` | Pure helpers: trace events as plain lines, cost, model labels, default wake (unit-tested) |
+| `app/src/folders.ts` | The folder picker: walk folders, filter, choose |
+| `app/src/dom.ts` | The tiny `h()` element helper the screens share |
+| `app/src/view.ts` | Pure helpers: trace events as plain lines, cost, model labels, default wake, breadcrumbs (unit-tested) |
+| `app/scripts/start.sh` | `npm start`: starts the daemon if needed, then the window |
 | `app/src/e2e.ts`, `app/scripts/e2e.sh` | The self-test that drives the real window against the real daemon (`DAEMON_APP_E2E=1`) |
 
 ## 3. Where state lives
@@ -206,6 +209,9 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     `<stateDir>/bin` first, where the hub writes `daemon-board` (`exec node dist/cli/main.js
     member-tool "$@"`). So Claude Code needs the network door; without `[server] http` the run
     settles `error` with a message saying how to turn it on.
+  - Default: a member added without a driver gets `default_driver` from the config (top-level key,
+    `"daemon"` when unset), read at each `addMember`; this covers `board.create`'s lead, `member.add`
+    and `member_spawn`.
   - Permissions (`[drivers.claude]`): `permission_mode` (default `acceptEdits`) and `allowed_tools`
     (default `Read, Edit, Write, Glob, Grep, Bash(daemon-board:*)`). Claude Code's own settings and
     the mode's built-in approvals apply on top; this is not a sandbox. `bypassPermissions` lets it
@@ -330,7 +336,7 @@ daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     
 - `npm run test:acceptance`: builds, then checks that a real daemon survives `kill -9` mid-run.
 - `app/src/*.test.ts` run with `npm test` too. `cd app/src-tauri && cargo test` tests the Rust side.
 - `cd app && npm run e2e`: with a running daemon and a built app, the real window tests itself (create
-  a board, post, see a CLI post arrive live, add a worker, wake it and watch its diary, retire it,
+  a board through the folder picker, post, see a CLI post arrive live, add a worker, wake it and watch its diary, retire it,
   drop the connection and resume with no gap). It makes one small model call.
 
 ## 12. Feature log
@@ -351,3 +357,5 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-06 | Phase G, network door: `[server] http`, `POST /rpc` and `/ws` with an owner token; per-run member tokens and `member.tool` |
 | 2026-12-06 | Phase H, Claude Code driver: `driver: "claude"` members run as `claude -p`, reach the board with `daemon-board`, resume their session; `BoardError` moved to `errors.ts` |
 | 2026-12-06 | Phase I, desktop app: Tauri 2 + TypeScript in `app/`, over the HTTP/WebSocket door; self-test e2e |
+| 2026-12-06 | App folder picker (`list_dirs`), `npm start` launcher |
+| 2026-12-06 | `default_driver` in the config: the driver of members added without one |

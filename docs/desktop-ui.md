@@ -37,7 +37,8 @@ talk to the lead, watch agents work, and read any member's diary, without a term
 | Screen | Shows | Daemon methods it uses |
 |---|---|---|
 | Board list (**built**) | Every board: id, title, how many members are working; the open board's folder in the top bar | `board.list` (every 2 s) |
-| New board (**built**) | Folder (typed path; a folder picker is **planned**), title, lead driver (daemon, Claude Code or no lead), model, first message to the lead | `board.create` (`driver`) |
+| New board (**built**) | Folder (typed, or **Browse…**), title (filled from the folder name), lead driver (Default driver, daemon, Claude Code or no lead; "Default driver" follows `default_driver` in the config), model, first message to the lead | `board.create` (`driver`) |
+| Folder picker (**built**) | Walk your folders inside the app: click a folder to go in, **↑ Up**, **⌂ Home** or a breadcrumb to go back, type to filter (Enter opens the only match), show hidden folders on request. Git projects carry a **git** mark. **Choose this folder** fills in the path | the app's own `list_dirs` (Rust), not the daemon |
 | Board view: threads sidebar (**built**) | `#main`, `#general`, topic threads | `board.get` |
 | Board view: feed (**built**) | Posts live, with author, kind (when not chat) and who each post woke | `board.get`, then `board.subscribe` → `board.event` from its head |
 | Board view: composer (**built**) | Write to a thread (Ctrl+Enter sends), choose who to wake with chips (default: the lead in `#main`). `@path` in the text is attached by the daemon; a file picker is **planned** | `board.post` |
@@ -62,4 +63,6 @@ talk to the lead, watch agents work, and read any member's diary, without a term
 | 2026-12-06 | Phase F: members panel shows a worker's worktree branch; add-member gets a worktree switch |
 | 2026-12-06 | Phase G: the HTTP/WebSocket door the app talks to exists; a WebSocket client got live `board.event`s in the e2e |
 | 2026-12-06 | Phase H: members can be Claude Code (`driver`); the new-board and add-member forms get a driver choice |
-| 2026-12-06 | Phase I: the app is built (Tauri 2, `app/`): every screen above except the folder and file pickers; its self-test e2e passes 8 of 8 against the real daemon |
+| 2026-12-06 | Phase I: the app is built (Tauri 2, `app/`): every screen above except the file picker; its self-test e2e passes 8 of 8 against the real daemon |
+| 2026-12-06 | Folder picker in New board (**Browse…**), walked by the self-test (9 of 9 pass); `npm start` / `daemon-app` opens the app and starts the daemon if needed |
+| 2026-12-06 | Driver menus (New board, Add a worker) gain "Default driver", which follows `default_driver` |

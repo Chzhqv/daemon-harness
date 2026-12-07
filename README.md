@@ -74,6 +74,16 @@ A member can be run by [Claude Code](https://claude.com/claude-code) instead of 
 `daemon board new --driver claude --model sonnet ...` for a Claude Code lead,
 `daemon member add b1 w1 --driver claude --model haiku`, or `member_spawn` with `driver: "claude"`.
 
+To make Claude Code the default for every member added without a driver (leads, workers, and those
+the lead spawns), put this at the **top** of `~/.daemon/config.toml`, before any `[section]`:
+
+```toml
+default_driver = "claude"    # "daemon" (OpenRouter and other providers) when unset
+```
+
+`--driver daemon` still picks the daemon's own loop for one member. The setting is read at each new
+member, so no restart is needed.
+
 - It needs the `claude` CLI, logged in, and the network door (`[server] http`, see below): Claude Code
   reaches the board with the shell command `daemon-board <tool> '<json>'`, which the daemon puts on its
   `PATH` together with a token for that run.
@@ -123,6 +133,7 @@ daemon over the network door, so turn that on first (`[server] http`, below).
 cd app && npm install
 npm run tauri build -- --debug --no-bundle     # once; needs the Tauri system packages (docs/desktop-ui.md)
 ./src-tauri/target/debug/daemon-app            # with the daemon running
+npm start                                      # or: starts the daemon if needed, then the window
 npm run e2e                                    # the window tests itself against the running daemon
 ```
 
