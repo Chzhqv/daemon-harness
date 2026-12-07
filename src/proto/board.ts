@@ -116,6 +116,10 @@ const PostedSchema = z.looseObject({
   origin: z.enum(["explicit", "system"]),
 });
 
+/** The board is put away: hidden from lists, its runs stopped, no posts or wakes until restored. */
+const ArchivedSchema = z.looseObject({ type: z.literal("archived"), by: HandleSchema });
+const RestoredSchema = z.looseObject({ type: z.literal("restored"), by: HandleSchema });
+
 export const BoardEventSchema = z.discriminatedUnion("type", [
   CreatedSchema,
   ThreadCreatedSchema,
@@ -123,6 +127,8 @@ export const BoardEventSchema = z.discriminatedUnion("type", [
   MemberAddedSchema,
   MemberRetiredSchema,
   PostedSchema,
+  ArchivedSchema,
+  RestoredSchema,
 ]);
 export type BoardEvent = z.infer<typeof BoardEventSchema>;
 export type PostedEvent = z.infer<typeof PostedSchema>;
@@ -288,6 +294,8 @@ export interface BoardInfo {
   updated_ms: number;
   /** Members currently in a run. */
   working: number;
+  /** Put away: hidden from lists by default; nobody posts or runs until it is restored. */
+  archived: boolean;
 }
 
 /** `@handle` and `@all` in prose, deduplicated, in order of first use. Never a wake. */

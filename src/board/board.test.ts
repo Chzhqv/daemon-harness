@@ -211,3 +211,56 @@ describe("recovery", () => {
     oldHub.closeAll();
   });
 });
+
+describe("archiving a board", () => {
+  const settles = (b: BoardRuntime, h: string): string[] =>
+    store
+      .traceEnvelopes(b.id, h)
+      .map((t) => t.event)
+      .flatMap((e) => (e.type === "run_settled" ? [e.reason] : []));
+
+  it("stops its runs, refuses posts and members, and is listed as archived", async () => {
+    fake.enqueueFor("You are @lead", { toolCalls: [call("c1", "shell", { command: "sleep 5" })] }, { text: "after restore" });
+    const b = hub.create({ cwd: work, text: "start a long job" });
+    await until(() => b.working === 1, "the lead to start");
+    const cursor = store.cursor(b.id, "lead");
+
+    expect(await b.archive("human")).toBe(true);
+    expect(b.working).toBe(0);
+    expect(settles(b, "lead")).toEqual(["interrupted"]);
+    expect(store.cursor(b.id, "lead")).toBe(cursor); // its posts are delivered again after a restore
+    expect(hub.list().find((x) => x.id === b.id)).toMatchObject({ archived: true });
+    expect(await b.archive("human")).toBe(false);
+
+    expect(() => b.post({ author: "human", thread: "main", body: "hello", wake: ["lead"] })).toThrow(/b\d+ is archived; restore it first/);
+    expect(() => b.addMember({ handle: "w1", permission: "worker" })).toThrow(/is archived/);
+    await sleep(50);
+    expect(b.working).toBe(0); // nothing wakes while archived
+  });
+
+  it("restores: the interrupted lead picks up where it stopped", async () => {
+    fake.enqueueFor("You are @lead", { toolCalls: [call("c1", "shell", { command: "sleep 5" })] }, { text: "resumed and done" });
+    const b = hub.create({ cwd: work, text: "start a long job" });
+    await until(() => b.working === 1, "the lead to start");
+    await b.archive("human");
+    fake.enqueueFor("You are @lead", { text: "resumed and done" });
+
+    expect(b.restore("human")).toBe(true);
+    expect(b.restore("human")).toBe(false);
+    expect(b.info().archived).toBe(false);
+    await until(() => settles(b, "lead").length === 2, "the resumed run");
+    expect(settles(b, "lead")).toEqual(["interrupted", "done"]);
+    const started = store.traceEnvelopes(b.id, "lead").map((t) => t.event).filter((e) => e.type === "run_started");
+    expect(started.at(-1)).toMatchObject({ trigger: { kind: "resumed" } });
+  });
+
+  it("stays archived after the daemon restarts", async () => {
+    const b = hub.create({ cwd: work, lead: false });
+    await b.archive("human");
+    hub.closeAll();
+    store.close();
+    hub = openHub();
+    hub.loadAll();
+    expect(hub.get(b.id).info().archived).toBe(true);
+  });
+});

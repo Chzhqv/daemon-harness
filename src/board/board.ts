@@ -177,6 +177,7 @@ export class BoardRuntime {
       created_ms: this.fold.createdMs,
       updated_ms: this.fold.updatedMs,
       working: this.#working.size,
+      archived: this.fold.archived,
     };
   }
 
@@ -267,6 +268,7 @@ export class BoardRuntime {
     desktop?: boolean;
   }): MemberInfo {
     const { handle, permission } = params;
+    this.#notArchived();
     if (!isMemberHandle(handle)) {
       throw new BoardError(
         "EINVALID",
@@ -563,6 +565,7 @@ export class BoardRuntime {
 
   post(params: PostParams): PostReply {
     const { author } = params;
+    this.#notArchived();
     const authorMember = author === HUMAN || author === SYSTEM ? null : this.#activeMember(author);
     const thread = this.resolveThread(params.thread);
     const body = params.body;
@@ -716,7 +719,7 @@ export class BoardRuntime {
     this.#scheduled = true;
     queueMicrotask(() => {
       this.#scheduled = false;
-      if (this.#stopping) return;
+      if (this.#stopping || this.fold.archived) return;
       for (const m of this.fold.activeMembers()) {
         if (m.permission === "client" || this.#working.has(m.handle) || this.#retiring.has(m.handle)) continue;
         const pending = this.#firstPending(m.handle);
@@ -952,6 +955,31 @@ export class BoardRuntime {
         return out;
       },
     };
+  }
+
+  /** Refuses a change to an archived board. */
+  #notArchived(): void {
+    if (this.fold.archived) throw new BoardError("EINVALID", `${formatBoardId(this.id)} is archived; restore it first`);
+  }
+
+  /**
+   * Puts the board away: records `archived`, then stops its runs (they settle `interrupted`, so their
+   * posts are delivered again after a restore). False when it was archived already.
+   */
+  async archive(by: Handle): Promise<boolean> {
+    if (this.fold.archived) return false;
+    this.#store.appendBoard(this.id, [{ type: "archived", by }]);
+    const runs = [...this.#working.values()];
+    for (const w of runs) w.controller.abort();
+    await Promise.all(runs.map((w) => w.settled));
+    return true;
+  }
+
+  /** Brings an archived board back; members with pending posts wake again. False when it was not archived. */
+  restore(by: Handle): boolean {
+    if (!this.fold.archived) return false;
+    this.#commit([{ type: "restored", by }]);
+    return true;
   }
 
   /** Stops every run and resolves once they have settled. No new run starts afterwards. */

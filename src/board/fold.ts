@@ -50,6 +50,7 @@ export class BoardFold {
   head: BoardSeq = 0;
   createdMs = 0;
   updatedMs = 0;
+  archived = false;
   readonly threads = new Map<number, FoldThread>();
   readonly members = new Map<Handle, FoldMember>();
   readonly posts: PostView[] = [];
@@ -116,6 +117,12 @@ export class BoardFold {
           joined_ms: env.at_ms,
           retired: null,
         });
+        break;
+      case "archived":
+        this.archived = true;
+        break;
+      case "restored":
+        this.archived = false;
         break;
       case "member_retired": {
         const member = this.members.get(event.handle);
