@@ -184,12 +184,13 @@ export class DaemonHandler implements RpcHandler {
       }
       case "board.create": {
         if (this.#control.stopping) throw new RpcError(code.SHUTTING_DOWN, "daemon is shutting down");
-        const p = params as { cwd: string; title?: string; model?: string; lead: boolean; text?: string };
+        const p = params as { cwd: string; title?: string; model?: string; lead: boolean; text?: string; driver?: "daemon" | "claude" };
         const board = this.#hub.create({
           cwd: p.cwd,
           lead: p.lead,
           ...(p.title !== undefined ? { title: p.title } : {}),
           ...(p.model !== undefined ? { leadModel: p.model } : {}),
+          ...(p.driver !== undefined ? { leadDriver: p.driver } : {}),
           ...(p.text !== undefined ? { text: p.text } : {}),
         });
         return { board: board.info() };
@@ -263,6 +264,7 @@ export class DaemonHandler implements RpcHandler {
         const owner = params["owner"] as string | undefined;
         const workspace = params["workspace"] as "shared" | "worktree" | undefined;
         const repo = params["repo"] as string | undefined;
+        const driver = params["driver"] as "daemon" | "claude" | undefined;
         const member = await board.spawnMember({
           handle: params["handle"] as string,
           permission: params["permission"] as "orchestrator" | "worker",
@@ -270,6 +272,7 @@ export class DaemonHandler implements RpcHandler {
           ...(owner !== undefined ? { owner } : {}),
           ...(workspace !== undefined ? { workspace } : {}),
           ...(repo !== undefined ? { repo } : {}),
+          ...(driver !== undefined ? { driver } : {}),
         });
         return { member };
       }

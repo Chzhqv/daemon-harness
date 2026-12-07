@@ -12,7 +12,7 @@ import { parseThreadId, type ThreadId } from "../proto/ids.js";
 import { createThread, daemonStatus, daemonStop, describeError, threadShow, type Output } from "./commands.js";
 import { monitor } from "./monitor.js";
 import { parseBoardId, type BoardId } from "../proto/board.js";
-import { boardList, boardNew, boardPost, boardShow, boardWait, followLog, memberAdd, memberRetire } from "./board.js";
+import { boardList, boardNew, boardPost, boardShow, boardWait, followLog, memberAdd, memberRetire, memberTool } from "./board.js";
 
 const USAGE = `usage:
   daemon daemon run
@@ -23,13 +23,14 @@ const USAGE = `usage:
   daemon thread <id> show [--json]
 
 boards (a lead and workers that talk through posts):
-  daemon board new [--cwd <dir>] [--model <id>] [--title <t>] [--no-lead] [--] ["<first message>"]
+  daemon board new [--cwd <dir>] [--model <id>] [--driver daemon|claude] [--title <t>] [--no-lead] [--] ["<first message>"]
   daemon board list [--json]
   daemon board show <board> [--posts <n>] [--json]
   daemon board watch <board> [--after <seq>] [--json] [--no-follow]
   daemon board wait <board> [--timeout <seconds>]
   daemon post <board> [--thread <slug>] [--wake <h,h|none>] [--] "<text>"
-  daemon member add <board> <handle> [--model <id>] [--lead] [--owner <handle>] [--worktree [--repo <dir>]]
+  daemon member add <board> <handle> [--model <id>] [--driver daemon|claude] [--lead] [--owner <handle>] [--worktree [--repo <dir>]]
+  daemon member-tool <tool> ['<json>'|-]     (inside a member's run: one board tool, as that member)
   daemon member retire <board> <handle>
   daemon trace <board> <handle> [--after <seq>] [--json] [--follow]`;
 
@@ -46,13 +47,14 @@ type Parsed =
   | { kind: "new"; cwd: string; model: string | undefined; follow: boolean; json: boolean; prompt: string }
   | { kind: "monitor"; id: ThreadId; after: number; json: boolean }
   | { kind: "thread-show"; id: ThreadId; json: boolean }
-  | { kind: "board-new"; cwd: string; model?: string; title?: string; lead: boolean; text?: string }
+  | { kind: "board-new"; cwd: string; model?: string; title?: string; lead: boolean; text?: string; driver?: "daemon" | "claude" }
+  | { kind: "member-tool"; name: string; args: string }
   | { kind: "board-list"; json: boolean }
   | { kind: "board-show"; board: BoardId; posts: number; json: boolean }
   | { kind: "board-watch"; board: BoardId; after: number; json: boolean; follow: boolean }
   | { kind: "board-wait"; board: BoardId; timeoutMs: number }
   | { kind: "post"; board: BoardId; thread: string; wake?: string[]; text: string }
-  | { kind: "member-add"; board: BoardId; handle: string; lead: boolean; model?: string; owner?: string; worktree: boolean; repo?: string }
+  | { kind: "member-add"; board: BoardId; handle: string; lead: boolean; model?: string; owner?: string; worktree: boolean; repo?: string; driver?: "daemon" | "claude" }
   | { kind: "member-retire"; board: BoardId; handle: string }
   | { kind: "trace"; board: BoardId; handle: string; after: number; json: boolean; follow: boolean };
 
@@ -223,6 +225,7 @@ function parseBoard(rest: readonly string[]): Parsed {
           ["--model", "value"],
           ["--title", "value"],
           ["--no-lead", "bool"],
+          ["--driver", "value"],
         ]),
       );
       if (positionals.length > 1) throw new UsageError("board new takes at most one first message");
@@ -231,10 +234,12 @@ function parseBoard(rest: readonly string[]): Parsed {
       if (!lead && text !== undefined) throw new UsageError("a first message needs a lead; drop --no-lead");
       const model = stringFlag(flags, "--model");
       const title = stringFlag(flags, "--title");
+      const driver = driverFlag(stringFlag(flags, "--driver"));
       return {
         kind: "board-new",
         cwd: resolve(stringFlag(flags, "--cwd") ?? process.cwd()),
         lead,
+        ...(driver !== undefined ? { driver } : {}),
         ...(model !== undefined ? { model } : {}),
         ...(title !== undefined ? { title } : {}),
         ...(text !== undefined ? { text } : {}),
@@ -315,6 +320,12 @@ function parsePost(rest: readonly string[]): Parsed {
   return { kind: "post", board, thread: stringFlag(flags, "--thread") ?? "main", text, ...(wake !== undefined ? { wake } : {}) };
 }
 
+function driverFlag(value: string | undefined): "daemon" | "claude" | undefined {
+  if (value === undefined) return undefined;
+  if (value !== "daemon" && value !== "claude") throw new UsageError(`--driver is daemon or claude, not ${value}`);
+  return value;
+}
+
 function parseMember(rest: readonly string[]): Parsed {
   const [sub, ...tail] = rest;
   if (sub === "add") {
@@ -326,6 +337,7 @@ function parseMember(rest: readonly string[]): Parsed {
         ["--owner", "value"],
         ["--worktree", "bool"],
         ["--repo", "value"],
+        ["--driver", "value"],
       ]),
     );
     const board = boardArg(positionals[0], "member add");
@@ -336,8 +348,10 @@ function parseMember(rest: readonly string[]): Parsed {
     const owner = stringFlag(flags, "--owner");
     const repo = stringFlag(flags, "--repo");
     if (repo !== undefined && !flags.has("--worktree")) throw new UsageError("--repo goes with --worktree");
+    const driver = driverFlag(stringFlag(flags, "--driver"));
     return {
       kind: "member-add",
+      ...(driver !== undefined ? { driver } : {}),
       board,
       handle,
       lead: flags.has("--lead"),
@@ -400,6 +414,12 @@ function parse(argv: readonly string[]): Parsed {
       return parseMember(rest);
     case "trace":
       return parseTrace(rest);
+    case "member-tool": {
+      const [name, args, ...more] = rest;
+      if (name === undefined || name.startsWith("-")) throw new UsageError("member-tool needs a tool name, e.g. member-tool board_read '{}'");
+      expectNoArgs(more);
+      return { kind: "member-tool", name, args: args ?? "{}" };
+    }
     case undefined:
       throw new UsageError("no command given");
     default:
@@ -483,6 +503,8 @@ export async function main(argv: string[], output: Output): Promise<number> {
     }
     case "member-retire":
       return memberRetire(paths, { board: parsed.board, handle: parsed.handle }, output);
+    case "member-tool":
+      return memberTool({ name: parsed.name, args: parsed.args }, output);
     case "trace":
       exitOnClosedStdout = true;
       return followLog(

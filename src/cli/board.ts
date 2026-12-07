@@ -100,7 +100,7 @@ export function renderTraceEvent(raw: Raw): string {
 
 export async function boardNew(
   paths: StatePaths,
-  opts: { cwd: string; model?: string; title?: string; lead: boolean; text?: string },
+  opts: { cwd: string; model?: string; title?: string; lead: boolean; text?: string; driver?: "daemon" | "claude" },
   output: Output,
 ): Promise<number> {
   return withDaemon(paths, output, 2, async ({ client }) => {
@@ -108,6 +108,7 @@ export async function boardNew(
       cwd: opts.cwd,
       lead: opts.lead,
       ...(opts.model !== undefined ? { model: opts.model } : {}),
+      ...(opts.driver !== undefined ? { driver: opts.driver } : {}),
       ...(opts.title !== undefined ? { title: opts.title } : {}),
       ...(opts.text !== undefined ? { text: opts.text } : {}),
     });
@@ -184,7 +185,7 @@ export async function boardPost(
 
 export async function memberAdd(
   paths: StatePaths,
-  opts: { board: BoardId; handle: string; lead: boolean; model?: string; owner?: string; worktree?: boolean; repo?: string },
+  opts: { board: BoardId; handle: string; lead: boolean; model?: string; owner?: string; worktree?: boolean; repo?: string; driver?: "daemon" | "claude" },
   output: Output,
 ): Promise<number> {
   return withDaemon(paths, output, 2, async ({ client }) => {
@@ -193,6 +194,7 @@ export async function memberAdd(
       handle: opts.handle,
       permission: opts.lead ? "orchestrator" : "worker",
       ...(opts.model !== undefined ? { model: opts.model } : {}),
+      ...(opts.driver !== undefined ? { driver: opts.driver } : {}),
       ...(opts.owner !== undefined ? { owner: opts.owner } : {}),
       ...(opts.worktree === true ? { workspace: "worktree" as const } : {}),
       ...(opts.repo !== undefined ? { repo: opts.repo } : {}),
@@ -307,4 +309,55 @@ export async function followLog(
       resolve(2);
     });
   });
+}
+
+/**
+ * `daemon member-tool <tool> '<json>'`: one board tool, as the member whose run this is. It needs the
+ * run's DAEMON_URL and DAEMON_TOKEN, which the daemon puts in every run's environment; Claude Code
+ * members call it as `daemon-board`. `-` reads the JSON from stdin. Exit 0: done; 1: the board
+ * refused or the tool failed; 2: it could not ask.
+ */
+export async function memberTool(opts: { name: string; args: string }, output: Output): Promise<number> {
+  const url = process.env["DAEMON_URL"];
+  const token = process.env["DAEMON_TOKEN"];
+  if (url === undefined || token === undefined || url === "" || token === "") {
+    output.err("member-tool works only inside a member's run: DAEMON_URL and DAEMON_TOKEN are not set");
+    return 2;
+  }
+  let text = opts.args;
+  if (text === "-") {
+    const chunks: Buffer[] = [];
+    for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
+    text = Buffer.concat(chunks).toString("utf8");
+  }
+  let args: unknown;
+  try {
+    args = text.trim() === "" ? {} : JSON.parse(text);
+  } catch {
+    output.err(`the arguments are not JSON: ${text.slice(0, 200)}`);
+    return 2;
+  }
+  let res: Response;
+  try {
+    res = await fetch(`${url.replace(/\/$/, "")}/rpc`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "member.tool", params: { name: opts.name, args } }),
+    });
+  } catch (err) {
+    output.err(`cannot reach the daemon at ${url}: ${err instanceof Error ? err.message : String(err)}`);
+    return 2;
+  }
+  if (res.status === 401) {
+    output.err("the daemon refused the token: it is good only while this member's run lasts");
+    return 2;
+  }
+  const body = (await res.json().catch(() => null)) as { result?: { text: string; is_error: boolean }; error?: { message: string } } | null;
+  if (body?.result !== undefined) {
+    if (body.result.is_error) output.err(body.result.text);
+    else output.out(body.result.text);
+    return body.result.is_error ? 1 : 0;
+  }
+  output.err(body?.error?.message ?? `the daemon answered HTTP ${res.status}`);
+  return body?.error !== undefined ? 1 : 2;
 }

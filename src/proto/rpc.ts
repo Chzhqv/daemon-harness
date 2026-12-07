@@ -140,6 +140,8 @@ function boardMethods() {
         model: z.string().optional(),
         /** Add a lead (`@lead`, orchestrator). Default true. */
         lead: z.boolean().default(true),
+        /** The lead's driver: "daemon" (default) or "claude". */
+        driver: z.enum(["daemon", "claude"]).optional(),
         /** A first message from the human in #main, waking the lead. */
         text: z.string().optional(),
       }),
@@ -196,6 +198,8 @@ function boardMethods() {
         owner: z.string().optional(),
         workspace: z.enum(["shared", "worktree"]).optional(),
         repo: z.string().optional(),
+        /** "daemon" (default) or "claude": Claude Code runs the member. */
+        driver: z.enum(["daemon", "claude"]).optional(),
       }),
       result: z.looseObject({ member: MemberInfoSchema }),
     },
