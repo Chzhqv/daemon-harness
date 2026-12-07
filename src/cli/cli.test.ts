@@ -351,6 +351,17 @@ describe("daemon with a daemon", () => {
     expect((await threadJson(c, "t2")).thread.cwd).toBe(realpathSync(join(c.home, "work")));
   }, TEST_MS);
 
+  it("board new prints only the board id on stdout, and what the board runs on on stderr", async () => {
+    const c = current();
+    await startDaemon(c);
+    const r = await runCli(c, ["board", "new", "--cwd", c.home]);
+    expect(r.code, r.stderr).toBe(0);
+    expect(r.stdout).toBe("b1\n"); // a script reads the id from here
+    expect(r.stderr).toMatch(/^lead: fake\/\S+, effort default; workers by default: fake\/\S+, effort default\n$/);
+    const bare = await runCli(c, ["board", "new", "--cwd", c.home, "--no-lead"]);
+    expect([bare.stdout, bare.stderr]).toEqual(["b2\n", "lead: none; workers by default: none\n"]);
+  });
+
   it("new --model passes the model; an unknown model exits 1 with the reason", async () => {
     const c = current();
     await startDaemon(c);
