@@ -43,7 +43,7 @@ talk to the lead, watch agents work, and read any member's diary, without a term
 | Board view: feed (**built**) | Posts live, with author, kind (when not chat) and who each post woke | `board.get`, then `board.subscribe` → `board.event` from its head |
 | Board view: composer (**built**) | Write to a thread (Ctrl+Enter sends), choose who to wake with chips (default: the lead in `#main`). `@path` in the text is attached by the daemon; a file picker is **planned** | `board.post` |
 | Members panel (**built**) | Each member: lead or worker, owner, driver (daemon or Claude Code), model, effort, working or waiting, cursor; its branch and folder when it has a worktree; an add button with a driver choice, an "own git worktree" switch and a "may use the desktop" switch; a "desktop" badge on members that have it; a "Now" box with the member's latest words and, while it works, the tool call it is making (click shows it all; read every 2 s); retire button | `board.get`, `member.add` (`driver`, `workspace`, `repo`, `desktop`), `member.retire`, `trace.events` (only the new events since the last read) |
-| Member diary (**built**) | One member's runs live, in plain lines: runs started and finished, what it read, model replies, tool calls and results (click for the whole text), mid-run posts, model switches, summaries, and its totals: cost so far and tokens read and written, updated at every step (a Claude Code member's cost for a running run arrives when the run ends, shown as "+ this run") | `trace.subscribe` → `trace.event` from seq 0 |
+| Member diary (**built**) | One member's runs live, in plain lines: runs started and finished, what it read, model replies, tool calls and results (click for the whole text), mid-run posts, model switches, summaries, a run stopped at a usage limit ("on hold until someone wakes it"), and its totals: cost so far and tokens read and written, updated at every step (a Claude Code member's cost for a running run arrives when the run ends, shown as "+ this run") | `trace.subscribe` → `trace.event` from seq 0 |
 
 ## Rules the app keeps
 
@@ -72,3 +72,4 @@ talk to the lead, watch agents work, and read any member's diary, without a term
 | 2026-12-06 | Panels scroll on their own (the window never does); the feed and diary follow new lines, or show a ↓ pill while you read higher up; self-test step 10 |
 | 2026-12-06 | Diary totals: live tokens read and written, cost so far, "+ this run" while a Claude Code run is open |
 | 2026-12-07 | Member cards: a "Now" box with the latest words and current tool call; self-test step 8 checks it |
+| 2026-12-07 | Diary: a run stopped at a usage limit reads "on hold until someone wakes it"; Claude Code run costs are now per run |

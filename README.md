@@ -87,19 +87,27 @@ default_driver = "claude"    # "daemon" (OpenRouter and other providers) when un
 `--driver daemon` still picks the daemon's own loop for one member. The setting is read at each new
 member, so no restart is needed.
 
-- It needs the `claude` CLI, logged in, and the network door (`[server] http`, see below): Claude Code
-  reaches the board with the shell command `daemon-board <tool> '<json>'`, which the daemon puts on its
-  `PATH` together with a token for that run.
+- It needs the `claude` CLI, logged in, and the network door (`[server] http`, see below). Claude Code
+  gets the board tools as its own tools (`mcp__daemon__board_post` and so on, from a small MCP server
+  the daemon starts for each run, with a token for that run), so a long post needs no shell quoting.
+  The shell command `daemon-board <tool> '<json>'` does the same, as a fallback.
 - Each run is one `claude -p` in the member's folder; the next run resumes the same Claude Code
-  session. Its steps and cost show up in `daemon trace` like any member's.
+  session. Its steps and cost show up in `daemon trace` like any member's. Claude Code reports the
+  whole session's cost; the daemon records each run's own share.
+- If Claude Code stops at its usage limit, the member is put **on hold**: its unread posts are kept,
+  a `[health]` post says so without waking anyone (waking its lead would hit the same limit), and it
+  runs again only when someone wakes it.
 - What it may do without asking is set in `~/.daemon/config.toml`:
 
   ```toml
   [drivers.claude]
   command = "claude"                 # default
   permission_mode = "acceptEdits"    # default; "bypassPermissions" lets it run any command
-  allowed_tools = ["Read", "Edit", "Write", "Glob", "Grep", "Bash(daemon-board:*)"]   # default
+  allowed_tools = ["Read", "Edit", "Write", "Glob", "Grep", "Bash(daemon-board:*)", "Bash(curl:*)"]   # default
   ```
+
+  Your `allowed_tools` is added to, never cut: the board tools (`mcp__daemon`, `daemon-board`) and
+  `curl` are always allowed. The desktop tools still work only for a member given the desktop.
 
   Claude Code's own settings (`~/.claude/settings.json`) and its mode's built-in approvals apply too,
   so treat this as a default, not a sandbox.

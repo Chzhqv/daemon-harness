@@ -197,25 +197,43 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     Code picks). The tier rule still applies (`claude/haiku` is tier 1).
   - Each run is one `claude -p --output-format stream-json --input-format stream-json --verbose
     --permission-mode <mode> --allowedTools <list> [--model <m>] [--resume <session>]
-    --append-system-prompt <member prompt + board help> --strict-mcp-config`, in the member's cwd,
+    --append-system-prompt <member prompt + board help> --strict-mcp-config --mcp-config <file>`, in the member's cwd,
     in its own process group (recorded in `process-groups/` like a shell command).
   - Input: the `context` rows written at this run's start (the wake, plus project context that
     changed), as one user message. The session id is recorded as a `context` row of kind
     `claude_session`; the next run passes `--resume` with it. If Claude Code no longer has that
     session, the run starts a new one with the whole standing context.
   - Output: each `assistant` message becomes an `assistant_message` (tool calls in the native
-    `$daemon-native` shape, model `claude/<model>`), each `tool_result` a `tool_result`; the run's
-    `total_cost_usd` is added to its last message. Subagent steps are skipped (their result arrives
-    as a tool result).
+    `$daemon-native` shape, model `claude/<model>`), each `tool_result` a `tool_result`. Subagent
+    steps are skipped (their result arrives as a tool result).
+  - Cost: `result.total_cost_usd` is the whole session's total, including resumed runs. The run's
+    last message gets `usage.cost_usd_micros` = that total less the total the run started from, and
+    `usage.session_cost_usd_micros` = the total. The starting total is read from the trace: the last
+    `session_cost_usd_micros` since the session's `claude_session` row, or for messages recorded
+    before that field, the last non-zero `cost_usd_micros` (which then was the session total).
+  - Usage limit: a `result` error such as "You've hit your 5-hour limit" marks the run `limited`.
+    The board settles it `error` with `held_through: <the run's to>` and **without** moving the
+    cursor, and posts a `[health]` note that wakes nobody. `#firstPending` skips posts up to
+    `held_through`, so only a wake after it runs the member again (and that run gets the held posts
+    too). The hold is read back from the last `run_settled` after a restart.
   - Board tools: the run's env has `DAEMON_URL`, `DAEMON_TOKEN` (a member token) and `PATH` with
     `<stateDir>/bin` first, where the hub writes `daemon-board` (`exec node dist/cli/main.js
-    member-tool "$@"`). So Claude Code needs the network door; without `[server] http` the run
-    settles `error` with a message saying how to turn it on.
+    member-tool "$@"`) and `daemon-mcp` (`... member-mcp`). Each run writes
+    `<stateDir>/mcp/b<id>-<handle>.json` (0600, removed when the run ends) naming `daemon-mcp` with
+    that env (plus `DAEMON_DESKTOP=1` for a desktop member); Claude Code starts it and sees the
+    board tools as `mcp__daemon__<tool>`. `cli/mcp.ts` speaks MCP over stdio (`initialize`,
+    `tools/list`, `tools/call`) and sends each call to `member.tool`, so the board checks it like any
+    member's call. So Claude Code needs the network door; without `[server] http` the run settles
+    `error` with a message saying how to turn it on.
   - Default: a member added without a driver gets `default_driver` from the config (top-level key,
     `"daemon"` when unset), read at each `addMember`; this covers `board.create`'s lead, `member.add`
     and `member_spawn`.
   - Permissions (`[drivers.claude]`): `permission_mode` (default `acceptEdits`) and `allowed_tools`
-    (default `Read, Edit, Write, Glob, Grep, Bash(daemon-board:*)`). Claude Code's own settings and
+    (default `Read, Edit, Write, Glob, Grep, Bash(daemon-board:*), Bash(curl:*)`), always with
+    `CLAUDE_ALWAYS_ALLOWED_TOOLS` added (`mcp__daemon`, `Bash(daemon-board:*)`, `Bash(curl:*)`;
+    `claudeAllowedTools`). The board help tells the member to run one simple command per call from
+    its cwd (no `cd ... &&`, subshells or `;` chains) and to write only inside its cwd, since nobody
+    is there to approve what the list does not allow. Claude Code's own settings and
     the mode's built-in approvals apply on top; this is not a sandbox. `bypassPermissions` lets it
     run anything, like a daemon member's `shell`.
   - Stop: SIGTERM to the group, SIGKILL after 2 s; the run settles `interrupted` and the cursor stays.
@@ -224,7 +242,7 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   - Posts that arrive during a Claude Code run wait for its next run (no mid-run inbox).
 - **Desktop** (`desktop/desktop.ts`): a member with `member_added.options.desktop = true` gets the
   `desktop_*` tools (screenshot, windows, focus, click, scroll, type, key, open). They are board tools
-  (`boardTool` → `BoardRuntime.desktopTool`), so a Claude Code member calls them with `daemon-board`.
+  (`boardTool` → `BoardRuntime.desktopTool`), so a Claude Code member calls them as `mcp__daemon__desktop_*` (or with `daemon-board`).
   - Given by `member_spawn {desktop: true}` (lead only), RPC `member.add {desktop}`, CLI
     `--desktop`, or the app's checkbox. Refused for a lead, for a worker's helper, for a `daemon`
     driver member (it cannot see images yet), and while `[desktop] enabled` is not true.
@@ -268,7 +286,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   interrupted members resume. Nothing is deleted; `BoardInfo.archived` comes from the fold, so it
   survives a restart. `daemon board list` hides archived boards unless `--all`.
 - **Health:** a run that ends in `error` produces a `[health]` system post waking the owner (or the
-  human, for a lead).
+  human, for a lead). A run stopped by a usage limit is held instead (see the Claude Code driver),
+  and its `[health]` post wakes nobody, so the limit does not cascade up to the owner.
 
 ## 8. Models (`config.ts`, `provider.ts`, `loop.ts`)
 
@@ -347,6 +366,7 @@ daemon board list | show <board> | watch <board> | wait <board>
 daemon post <board> [--thread <slug>] [--wake <h,h|none>] [--] "<text>"
 daemon member add <board> <handle> [--model <id>] [--driver daemon|claude] [--lead] [--owner <handle>] [--worktree [--repo <dir>]]
 daemon member-tool <tool> ['<json>'|-]       # inside a run: one board tool as that member (daemon-board)
+daemon member-mcp                            # inside a Claude Code run: the board tools over MCP (daemon-mcp)
 daemon member retire <board> <handle>
 daemon trace <board> <handle> [--follow] [--json]
 daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     (milestone-1 threads)
@@ -389,3 +409,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-06 | App: fixed-height panels with their own scrolling; feed and diary follow the newest line |
 | 2026-12-06 | App diary: live token totals; Claude Code cost marked pending until the run ends |
 | 2026-12-07 | App member cards: "Now" box from the trace tail (`trace.events` after the last seq read) |
+| 2026-12-07 | Claude Code members: board tools over MCP (`daemon member-mcp`), per-run cost from the session total, usage-limit hold without a cascade, curl and board tools always allowed |
