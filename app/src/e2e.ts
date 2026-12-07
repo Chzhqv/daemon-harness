@@ -32,6 +32,13 @@ function el<T extends HTMLElement>(selector: string): T | null {
   return document.querySelector<T>(selector);
 }
 
+/** A click with Ctrl or Shift held, as a person selecting several items does. */
+function modClick(selector: string, mod: "ctrl" | "shift"): void {
+  const e = el(selector);
+  if (e === null) throw new Error(`nothing to click at ${selector}`);
+  e.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, ctrlKey: mod === "ctrl", shiftKey: mod === "shift" }));
+}
+
 function click(selector: string): void {
   const e = el(selector);
   if (e === null) throw new Error(`nothing to click at ${selector}`);
@@ -225,6 +232,44 @@ export async function runSelfTest(ctx: Ctx): Promise<void> {
     click("[data-e2e=archived-toggle]");
     click("[data-e2e=restore]");
     await waitFor("the board back in the list and the composer open", () => item() !== null && !item()!.classList.contains("archived") && !el<HTMLTextAreaElement>("#compose-text")?.disabled);
+  });
+
+  await step("Ctrl+click and Shift+click select several boards, and Archive archives them all", async () => {
+    const main = ctx.state().boardId!;
+    const made: number[] = [];
+    for (const n of ["x", "y"]) {
+      const r = await ctx.daemon.call<{ board: { id: number } }>("board.create", { cwd: `${ctx.conn.e2e_cwd}/Beta`, lead: false, title: `${tag}-${n}` });
+      made.push(r.board.id);
+    }
+    const item = (id: number) => `#boards [data-board="${id}"]`;
+    await waitFor("the new boards in the list", () => made.every((id) => el(item(id))));
+    const selected = () => [...document.querySelectorAll<HTMLElement>("#boards .board-item.selected")].map((x) => Number(x.dataset["board"])).sort();
+
+    modClick(item(made[0]!), "ctrl");
+    await waitFor("the open board and the Ctrl+clicked one to be selected", () => selected().join() === [main, made[0]!].sort().join());
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await waitFor("Esc to clear the selection", () => selected().length === 0 && !el("[data-e2e=select-bar]"));
+
+    modClick(item(made[0]!), "ctrl");
+    modClick(item(made[1]!), "shift");
+    const want = [main, ...made].sort().join();
+    await waitFor("the three test boards, and only them, to be selected", () => selected().join() === want, 5_000).catch(() => {
+      // Never archive a board this test did not make.
+      throw new Error(`selected ${selected().join()} instead of ${want}`);
+    });
+    if (!/^3 selected/.test(el("[data-e2e=select-bar]")?.textContent ?? "")) throw new Error("the bar does not say 3 selected");
+    click("[data-e2e=archive-many]");
+    await waitFor("the are-you-sure step", () => el("[data-e2e=archive-many-yes]"));
+    click("[data-e2e=archive-many-yes]");
+    const ids = [main, ...made];
+    const end = Date.now() + 10_000;
+    for (;;) {
+      const { boards } = await ctx.daemon.call<{ boards: { id: number; archived?: boolean }[] }>("board.list");
+      if (ids.every((id) => boards.find((x) => x.id === id)?.archived === true)) break;
+      if (Date.now() > end) throw new Error("the daemon does not list all three as archived");
+      await sleep(200);
+    }
+    await waitFor("the selection to clear", () => selected().length === 0 && !el("[data-e2e=select-bar]"));
   });
 
   // A moment for the script that started the app to take a screenshot.

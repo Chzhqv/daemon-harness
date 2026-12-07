@@ -7,7 +7,7 @@ import "./style.css";
 import { Daemon, loadConnection, RpcError, type BoardGet, type BoardInfo, type Connection, type LinkState, type LiveNote, type MemberInfo, type PostView } from "./api.ts";
 import { $, h } from "./dom.ts";
 import { pickFolder } from "./folders.ts";
-import { baseName, clock, costOf, defaultWake, modelLabel, money, traceLines } from "./view.ts";
+import { baseName, clock, selectClick, costOf, defaultWake, modelLabel, money, traceLines } from "./view.ts";
 
 // ------------------------------------------------------------ state
 
@@ -26,9 +26,15 @@ interface State {
   showArchived: boolean;
   /** The Archive button is asking "are you sure?". */
   confirmArchive: boolean;
+  /** Boards picked with Ctrl/Shift+click, for archiving or restoring several at once. */
+  selected: Set<number>;
+  /** The board last Ctrl/Shift+clicked: where a Shift range starts. */
+  anchor: number | null;
+  /** The selection bar is asking "are you sure?". */
+  confirmMany: boolean;
 }
 
-const state: State = { boards: [], boardId: null, data: null, posts: new Map(), thread: "main", diary: null, wake: new Set(), link: "connecting", showArchived: false, confirmArchive: false };
+const state: State = { boards: [], boardId: null, data: null, posts: new Map(), thread: "main", diary: null, wake: new Set(), link: "connecting", showArchived: false, confirmArchive: false, selected: new Set(), anchor: null, confirmMany: false };
 let daemon: Daemon;
 let boardLive: { close(): void } | null = null;
 let diaryLive: { close(): void } | null = null;
@@ -123,10 +129,84 @@ async function loadBoards(): Promise<void> {
   renderBoards();
 }
 
+/** The boards as the list shows them, top to bottom. */
+function shownBoards(): BoardInfo[] {
+  const live = state.boards.filter((b) => b.archived !== true);
+  return state.showArchived ? [...live, ...state.boards.filter((b) => b.archived === true)] : live;
+}
+
+function clearSelection(): void {
+  state.selected = new Set();
+  state.anchor = null;
+  state.confirmMany = false;
+}
+
+function onBoardClick(e: MouseEvent, id: number): void {
+  if (e.ctrlKey || e.metaKey || e.shiftKey) {
+    e.preventDefault();
+    const order = shownBoards().map((b) => b.id);
+    // The first Ctrl+click keeps the open board selected too, like a file manager.
+    const from = state.selected.size === 0 && state.boardId !== null && order.includes(state.boardId) ? new Set([state.boardId]) : state.selected;
+    state.selected = selectClick(from, order, id, e.shiftKey ? "range" : "toggle", state.anchor ?? state.boardId);
+    state.anchor = id;
+    state.confirmMany = false;
+    renderBoards();
+    return;
+  }
+  clearSelection();
+  void openBoard(id);
+}
+
+/** Archives or restores every selected board, then shows the result. */
+async function actOnSelected(action: "board.archive" | "board.restore"): Promise<void> {
+  const ids = state.boards.filter((b) => state.selected.has(b.id) && (b.archived === true) === (action === "board.restore")).map((b) => b.id);
+  const results = await Promise.allSettled(ids.map((id) => daemon.call(action, { board: id })));
+  const failed = results.filter((r) => r.status === "rejected").length;
+  const verb = action === "board.archive" ? "Archived" : "Restored";
+  toast(failed === 0 ? `${verb} ${ids.length} board${ids.length === 1 ? "" : "s"}` : `${verb} ${ids.length - failed} of ${ids.length}; ${failed} failed`, failed === 0 ? "info" : "error");
+  clearSelection();
+  await loadBoards();
+  await refresh();
+}
+
+/** Above the list while boards are selected: how many, and what can be done with them. */
+function selectionBar(): HTMLElement | null {
+  if (state.selected.size === 0) return null;
+  const picked = state.boards.filter((b) => state.selected.has(b.id));
+  const toArchive = picked.filter((b) => b.archived !== true).length;
+  const toRestore = picked.length - toArchive;
+  if (state.confirmMany) {
+    return h(
+      "div",
+      { class: "select-bar", dataset: { e2e: "select-bar" } },
+      h("span", {}, `Archive ${toArchive} board${toArchive === 1 ? "" : "s"}? Their agents stop; nothing is deleted.`),
+      h("div", { class: "row" },
+        h("button", { class: "small danger", dataset: { e2e: "archive-many-yes" }, onclick: () => void actOnSelected("board.archive") }, "Archive"),
+        h("button", { class: "small", onclick: () => ((state.confirmMany = false), renderBoards()) }, "Cancel"),
+      ),
+    );
+  }
+  return h(
+    "div",
+    { class: "select-bar", dataset: { e2e: "select-bar" } },
+    h("span", {}, `${picked.length} selected`),
+    h("div", { class: "row" },
+      toArchive > 0 ? h("button", { class: "small", dataset: { e2e: "archive-many" }, onclick: () => ((state.confirmMany = true), renderBoards()) }, `Archive ${toArchive}`) : null,
+      toRestore > 0 ? h("button", { class: "small", dataset: { e2e: "restore-many" }, onclick: () => void actOnSelected("board.restore") }, `Restore ${toRestore}`) : null,
+      h("button", { class: "small", title: "Esc", onclick: () => (clearSelection(), renderBoards()) }, "Clear"),
+    ),
+  );
+}
+
 function boardItem(b: BoardInfo): HTMLElement {
   return h(
     "button",
-    { class: `board-item ${b.id === state.boardId ? "active" : ""} ${b.archived === true ? "archived" : ""}`, dataset: { board: String(b.id) }, onclick: () => void openBoard(b.id) },
+    {
+      class: `board-item ${b.id === state.boardId ? "active" : ""} ${b.archived === true ? "archived" : ""} ${state.selected.has(b.id) ? "selected" : ""}`,
+      dataset: { board: String(b.id) },
+      title: "Ctrl+click to select several, Shift+click for a range",
+      onclick: (e: MouseEvent) => onBoardClick(e, b.id),
+    },
     h("span", { class: "board-name" }, b.title ?? `b${b.id}`),
     h("span", { class: "muted" }, `b${b.id}`),
     b.working > 0 ? h("span", { class: "badge working", title: "members working now" }, `${b.working} working`) : null,
@@ -137,7 +217,11 @@ function renderBoards(): void {
   const nav = $("#boards");
   const live = state.boards.filter((b) => b.archived !== true);
   const archived = state.boards.filter((b) => b.archived === true);
+  // Boards gone from the list (another client archived them) leave the selection.
+  for (const id of state.selected) if (!state.boards.some((b) => b.id === id)) state.selected.delete(id);
+  const bar = selectionBar();
   nav.replaceChildren(
+    ...(bar !== null ? [bar] : []),
     ...(live.length === 0 ? [h("p", { class: "empty" }, "No boards yet. Make one with + New.")] : live.map(boardItem)),
     ...(archived.length === 0
       ? []
@@ -612,6 +696,12 @@ async function start(): Promise<void> {
   daemon.onLink = showLink;
   layout();
   renderMembers();
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && state.selected.size > 0 && document.querySelector("dialog[open]") === null) {
+      clearSelection();
+      renderBoards();
+    }
+  });
   try {
     await loadBoards();
   } catch (err) {

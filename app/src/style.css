@@ -180,6 +180,12 @@ dialog::backdrop { background: rgb(0 0 0 / 0.35); }
 button.danger { color: var(--bad); border-color: var(--bad); }
 .composer.disabled { opacity: 0.6; }
 
+/* multi-select */
+.board-item { user-select: none; }
+.board-item.selected { outline: 2px solid var(--accent); outline-offset: -2px; }
+.select-bar { display: flex; flex-direction: column; gap: 6px; padding: 8px; margin-bottom: 6px; border: 1px solid var(--accent); border-radius: 8px; background: var(--accent-soft); font-size: 12.5px; }
+.select-bar .row { display: flex; gap: 6px; flex-wrap: wrap; }
+
 /* "new posts below" pill, shown when something arrives while you are reading higher up */
 .jump { position: absolute; left: 50%; transform: translateX(-50%); z-index: 2; border-radius: 999px; background: var(--accent); color: #fff; border-color: var(--accent); box-shadow: 0 2px 8px rgb(0 0 0 / 0.2); font-size: 12.5px; padding: 4px 12px; }
 .jump[hidden] { display: none; }
