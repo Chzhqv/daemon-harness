@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ConfigError, loadConfig, resolveModel, type Config } from "./config.js";
+import { claudeAllowedTools, ConfigError, loadConfig, resolveModel, type Config } from "./config.js";
 import { statePaths, type StatePaths } from "./paths.js";
 
 let dirs: string[] = [];
@@ -73,6 +73,9 @@ permission_mode = "bypassPermissions"
 allowed_tools = ["Bash"]
 `);
     expect(loadConfig(paths).claude).toEqual({ command: "/opt/claude", permissionMode: "bypassPermissions", allowedTools: ["Bash"] });
+    // A configured list is added to, never cut: the board tools and curl always stay.
+    expect(claudeAllowedTools({ allowedTools: ["Bash", "Bash(curl:*)"] })).toEqual(["Bash", "Bash(curl:*)", "mcp__daemon", "Bash(daemon-board:*)"]);
+    expect(claudeAllowedTools({})).toEqual(expect.arrayContaining(["Read", "Bash(curl:*)", "mcp__daemon"]));
     await writeConfig(`
 [drivers.claude]
 permission_mode = "yolo"

@@ -46,7 +46,7 @@ export interface ClaudeDriverConfig {
   command?: string;
   /** Passed as --permission-mode; default "acceptEdits". */
   permissionMode?: string;
-  /** Passed as --allowedTools; default CLAUDE_DEFAULT_ALLOWED_TOOLS. */
+  /** Passed as --allowedTools (with CLAUDE_ALWAYS_ALLOWED_TOOLS added); default CLAUDE_DEFAULT_ALLOWED_TOOLS. */
   allowedTools?: string[];
 }
 
@@ -55,7 +55,19 @@ export interface ClaudeDriverConfig {
  * board command. Any other shell command is refused unless the config allows it (for example
  * `allowed_tools = ["Bash"]`, or `permission_mode = "bypassPermissions"`).
  */
-export const CLAUDE_DEFAULT_ALLOWED_TOOLS: readonly string[] = ["Read", "Edit", "Write", "Glob", "Grep", "Bash(daemon-board:*)"];
+export const CLAUDE_DEFAULT_ALLOWED_TOOLS: readonly string[] = ["Read", "Edit", "Write", "Glob", "Grep", "Bash(daemon-board:*)", "Bash(curl:*)"];
+
+/**
+ * Allowed whatever the config lists: the member's own board tools (the `mcp__daemon__*` tools, and
+ * the `daemon-board` command) and curl. The board tools act only as that member, with its run's
+ * token, so the desktop tools still work only for a member given the desktop.
+ */
+export const CLAUDE_ALWAYS_ALLOWED_TOOLS: readonly string[] = ["mcp__daemon", "Bash(daemon-board:*)", "Bash(curl:*)"];
+
+/** The tools a Claude Code member may use without asking: the configured list (or the defaults), plus the always-allowed ones. */
+export function claudeAllowedTools(cfg: Pick<ClaudeDriverConfig, "allowedTools">): string[] {
+  return [...new Set([...(cfg.allowedTools ?? CLAUDE_DEFAULT_ALLOWED_TOOLS), ...CLAUDE_ALWAYS_ALLOWED_TOOLS])];
+}
 export const CLAUDE_PERMISSION_MODES = ["default", "acceptEdits", "plan", "bypassPermissions"] as const;
 
 export interface ResolvedModel {

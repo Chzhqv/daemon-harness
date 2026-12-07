@@ -9,7 +9,7 @@
  * A run holds no reference to any client connection: closing a client never stops a run.
  */
 import { resolve as resolvePath } from "node:path";
-import { CLAUDE_DEFAULT_ALLOWED_TOOLS, EFFORTS, type ClaudeDriverConfig, type ResolvedModel } from "../config.js";
+import { claudeAllowedTools, EFFORTS, type ClaudeDriverConfig, type ResolvedModel } from "../config.js";
 import { CLAUDE_SESSION_KIND, claudeBoardHelp, runClaude, type ClaudeRunResult } from "./drivers/claude.js";
 import { runLoop, type RunLog, type RunResult } from "../agent/loop.js";
 import { COMPACTED_PREFIX, INTERRUPTED_TEXT } from "../agent/context.js";
@@ -459,7 +459,7 @@ export class BoardRuntime {
       runClaude({
         command: cfg.command ?? "claude",
         permissionMode: cfg.permissionMode ?? "acceptEdits",
-        allowedTools: cfg.allowedTools ?? CLAUDE_DEFAULT_ALLOWED_TOOLS,
+        allowedTools: claudeAllowedTools(cfg),
         cwd: m.cwd,
         env: {
           DAEMON_URL: access.url,
