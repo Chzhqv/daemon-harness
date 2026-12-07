@@ -1,0 +1,199 @@
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { descendants, parsePs, parsePsEnv, parseRecord, processStartTime, processTable, RUN_TAG_VAR, recordTag, recordText, stopTree, taggedProcesses, type TableSource } from "./processes.js";
+
+const hasSetsid = spawnSync("sh", ["-c", "command -v setsid"]).status === 0;
+const hasPs = spawnSync("sh", ["-c", "command -v ps"]).status === 0;
+const sources: TableSource[] = process.platform === "linux" ? ["proc", ...(hasPs ? (["ps"] as const) : [])] : ["ps"];
+
+let dir: string;
+const spawned: ChildProcess[] = [];
+const pids: number[] = [];
+
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), "processes-"));
+});
+
+afterEach(async () => {
+  for (const c of spawned.splice(0)) {
+    try {
+      process.kill(-(c.pid as number), "SIGKILL");
+    } catch {
+      // gone
+    }
+  }
+  for (const p of pids.splice(0)) {
+    try {
+      process.kill(p, "SIGKILL");
+    } catch {
+      // gone
+    }
+  }
+  await rm(dir, { recursive: true, force: true });
+});
+
+const until = async (cond: () => boolean, what: string, ms = 5000): Promise<void> => {
+  const end = Date.now() + ms;
+  while (!cond()) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+};
+
+/** Runs `script` in a new group; resolves once it has written `n` lines of pids to its stdout. */
+async function tree(script: string, n: number): Promise<{ root: ChildProcess; pids: number[] }> {
+  const root = spawn("/bin/sh", ["-c", script], { detached: true, stdio: ["ignore", "pipe", "ignore"] });
+  spawned.push(root);
+  let out = "";
+  await new Promise<void>((resolve) => {
+    root.stdout?.on("data", (d: Buffer) => {
+      out += d.toString();
+      if (out.trim().split("\n").length >= n) resolve();
+    });
+  });
+  const found = out.trim().split("\n").map(Number);
+  pids.push(...found);
+  return { root, pids: found };
+}
+
+describe("parsePs", () => {
+  it("reads pid, parent, group, zombie state and the start as epoch seconds", () => {
+    const text = [
+      "    1     0     1 Ss   Mon Dec  7 09:00:00 2026",
+      "  812     1   812 S    Mon Dec  7 11:21:47 2026",
+      "  813   812   812 Z+   Mon Dec  7 11:21:48 2026",
+      "garbage line",
+      "",
+    ].join("\n");
+    const t = parsePs(text);
+    expect(t.map((p) => [p.pid, p.ppid, p.pgid, p.zombie])).toEqual([
+      [1, 0, 1, false],
+      [812, 1, 812, false],
+      [813, 812, 812, true],
+    ]);
+    expect(Number(t[2]?.start) - Number(t[1]?.start)).toBe(1);
+    expect(t[1]?.start).toMatch(/^\d+$/);
+  });
+});
+
+describe("parsePsEnv", () => {
+  it("finds the pids whose environment holds the whole tag", () => {
+    const text = ["  10 sleep 5 A=1 DAEMON_RUN_TAG=ab B=2", "  11 sleep 5 DAEMON_RUN_TAG=abc", "  12 grep DAEMON_RUN_TAG=ab", "x 13 DAEMON_RUN_TAG=ab"].join("\n");
+    expect(parsePsEnv(text, "DAEMON_RUN_TAG=ab")).toEqual([10, 12]);
+  });
+});
+
+describe("records", () => {
+  it("carry the run's tag on their own line, which the pid lines skip", () => {
+    const text = recordText(40, [{ pid: 41, pgid: 41, start: "900" }], "0a1b");
+    expect(text).toBe("40\ntag 0a1b\n41 900\n");
+    expect(recordTag(text)).toBe("0a1b");
+    expect(recordTag("40\n41 900\n")).toBeUndefined();
+    expect(parseRecord(text)).toEqual([{ pid: 41, start: "900" }]);
+  });
+
+  it("round-trip the processes seen below a leader, skipping the leader line", () => {
+    const text = recordText(40, [{ pid: 41, pgid: 41, start: "900" }, { pid: 42, pgid: 40, start: "901" }]);
+    expect(text).toBe("40\n41 900\n42 901\n");
+    expect(parseRecord(text)).toEqual([{ pid: 41, start: "900" }, { pid: 42, start: "901" }]);
+    expect(parseRecord("40\n")).toEqual([]);
+    expect(parseRecord("40\n1 5\n0 5\nx y\n7\n")).toEqual([]);
+  });
+});
+
+describe.each(sources)("the process table from %s", (source) => {
+  it("names the live process and not a dead one", async () => {
+    expect(processStartTime(process.pid, source)).toMatch(/^\d+$/);
+    expect(processStartTime(process.pid, source)).toBe(processStartTime(process.pid, source));
+    const c = spawn("true", [], { stdio: "ignore" });
+    await new Promise((r) => c.once("exit", r));
+    expect(processStartTime(c.pid as number, source)).toBeNull();
+  });
+
+  it.runIf(hasSetsid)("finds every process below a root, a setsid one in its own group too", async () => {
+    const { root, pids: [inGroup, ownGroup] } = await tree(`sleep 30 & echo $!; setsid sleep 30 & echo $!; wait`, 2);
+    await until(() => descendants(root.pid as number, processTable(source)).length >= 2, "the tree");
+    const below = descendants(root.pid as number, processTable(source));
+    expect(below.find((d) => d.pid === inGroup)?.pgid).toBe(root.pid);
+    expect(below.find((d) => d.pid === ownGroup)?.pgid).toBe(ownGroup);
+  });
+
+  it.runIf(hasSetsid)("stops the tree: the root's group, a setsid child, and a known process that left it", async () => {
+    // The escaped one: started by a shell that has exited since, so it is no longer below the root.
+    const { pids: [escaped] } = await tree(`(setsid sleep 30 & echo $!)`, 1);
+    const knownStart = processStartTime(escaped as number, source) as string;
+    const { root, pids: [inGroup, ownGroup] } = await tree(`sleep 30 & echo $!; setsid sleep 30 & echo $!; wait`, 2);
+    await until(() => descendants(root.pid as number, processTable(source)).length >= 2, "the tree");
+    const r = await stopTree(root.pid, [{ pid: escaped as number, pgid: escaped as number, start: knownStart }], 1000, source);
+    expect(r).toEqual({ signalled: true, forced: false });
+    for (const p of [root.pid as number, inGroup as number, ownGroup as number, escaped as number]) {
+      await until(() => processStartTime(p, source) === null, `pid ${p} to end`);
+    }
+  });
+
+  it.runIf(hasSetsid)("finds and stops a tagged process that left its tree before anyone looked", async () => {
+    const tag = `t${process.pid}${Date.now().toString(16)}`;
+    const shell = spawn("/bin/sh", ["-c", "setsid sleep 30 > /dev/null 2>&1 & echo $!"], {
+      stdio: ["ignore", "pipe", "ignore"],
+      env: { ...process.env, [RUN_TAG_VAR]: tag },
+    });
+    const pid = Number(await new Promise<string>((r) => shell.stdout?.once("data", (d: Buffer) => r(d.toString()))));
+    pids.push(pid);
+    await new Promise((r) => shell.once("exit", r));
+    await until(() => taggedProcesses(tag, source).some((t) => t.pid === pid), "the tagged process");
+    expect(descendants(process.pid, processTable(source)).some((d) => d.pid === pid)).toBe(false);
+    expect((await stopTree(undefined, [], 1000, source, tag)).signalled).toBe(true);
+    await until(() => processStartTime(pid, source) === null, "the tagged process to end");
+  });
+
+  it("never signals a known pid whose start time differs (a reused pid)", async () => {
+    const c = spawn("sleep", ["30"], { detached: true, stdio: "ignore" });
+    spawned.push(c);
+    const start = processStartTime(c.pid as number, source) as string;
+    const r = await stopTree(undefined, [{ pid: c.pid as number, pgid: c.pid as number, start: String(Number(start) + 1) }], 200, source);
+    expect(r.signalled).toBe(false);
+    expect(processStartTime(c.pid as number, source)).toBe(start);
+  });
+
+  it("waits the grace for a process that cleans up on SIGTERM, and SIGKILLs one that ignores it", async () => {
+    const marker = join(dir, "bye");
+    const polite = spawn("/bin/sh", ["-c", `trap 'sleep 0.5; echo bye > "${marker}"; exit 0' TERM; echo ready; while :; do sleep 0.1; done`], {
+      detached: true,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    spawned.push(polite);
+    await new Promise((r) => polite.stdout?.once("data", r));
+    expect(await stopTree(polite.pid, [], 2000, source)).toEqual({ signalled: true, forced: false });
+    expect(existsSync(marker) && readFileSync(marker, "utf8").trim()).toBe("bye");
+
+    const stubborn = spawn("/bin/sh", ["-c", `trap '' TERM; echo ready; while :; do sleep 0.1; done`], {
+      detached: true,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    spawned.push(stubborn);
+    await new Promise((r) => stubborn.stdout?.once("data", r));
+    const t0 = Date.now();
+    expect(await stopTree(stubborn.pid, [], 300, source)).toEqual({ signalled: true, forced: true });
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(280);
+    await until(() => processStartTime(stubborn.pid as number, source) === null, "the stubborn one to end");
+  });
+
+  it("never signals its own group or pid 1", async () => {
+    const r = await stopTree(1, [{ pid: process.pid, pgid: process.pid, start: processStartTime(process.pid, source) as string }], 100, source);
+    expect(r.signalled).toBe(false);
+  });
+});
+
+it.runIf(process.platform === "linux" && hasPs && hasSetsid)("ps and /proc agree on a tree's shape", async () => {
+  const { root } = await tree(`sleep 30 & echo $!; setsid sleep 30 & echo $!; (sleep 30 & echo $!; wait) & wait`, 3);
+  const shape = (s: TableSource) =>
+    descendants(root.pid as number, processTable(s))
+      .map((d) => `${d.pid}:${d.pgid}`)
+      .sort();
+  await until(() => shape("proc").length >= 4, "the tree");
+  expect(shape("ps")).toEqual(shape("proc"));
+});

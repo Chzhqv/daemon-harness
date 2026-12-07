@@ -1,0 +1,284 @@
+/**
+ * The process table, read the same way on Linux and macOS, and stopping a whole process tree.
+ *
+ * - Linux reads /proc/<pid>/stat. Anywhere else (macOS) one `ps -A` call gives the same fields;
+ *   Node has no binding for the system's own process calls, and `ps` needs no native code.
+ * - A process is named by its pid and its start time: a pid is reused, the pair is not. Nothing is
+ *   ever signalled by pid alone unless its start time was just checked.
+ * - A run can also be found by a tag in its environment (RUN_TAG_VAR), which every process it starts
+ *   inherits: one that left its tree (`setsid nohup ... &`) before anyone saw it is still found.
+ */
+import { execFileSync } from "node:child_process";
+import { readdirSync, readFileSync } from "node:fs";
+
+export interface ProcessInfo {
+  pid: number;
+  ppid: number;
+  pgid: number;
+  /** Opaque: equal for one process, different for a later process with the same pid. */
+  start: string;
+  zombie: boolean;
+}
+
+/** A process seen below a tree's root, remembered so it is still known after it leaves the tree. */
+export interface TreeMember {
+  pid: number;
+  pgid: number;
+  start: string;
+}
+
+export type TableSource = "proc" | "ps";
+
+export const DEFAULT_SOURCE: TableSource = process.platform === "linux" ? "proc" : "ps";
+
+const POLL_MS = 50;
+
+/** The environment variable that tags every process a run starts. */
+export const RUN_TAG_VAR = "DAEMON_RUN_TAG";
+
+/** The fields of /proc/<pid>/stat after "(comm)"; comm may hold spaces and ")", so split after the last ")". */
+function statFields(stat: string): string[] | null {
+  const close = stat.lastIndexOf(")");
+  if (close < 0) return null;
+  return stat.slice(close + 1).trim().split(/\s+/);
+}
+
+function procEntry(pid: number): ProcessInfo | null {
+  let stat: string;
+  try {
+    stat = readFileSync(`/proc/${pid}/stat`, "latin1");
+  } catch {
+    return null;
+  }
+  const f = statFields(stat);
+  // f[0] is field 3 (state), so ppid is f[1], pgrp f[2] and starttime (field 22) f[19].
+  if (f === null || f[19] === undefined || !/^\d+$/.test(f[19])) return null;
+  return { pid, ppid: Number(f[1]), pgid: Number(f[2]), start: f[19], zombie: f[0] === "Z" || f[0] === "X" };
+}
+
+function procTable(): ProcessInfo[] {
+  const out: ProcessInfo[] = [];
+  let names: string[];
+  try {
+    names = readdirSync("/proc");
+  } catch {
+    return out;
+  }
+  for (const name of names) {
+    if (!/^\d+$/.test(name)) continue;
+    const e = procEntry(Number(name));
+    if (e !== null) out.push(e);
+  }
+  return out;
+}
+
+/**
+ * Parses `ps -o pid=,ppid=,pgid=,stat=,lstart=` output (C locale). lstart ("Mon Dec  7 11:21:47 2026")
+ * holds spaces, so it comes last and is the rest of the line; the start is kept as epoch seconds, so
+ * it fits a record's file name like a /proc start time does.
+ */
+export function parsePs(text: string): ProcessInfo[] {
+  const out: ProcessInfo[] = [];
+  for (const line of text.split("\n")) {
+    const parts = line.trim().split(/\s+/);
+    if (parts.length < 5) continue;
+    const [pid, ppid, pgid, stat] = parts;
+    if (!/^\d+$/.test(pid ?? "") || !/^\d+$/.test(ppid ?? "") || !/^\d+$/.test(pgid ?? "")) continue;
+    const at = Date.parse(parts.slice(4).join(" "));
+    if (!Number.isFinite(at)) continue;
+    out.push({ pid: Number(pid), ppid: Number(ppid), pgid: Number(pgid), start: String(Math.round(at / 1000)), zombie: (stat ?? "").startsWith("Z") });
+  }
+  return out;
+}
+
+function ps(args: string[]): string | null {
+  try {
+    return execFileSync("ps", args, {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 5000,
+      env: { ...process.env, LC_ALL: "C" }, // English month and day names, which Date.parse reads
+    });
+  } catch {
+    return null; // `ps -p` exits 1 when there is no such process
+  }
+}
+
+/** Every process on the machine; empty when the table cannot be read. */
+export function processTable(source: TableSource = DEFAULT_SOURCE): ProcessInfo[] {
+  if (source === "proc") return procTable();
+  const text = ps(["-A", "-o", "pid=,ppid=,pgid=,stat=,lstart="]);
+  return text === null ? [] : parsePs(text);
+}
+
+/** The start time of `pid`; null when it is gone or a zombie. */
+export function processStartTime(pid: number, source: TableSource = DEFAULT_SOURCE): string | null {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  if (source === "proc") {
+    const e = procEntry(pid);
+    return e === null || e.zombie ? null : e.start;
+  }
+  const text = ps(["-o", "pid=,ppid=,pgid=,stat=,lstart=", "-p", String(pid)]);
+  const e = text === null ? undefined : parsePs(text)[0];
+  return e === undefined || e.zombie ? null : e.start;
+}
+
+/** The pids in `ps ... -o pid=,command=` output (with the environment) that carry `needle`. */
+export function parsePsEnv(text: string, needle: string): number[] {
+  const out: number[] = [];
+  for (const line of text.split("\n")) {
+    const m = /^\s*(\d+)\s/.exec(line);
+    if (m === null) continue;
+    // Whole words only: `X=ab` must not match `X=abc`.
+    if (` ${line.slice(m[0].length)} `.includes(` ${needle} `)) out.push(Number(m[1]));
+  }
+  return out;
+}
+
+/** The live processes whose environment holds RUN_TAG_VAR=`tag` (only the user's own are readable). */
+export function taggedProcesses(tag: string, source: TableSource = DEFAULT_SOURCE, table: ProcessInfo[] = processTable(source)): TreeMember[] {
+  const needle = `${RUN_TAG_VAR}=${tag}`;
+  const byPid = new Map(table.filter((p) => !p.zombie).map((p) => [p.pid, p]));
+  let pids: number[];
+  if (source === "proc") {
+    pids = [];
+    for (const p of byPid.keys()) {
+      try {
+        if (readFileSync(`/proc/${p}/environ`, "latin1").split("\0").includes(needle)) pids.push(p);
+      } catch {
+        // gone, or not ours
+      }
+    }
+  } else {
+    // BSD ps (macOS) shows the environment with -E; procps ps (Linux) with `e`.
+    const text = ps(process.platform === "darwin" ? ["-A", "-E", "-ww", "-o", "pid=,command="] : ["-A", "e", "-ww", "-o", "pid=,command="]);
+    pids = text === null ? [] : parsePsEnv(text, needle);
+  }
+  const out: TreeMember[] = [];
+  for (const pid of pids) {
+    const p = byPid.get(pid);
+    if (p !== undefined) out.push({ pid, pgid: p.pgid, start: p.start });
+  }
+  return out;
+}
+
+/** The live processes below `root` (children, grandchildren, ...), however they were grouped. */
+export function descendants(root: number, table: ProcessInfo[] = processTable()): TreeMember[] {
+  const children = new Map<number, ProcessInfo[]>();
+  for (const p of table) {
+    if (p.zombie || p.pid === p.ppid) continue;
+    const list = children.get(p.ppid);
+    if (list === undefined) children.set(p.ppid, [p]);
+    else list.push(p);
+  }
+  const out: TreeMember[] = [];
+  const seen = new Set([root]);
+  const queue = [root];
+  while (queue.length > 0) {
+    const parent = queue.pop() as number;
+    for (const c of children.get(parent) ?? []) {
+      if (seen.has(c.pid)) continue;
+      seen.add(c.pid);
+      out.push({ pid: c.pid, pgid: c.pgid, start: c.start });
+      queue.push(c.pid);
+    }
+  }
+  return out;
+}
+
+function send(target: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(target, signal);
+  } catch {
+    // ESRCH: already gone. EPERM: not ours to stop.
+  }
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Stops `root`'s process group and everything below `root`, plus the `known` processes that still
+ * run with their recorded start time (ones that left the tree since) and those tagged with `tag`. SIGTERM first, SIGKILL for
+ * whatever is left after `graceMs`. Read the tree while `root` is alive: once it has exited, its
+ * children belong to someone else and only `known` still names them.
+ */
+export async function stopTree(
+  root: number | undefined,
+  known: Iterable<TreeMember>,
+  graceMs: number,
+  source: TableSource = DEFAULT_SOURCE,
+  tag?: string,
+): Promise<{ signalled: boolean; forced: boolean }> {
+  let table = processTable(source);
+  if (tag !== undefined) known = [...known, ...taggedProcesses(tag, source, table)];
+  const own = table.find((p) => p.pid === process.pid)?.pgid ?? process.pid;
+  const safe = (n: number): boolean => Number.isSafeInteger(n) && n > 1 && n !== process.pid && n !== own;
+
+  const live = (t: ProcessInfo[]): Map<number, ProcessInfo> => new Map(t.filter((p) => !p.zombie).map((p) => [p.pid, p]));
+  let byPid = live(table);
+  const pids = new Map<number, string>(); // pid -> start
+  const groups = new Set<number>();
+  if (root !== undefined && safe(root)) {
+    groups.add(root);
+    for (const d of descendants(root, table)) {
+      pids.set(d.pid, d.start);
+      groups.add(d.pgid);
+    }
+  }
+  for (const k of known) {
+    const now = byPid.get(k.pid);
+    if (now === undefined || now.start !== k.start) continue; // gone, or a reused pid
+    pids.set(k.pid, k.start);
+    if (now.pgid === k.pid) groups.add(k.pid); // its own group: safe to signal as a whole
+  }
+  for (const g of [...groups]) if (!safe(g)) groups.delete(g);
+  for (const p of [...pids.keys()]) if (!safe(p)) pids.delete(p);
+  if (groups.size === 0 && pids.size === 0) return { signalled: false, forced: false };
+
+  const remaining = (): boolean =>
+    [...byPid.values()].some((p) => groups.has(p.pgid) || pids.get(p.pid) === p.start);
+
+  for (const g of groups) send(-g, "SIGTERM");
+  for (const p of pids.keys()) send(p, "SIGTERM");
+  const deadline = Date.now() + graceMs;
+  for (;;) {
+    table = processTable(source);
+    byPid = live(table);
+    if (!remaining() || Date.now() >= deadline) break;
+    await sleep(Math.max(1, Math.min(POLL_MS, deadline - Date.now())));
+  }
+  if (!remaining()) return { signalled: true, forced: false };
+  for (const g of groups) send(-g, "SIGKILL");
+  for (const [pid, start] of pids) if (byPid.get(pid)?.start === start) send(pid, "SIGKILL");
+  return { signalled: true, forced: true };
+}
+
+/**
+ * A process-group record: the leader's pid on line 1, then `tag <tag>` when the run has one, then
+ * `pid start` for each process seen below it.
+ */
+export function recordText(leader: number, members: Iterable<TreeMember>, tag?: string): string {
+  let text = `${leader}\n`;
+  if (tag !== undefined) text += `tag ${tag}\n`;
+  for (const m of members) text += `${m.pid} ${m.start}\n`;
+  return text;
+}
+
+/** The tag line of a record, if any. */
+export function recordTag(text: string): string | undefined {
+  const m = /^tag ([0-9a-f]+)$/m.exec(text);
+  return m?.[1];
+}
+
+/** The `pid start` lines of a record (line 1, the leader, and the tag line are skipped). */
+export function parseRecord(text: string): { pid: number; start: string }[] {
+  const out: { pid: number; start: string }[] = [];
+  for (const line of text.split("\n").slice(1)) {
+    const at = line.indexOf(" ");
+    if (at <= 0) continue;
+    const pid = Number(line.slice(0, at));
+    const start = line.slice(at + 1).trim();
+    if (Number.isSafeInteger(pid) && pid > 1 && start !== "") out.push({ pid, start });
+  }
+  return out;
+}
