@@ -7,7 +7,7 @@ import "./style.css";
 import { Daemon, loadConnection, RpcError, type BoardGet, type BoardInfo, type Connection, type LinkState, type LiveNote, type MemberInfo, type PostView } from "./api.ts";
 import { $, h } from "./dom.ts";
 import { pickFolder } from "./folders.ts";
-import { baseName, clock, selectClick, costOf, defaultWake, modelLabel, money, traceLines } from "./view.ts";
+import { baseName, clock, count, nowNote, runOpen, type NowNote, selectClick, tokensOf, costOf, defaultWake, modelLabel, money, traceLines } from "./view.ts";
 
 // ------------------------------------------------------------ state
 
@@ -38,6 +38,8 @@ const state: State = { boards: [], boardId: null, data: null, posts: new Map(), 
 let daemon: Daemon;
 let boardLive: { close(): void } | null = null;
 let diaryLive: { close(): void } | null = null;
+/** Each member's "Now" note and the last trace seq read for it, keyed "board:handle". */
+const notes = new Map<string, { seq: number; note: NowNote | null }>();
 let refreshTimer: number | undefined;
 
 function toast(message: string, kind: "error" | "info" = "error"): void {
@@ -293,6 +295,33 @@ async function openBoard(id: number): Promise<void> {
   boardLive = daemon.live("board.subscribe", { board: id }, data.board.head_seq, onBoardNote);
   clearInterval(refreshTimer);
   refreshTimer = window.setInterval(() => void refresh(), 2000);
+  void refresh();
+}
+
+/**
+ * Reads only the trace events each working member wrote since the last refresh. The first time,
+ * it starts near the end of the trace: the latest words are all the card needs.
+ */
+async function readNotes(board: number, members: readonly MemberInfo[]): Promise<void> {
+  await Promise.all(
+    members
+      .filter((m) => m.status.state !== "retired" || !notes.has(`${board}:${m.handle}`))
+      .map(async (m) => {
+        const key = `${board}:${m.handle}`;
+        let at = notes.get(key);
+        if (at === undefined) {
+          const head = await daemon.call<{ head_seq: number }>("trace.events", { board, handle: m.handle, limit: 1 });
+          at = { seq: Math.max(0, head.head_seq - 60), note: null };
+        }
+        for (;;) {
+          const r: { events: { seq: number; event: Record<string, unknown> }[] } = await daemon.call("trace.events", { board, handle: m.handle, after_seq: at.seq, limit: 500 });
+          if (r.events.length === 0) break;
+          at = { seq: r.events[r.events.length - 1]!.seq, note: nowNote(at.note, r.events.map((e) => e.event)) };
+          if (r.events.length < 500) break;
+        }
+        notes.set(key, at);
+      }),
+  );
 }
 
 /** Members' working/waiting state is not a board event, so it is read every few seconds. */
@@ -301,6 +330,7 @@ async function refresh(): Promise<void> {
   try {
     const id = state.boardId;
     const [data, list] = await Promise.all([daemon.call<BoardGet>("board.get", { board: id, posts: 0 }), daemon.call<{ boards: BoardInfo[] }>("board.list")]);
+    await readNotes(id, data.members).catch(() => undefined);
     if (id !== state.boardId || state.data === null) return;
     state.data = { ...state.data, board: data.board, members: data.members, threads: data.threads };
     state.boards = list.boards.sort((a, b) => b.updated_ms - a.updated_ms);
@@ -487,6 +517,7 @@ function renderMembers(): void {
       h("div", { class: "muted small" }, modelLabel(m.driver, m.options["model"])),
       m.owner ? h("div", { class: "muted small" }, `started by @${m.owner}`) : null,
       wt?.branch ? h("div", { class: "muted small" }, `branch ${wt.branch}`) : null,
+      nowBox(m.handle),
       h(
         "div",
         { class: "member-actions" },
@@ -496,6 +527,21 @@ function renderMembers(): void {
     );
   });
   right.replaceChildren(h("div", { class: "section-head" }, h("span", {}, "Members")), h("div", { class: "members" }, ...cards), addMemberForm());
+}
+
+/** The member's latest words and current tool call; click to read the whole text. */
+function nowBox(handle: string): HTMLElement | null {
+  const n = notes.get(`${state.boardId}:${handle}`)?.note;
+  if (n === undefined || n === null || (n.said === null && n.doing === null)) return null;
+  const box = h(
+    "div",
+    { class: `now ${n.busy ? "busy" : ""}`, dataset: { e2e: "now", now: handle }, title: "Click to show it all" },
+    h("div", { class: "now-label" }, n.busy ? "Now" : "Last said"),
+    n.said !== null ? h("div", { class: "now-said" }, n.said) : null,
+    n.doing !== null && (n.busy || n.said === null) ? h("div", { class: "now-doing" }, n.doing) : null,
+  );
+  box.addEventListener("click", () => box.classList.toggle("open"));
+  return box;
 }
 
 /** Two clicks to retire, so a slip does not stop an agent. */
@@ -577,7 +623,8 @@ function openDiary(handle: string): void {
       if (nearBottom(list)) pill.hidden = true;
     },
   });
-  const cost = h("span", { class: "muted" }, "$0");
+  const cost = h("span", { class: "muted diary-cost", dataset: { e2e: "diary-cost" } }, "$0");
+  const claude = state.data?.members.find((m) => m.handle === handle)?.driver === "claude";
   $("#right").classList.add("diary-open");
   $("#right").replaceChildren(
     h(
@@ -608,7 +655,13 @@ function openDiary(handle: string): void {
         list.append(line);
       }
     });
-    cost.textContent = money(costOf(events));
+    // Tokens move with every step. A Claude Code member's dollars arrive only when its run ends.
+    const t = tokensOf(events);
+    const pending = claude && runOpen(events);
+    cost.textContent = `${money(costOf(events))}${pending ? " + this run" : ""} · ${count(t.read)} read · ${count(t.written)} written`;
+    cost.title = pending
+      ? "Claude Code reports a run's cost when the run ends; the tokens update at every step."
+      : "Cost so far, and tokens the model read (including cached) and wrote.";
   });
 }
 

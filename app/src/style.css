@@ -193,3 +193,15 @@ button.danger { color: var(--bad); border-color: var(--bad); }
 .right.diary-open { overflow: hidden; }
 #feed-jump { top: 12px; }
 .diary-jump { top: 48px; }
+/* diary totals: their own line under the diary title */
+.section-head:has(.diary-cost) { flex-wrap: wrap; }
+.diary-cost { flex-basis: 100%; text-transform: none; letter-spacing: 0; font-size: 12px; cursor: help; }
+
+/* A member card's "Now" box: its latest words, and the tool call it is making. */
+.now { margin-top: 6px; padding: 6px 8px; border-radius: 8px; background: var(--bg); border-left: 3px solid var(--line); font-size: 12px; cursor: pointer; }
+.now.busy { border-left-color: var(--ok); }
+.now-label { font-size: 10px; text-transform: uppercase; letter-spacing: .04em; opacity: .6; }
+.now-said { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; white-space: pre-wrap; }
+.now-doing { margin-top: 3px; opacity: .7; font-family: ui-monospace, monospace; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.now.open .now-said { -webkit-line-clamp: unset; display: block; }
+.now.open .now-doing { white-space: pre-wrap; }
