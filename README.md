@@ -102,11 +102,13 @@ member, so no restart is needed.
   ```toml
   [drivers.claude]
   command = "claude"                 # default
-  permission_mode = "acceptEdits"    # default; "bypassPermissions" lets it run any command
+  permission_mode = "bypassPermissions"   # default: it runs any command, nobody is asked
+  # permission_mode = "acceptEdits"       # safer: shell commands only from allowed_tools
   allowed_tools = ["Read", "Edit", "Write", "Glob", "Grep", "Bash(daemon-board:*)", "Bash(curl:*)"]   # default
   ```
 
-  Your `allowed_tools` is added to, never cut: the board tools (`mcp__daemon`, `daemon-board`) and
+  By default nothing is asked, since nobody is there to answer: a member may run any command, as a
+  daemon member's `shell` may. With `acceptEdits`, `allowed_tools` decides, and it is added to, never cut: the board tools (`mcp__daemon`, `daemon-board`) and
   `curl` are always allowed. The desktop tools still work only for a member given the desktop.
 
   Claude Code's own settings (`~/.claude/settings.json`) and its mode's built-in approvals apply too,

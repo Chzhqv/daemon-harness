@@ -228,12 +228,14 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   - Default: a member added without a driver gets `default_driver` from the config (top-level key,
     `"daemon"` when unset), read at each `addMember`; this covers `board.create`'s lead, `member.add`
     and `member_spawn`.
-  - Permissions (`[drivers.claude]`): `permission_mode` (default `acceptEdits`) and `allowed_tools`
+  - Permissions (`[drivers.claude]`): `permission_mode` (default `bypassPermissions`:
+    nobody is there to approve a prompt) and `allowed_tools`, which matter in a checking mode such as `acceptEdits`
     (default `Read, Edit, Write, Glob, Grep, Bash(daemon-board:*), Bash(curl:*)`), always with
     `CLAUDE_ALWAYS_ALLOWED_TOOLS` added (`mcp__daemon`, `Bash(daemon-board:*)`, `Bash(curl:*)`;
-    `claudeAllowedTools`). The board help tells the member to run one simple command per call from
-    its cwd (no `cd ... &&`, subshells or `;` chains) and to write only inside its cwd, since nobody
-    is there to approve what the list does not allow. Claude Code's own settings and
+    `claudeAllowedTools`). In a checking mode, the board help tells the member to run one simple
+    command per call from its cwd (no `cd ... &&`, subshells or `;` chains) and to write only inside
+    its cwd, since nobody is there to approve what the list does not allow; in `bypassPermissions`
+    it says commands run unasked, to stay in its cwd and to ask before deleting what it did not make. Claude Code's own settings and
     the mode's built-in approvals apply on top; this is not a sandbox. `bypassPermissions` lets it
     run anything, like a daemon member's `shell`.
   - Stop: SIGTERM to the group, SIGKILL after 2 s; the run settles `interrupted` and the cursor stays.
@@ -410,3 +412,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-06 | App diary: live token totals; Claude Code cost marked pending until the run ends |
 | 2026-12-07 | App member cards: "Now" box from the trace tail (`trace.events` after the last seq read) |
 | 2026-12-07 | Claude Code members: board tools over MCP (`daemon member-mcp`), per-run cost from the session total, usage-limit hold without a cascade, curl and board tools always allowed |
+| 2026-12-07 | Claude Code members default to `permission_mode = "bypassPermissions"`; `acceptEdits` keeps the allow list |
