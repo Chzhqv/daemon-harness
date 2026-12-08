@@ -383,13 +383,20 @@ export async function stopTree(
 
 /**
  * A process-group record: the leader's pid on line 1, then `tag <tag>` when the run has one, then
- * `pid start` for each process seen below it.
+ * `job <scope> <n>` when it is a job's, then `pid start` for each process seen below it.
  */
-export function recordText(leader: number, members: Iterable<TreeMember>, tag?: string): string {
+export function recordText(leader: number, members: Iterable<TreeMember>, tag?: string, job?: { scope: string; id: number }): string {
   let text = `${leader}\n`;
   if (tag !== undefined) text += `tag ${tag}\n`;
+  if (job !== undefined) text += `job ${job.scope} ${job.id}\n`;
   for (const m of members) text += `${m.pid} ${m.start}\n`;
   return text;
+}
+
+/** The job a record belongs to, if it is a job's: its scope (a board, `b3`) and its number. */
+export function recordJob(text: string): { scope: string; id: number } | undefined {
+  const m = /^job (\S+) (\d+)$/m.exec(text);
+  return m === null ? undefined : { scope: m[1] as string, id: Number(m[2]) };
 }
 
 /** The tag line of a record, if any. */

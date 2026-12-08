@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { descendants, groupExists, parsePs, parsePsEnv, parseRecord, processStartTime, processTable, RUN_TAG_VAR, recordTag, recordText, stopTree, taggedProcesses, treeBelow, type TableSource } from "./processes.js";
+import { descendants, groupExists, parsePs, parsePsEnv, parseRecord, processStartTime, processTable, RUN_TAG_VAR, recordJob, recordTag, recordText, stopTree, taggedProcesses, treeBelow, type TableSource } from "./processes.js";
 
 const hasSetsid = spawnSync("sh", ["-c", "command -v setsid"]).status === 0;
 const hasPs = spawnSync("sh", ["-c", "command -v ps"]).status === 0;
@@ -94,6 +94,15 @@ describe("records", () => {
     expect(recordTag(text)).toBe("0a1b");
     expect(recordTag("40\n41 900\n")).toBeUndefined();
     expect(parseRecord(text)).toEqual([{ pid: 41, start: "900" }]);
+  });
+
+  it("carry the job they belong to on its own line, which the pid lines skip", () => {
+    const text = recordText(100, [{ pid: 101, pgid: 100, start: "7" }], "ab12", { scope: "b3", id: 12 });
+    expect(text).toBe("100\ntag ab12\njob b3 12\n101 7\n");
+    expect(recordJob(text)).toEqual({ scope: "b3", id: 12 });
+    expect(recordTag(text)).toBe("ab12");
+    expect(parseRecord(text)).toEqual([{ pid: 101, start: "7" }]);
+    expect(recordJob(recordText(100, [], "ab12"))).toBeUndefined();
   });
 
   it("round-trip the processes seen below a leader, skipping the leader line", () => {
