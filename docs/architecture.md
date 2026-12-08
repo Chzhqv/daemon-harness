@@ -148,6 +148,7 @@ the other wait events wake nobody.
 | `inbox` | Posts that arrived during the run, handed over between model calls; the run now covers them up to `to_board_seq` |
 | `model_switched`    | The run moved to its fallback model after a failure                                                           |
 | `compacted`         | The model summarised its history; the summary replaces everything before this row                             |
+| `claude_compacted`  | Claude Code compacted a Claude Code member's session (its `compact_boundary` frame) in run `run`; `trigger` and `tokens_before` when the frame has them. The member's next run is given `[you]` and every standing section again |
 | `run_settled`       | The run ended: `done`, `error` or `interrupted`; `cursor` is set unless interrupted                   |
 
 Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
@@ -185,6 +186,13 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
      itself, and the branch of a member with a worktree or the folder of one that works elsewhere).
      These two hold static facts only, no state and no time, so a member is sent them once and
      again only when the board changes; a retired member leaves both
+   - for a Claude Code member whose session holds none of it (`claudeSessionFresh`, read from the
+     trace), writes every standing `context` instead, changed or not: when the run starts a
+     session because the trace names none to resume (also after a run that wrote them and never
+     got as far as Claude Code's first line: Claude Code did not start, the member socket was not
+     open, the daemon died), and when the run resumes a session Claude Code compacted in the run
+     before (a `claude_compacted` row after the last earlier `run_started`); the run after that
+     gets only what changed. The run's `wake_sections` then lists the threads and the roster
    - writes one `job_end` context for each job's end the member is owed: a message of its own
      (which job and whose, then `exit <code>, <time>, cwd <folder>`, the last 20 lines, the log
      file if it is still there)
@@ -233,6 +241,11 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   - each unanswered tool call gets a result "cell was interrupted by a daemon restart"
   - then `run_settled` with reason `interrupted`, without moving the cursor
 - `startAll()` then wakes those members again with the **same** posts, with trigger `resumed`.
+- Whether a Claude Code member's session is given everything again is read from the trace
+  (`claudeSessionFresh`): no `claude_session` row, or a `claude_compacted` row after the last
+  earlier `run_started`. A daemon that died after a run wrote its sections but before Claude Code's
+  first line, or between a compaction and the next run, gives the session everything in the run
+  that picks it up.
 - A wait is in the log (`wait_armed`, `wait_ended`), so the fold has it again after a start. A
   daemon killed while a member waits still holds the wait and ends it once: when its members have
   stopped, or at its limit, which counts from `wait_armed` and so takes in the time no daemon ran (a
@@ -498,12 +511,25 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   - Input: the `context` rows written at this run's start (the job ends and the wake, plus the
     standing context that changed: the project's, and the board's threads and members), as one
     user message; a standing row comes as `[<kind>]` and its text. The session id is recorded as
-    a `context` row of kind `claude_session`; the next run passes `--resume` with it. If Claude
-    Code no longer has that session, the run starts a new one with the whole standing context,
-    the board's included.
+    a `context` row of kind `claude_session`; the next run passes `--resume` with it. A run that
+    starts a session, and the first run after Claude Code compacted one, begins with `[you]` and
+    has every standing row (section 5, step 3).
+  - A lost session: a run that resumed a session and failed is read for why. Its error result's
+    own text, or else Claude Code's stderr (also when it gave no result), means the session is
+    gone when it has `no conversation found`, `session not found`, `invalid session`, `could not
+    find session` or `unknown session`, or `session` and `expired`, or `resume` and `not found` or
+    `invalid` (case ignored; `isLostSession`). A run that ended well is never read, so a reply that
+    quotes these words is not run again, and any other error settles the run as before. The run
+    then starts a new session, without `--resume`, given `[you]`, the latest text of every standing
+    kind (the project's, then the board's) and this run's job ends and wake, and settles once, by
+    that session's end. The standing rows it is given again are written as rows of this run,
+    after the start's `wake_sections`, which still describes only what the start gave.
   - Output: each `assistant` message becomes an `assistant_message` (tool calls in the native
     `$daemon-native` shape, model `claude/<model>`), each `tool_result` a `tool_result`. Subagent
-    steps are skipped (their result arrives as a tool result).
+    steps are skipped (their result arrives as a tool result). A `system` frame of subtype
+    `compact_boundary` becomes a `claude_compacted` row, after the messages before it, with its
+    `compact_metadata.trigger` and `.pre_tokens` when it has them; other `system` frames are not
+    recorded. The daemon neither compacts a Claude Code session nor stops `/compact`.
   - Cost: `result.total_cost_usd` is the whole session's total, including resumed runs. The run's
     last message gets `usage.cost_usd_micros` = that total less the total the run started from, and
     `usage.session_cost_usd_micros` = the total. The starting total is read from the trace: the last
@@ -601,7 +627,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
       `shell` has in the catalog), as tools the daemon answers and that do what is said there,
       not what their own descriptions say; and the shell rules. Members with the same tools share it word for word.
       Who the member is (`memberIdentity`: handle, board, folder, owner) goes at the top of the
-      first message of a new session, and is not sent again on resume.
+      first message of a new session and of the first run after Claude Code compacted the
+      session, and is not sent again on a plain resume.
     - `AGENTS.md`: Claude Code reads `CLAUDE.md` itself and never `AGENTS.md`, so the member's
       `instructions` context (`instructionsText(place, "claude")`) holds only the `AGENTS.md`
       files from the project root down to its cwd, each cut at `FILE_CAP_BYTES` like the daemon
@@ -741,7 +768,9 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   - `threads` and `roster`: the board's threads and members (section 5, step 3). Unlike the
     project's kinds, they count against a wake's 12 KiB
 
-  A kind is recorded only when its text changes. Files are capped at 20,000 bytes each.
+  A kind is recorded only when its text changes, except that a Claude Code member's new session,
+  and its session after Claude Code compacted it, is given every kind again (section 5, step 3).
+  Files are capped at 20,000 bytes each.
 - **`@path`:** in a human post, this attaches that file to the wake.
 - **Compaction:**
 
@@ -750,6 +779,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   - The history is then rebuilt as: the standing context (the project's, then the board's threads
     and members), then the summary, then the later rows.
   - Nothing is deleted.
+  - Claude Code compacts a Claude Code member's session itself; the daemon records it
+    (`claude_compacted`) and gives the next run everything again (section 7).
 
 ## 10. Interfaces
 
@@ -997,3 +1028,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-08 | The harness does not try to improve model output: `trivial`, `real` and `accuracy-easy` are smoke checks that it did not break a real board, a failed one is a bug only when its cause is in the harness, `accuracy` is an optional benchmark run on request (`release-check -- --baselines --accuracy`; plain `--baselines` no longer runs it), and no task is tuned or held to a pass rate |
 | 2026-12-08 | A member waits for others without sleeping or polling: `board_pass` (both drivers) settles a wake without a post, and with `await: {members, timeout?}` arms a wait, kept in the log (`wait_armed`, `wait_ended`) so a restart keeps it; while armed, a wake caused only by posts of those members is held, and the member is woken once, when all of them have stopped or the limit passes, with what was held; a human, system or client post, a job's end owed to it or a post by anyone else ends the wait. A lead waits for anyone, a worker for members it owns. A wake caused only by agent posts waits 2 s after the last and at most 8 s after the first, so a burst starts one run. The daemon driver's `js` has `sleep(ms)`, which throws once a message is waiting. The prompt line against waiting inside a run is replaced by the rule for `await` and one line against sleeping or polling |
 | 2026-12-08 | A wake gives whole only the posts for the member: one that wakes it or replies to one of its own. The other posts of its threads come as one-line headlines (thread, post, author, the first line cut at 140 characters, the body's size), and the posts of other threads not at all. One wake is at most 12 KiB: the job ends, the notes and the files count first, the oldest bodies become headlines on overflow, then the oldest headlines are counted in a closing note that names `board_read`; the limit of 50 posts is gone. Posts handed over mid-run follow the same rules. The board's threads and members are standing context (`threads`, `roster`), static facts only, sent once and again on a change. Each start and inbox delivery writes `wake_sections`, its sections and their sizes |
+| 2026-12-08 | A Claude Code session that is new, compacted or lost is given everything again: a run that starts a session gives `[you]` and every standing section, changed or not, also after a run that recorded them and started none; Claude Code's `compact_boundary` frame is recorded (`claude_compacted`) and the next run, which resumes the session, is given them again once; a lost session is known by seven phrases, read only in the failure of a run that resumed one (the error result's text, or stderr), never in a run that ended well, and what the new session is given again is written as rows of that run |

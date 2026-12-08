@@ -44,7 +44,8 @@ Docs: [docs/architecture.md](docs/architecture.md) (how it works),
 
 At the start of each run, the daemon records these as `context` rows in the member's trace. A standing
 kind (all but `job_end` and `wake`, which come with each run that has them) is recorded again only
-when its text changes.
+when its text changes, except for a Claude Code session that holds none of them: a new session, and
+the session after Claude Code compacted it, are given them all again.
 
 | Kind             | From                                                                                                                                  |
 | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
@@ -174,6 +175,9 @@ lead = false      # worker = false for workers
 - Each run is one `claude -p` in the member's folder; the next run resumes the same Claude Code
   session. Its steps and cost show up in `daemon trace` like any member's. Claude Code reports the
   whole session's cost; the daemon records each run's own share.
+- When Claude Code compacts the session, the next run is told again who the member is, the
+  project's context and the board's threads and members. When a resumed run fails because Claude
+  Code no longer has the session, the run goes on in a new session that is told all of it.
 - If Claude Code stops at its usage limit, the member is put **on hold**: its unread posts are kept,
   a `[health]` post says so without waking anyone (waking its lead would hit the same limit), and it
   runs again only when someone wakes it.
