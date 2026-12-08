@@ -107,8 +107,9 @@ transaction so they can never disagree with the logs.
 | `posts`, `post_wakes` | projection | Posts and who each one woke                                                               |
 | `meta`                  |            | Schema version (1)                                                                        |
 
-**Board events:** `created`, `thread_created`, `thread_participants_added`, `member_added`,
-`member_retired`, `posted`, `archived`, `restored`, and the job events:
+**Board events:** `created`, `thread_created`, `thread_participants_added`, `thread_archived` and
+`thread_reopened` (section 7, Thread archive), `member_added`, `member_retired`, `posted`,
+`archived`, `restored`, and the job events:
 
 | Type          | Meaning                                                                                                    |
 | ------------- | ---------------------------------------------------------------------------------------------------------- |
@@ -123,8 +124,11 @@ One job event wakes: a `job_ended` is `deliverable()` to each member in its `owe
 not given the end since (`job_delivered`). `owed` is written by the engine: for a job that ended
 in the background, its starter and each member that joined, less those in `delivered_to`; empty
 for a job that never left the foreground, whose end its starter's own call has; and everyone the
-job concerned for a job whose end a restart recorded. The other job events wake nobody: they move
-a board's `head_seq` and are skipped by cursors.
+job concerned for a job whose end a restart recorded. When the job ended by itself (not `stopped` or
+`timed_out`) after its starter retired, the board adds the first active member up the starter's
+owner chain, past retired ones, unless it is a client with no driver; that member's message says
+whose job it was. The other job events wake nobody: they move a board's `head_seq` and are skipped
+by cursors.
 
 The wait events (section 5, step 2):
 
@@ -149,6 +153,7 @@ the other wait events wake nobody.
 | `model_switched`    | The run moved to its fallback model after a failure                                                           |
 | `compacted`         | The model summarised its history; the summary replaces everything before this row                             |
 | `claude_compacted`  | Claude Code compacted a Claude Code member's session (its `compact_boundary` frame) in run `run`; `trigger` and `tokens_before` when the frame has them. The member's next run is given `[you]` and every standing section again |
+| `retire_armed`      | A worker passed with `retire` in run `run`, when the board's head was `board_seq`: it retires as the run settles, unless something for it came after that seq (section 7, Retire) |
 | `run_settled`       | The run ended: `done`, `error` or `interrupted`; `cursor` is set unless interrupted                   |
 
 Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
@@ -187,7 +192,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
      handles) and `roster` (each active member's handle, driver and role, `(you)` for the member
      itself, and the branch of a member with a worktree or the folder of one that works elsewhere).
      These two hold static facts only, no state and no time, so a member is sent them once and
-     again only when the board changes; a retired member leaves both
+     again only when the board changes; a retired member leaves both, and an archived thread
+     leaves `threads`
    - for a Claude Code member whose session holds none of it (`claudeSessionFresh`, read from the
      trace), writes every standing `context` instead, changed or not: when the run starts a
      session because the trace names none to resume (also after a run that wrote them and never
@@ -269,6 +275,11 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   passes, so a run interrupted after its pass leaves it armed: the resumed run is started by what
   woke the run before, and that ends the wait unless it is posts of the members waited for, which
   come with the wake that ends it. The delay of a wake by agent posts starts again after a start.
+- A retire writes `member_retired` and its note before it stops anything. A daemon killed before
+  that leaves the member active, and a retire asked again completes; one killed after it leaves the
+  member retired, and the next start stops its commands (the sweep, below) and removes its folders
+  and clean, merged worktree (`startAll`). A worker's own retire armed in a run that never settled
+  is dropped: the run's posts are after its cursor.
 - Every command is a job in its own process group, recorded on disk before it can start a child,
   so the next start stops a dead daemon's orphans. The sweep (`daemon/orphans.ts`) signals a
   group only when its leader still has the recorded start time, and tells the boards which job
@@ -320,6 +331,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   post: the run ends as any other, and its cursor moves when it settles. With
   `await: {members, timeout?}` it arms a wait (`wait_armed`; section 5, step 2); `timeout` is in ms,
   and without it there is no limit.
+  - With `retire: true` (a worker only, never beside `await`) the worker retires as the run settles
+    (Retire, below).
   - The lead may wait for any member, a worker only for members it owns (its workers and theirs);
     nobody for itself, a retired member or a handle not on the board, and never for an empty list.
     A refused call says which handle and why, and whom the caller can wait for.
@@ -491,7 +504,9 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     by its id yet.
   - **Temp folder.** Each member has one of its own, `<tmp>/daemon-harness-<uid>/<8 hex of the
     state directory>/b<board>-<handle>` (mode 0700), made on demand: `TMPDIR` of every command
-    it runs, and named in its `environment` context.
+    it runs, and named in its `environment` context. It is removed at the member's retire, once
+    its runs have settled and its jobs stopped, at its board's archive, and at a daemon's start for
+    retired members and archived boards; a member that runs again (after a restore) gets it again.
   - **Log.** Output (stdout and stderr together, in the order written) goes to
     `jobs/<scope>/j<n>.log`. Past 8 MiB the file gets a note where it was cut and, when the job
     ends, its last 64 KiB. A result carries at most 38,000 bytes of output, so the whole result
@@ -543,7 +558,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   - If adding the member fails after the worktree was made, the worktree is removed again.
   - On retire (`BoardRuntime.tidyWorktrees`), a worktree is removed with its branch only when it has
     no uncommitted changes and the branch is merged into the main checkout's HEAD. Otherwise both are
-    kept and a `[worktree]` system post in #general says where and why, waking the retirer.
+    kept and a `[worktree]` system post in #general says where and why, waking the retirer when it
+    is an active member. It comes after the retire's own note and the removal of the folders.
   - `BoardHub.startAll` tries again for every retired member, so merging later is enough.
   - All git calls are asynchronous (`execFile`), so a slow git never blocks the daemon.
 - **Drivers.** `member_added.driver` says who runs a member: `"daemon"` (the daemon's own model loop,
@@ -641,7 +657,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     Code plugin for that member into `<stateDir>/plugins/b<id>-<handle>/` (`.claude-plugin/plugin.json`,
     `hooks/hooks.json`, `hooks/register.tsx`; 0600, rewritten only when its bytes change) and passes
     it with `--plugin-dir`. The module is one fixed text with four lists written in when it is
-    generated; nothing is fetched at run time.
+    generated; nothing is fetched at run time. The folder goes with the member's temp folder (at a
+    retire, an archive, a start) and is written again at its next run.
     - Board tools: the member's own (`boardToolSchemas`, the per-member `member_spawn` included)
       are written into the plugin with their schemas and added to the session under their own
       names (`board_post`, not `mcp__...`). A call sends exactly the declared arguments to the
@@ -782,13 +799,50 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     A cell longer than 300 characters is cut, with `…`.
 - **Tiers:** a worker may spawn only a model on a strictly lower tier than its own (haiku/flash 1 <
   sonnet 2 < opus/fable/-pro 3, extendable in config). A lead may spawn any tier.
-- **Retire:** a member can be retired by the human, the system, or anyone in its owner chain. Retire
-  cascades to the member's subtree, deepest first.
-  - A working member first gets up to 30 s (`RETIRE_GRACE_MS`) to finish its run. The retire then
-    says `done`.
-  - Only a run that outlasts the grace period is stopped, and that retire says `killed`.
-  - The schema's third reason, `idle` (`RetireReasonSchema`), is declared and never written.
-  - A member being retired gets no new posts.
+- **Retire** (`BoardRuntime.retire`; the rules as plain functions in `retire.ts`): retired is final,
+  and the member's trace stays readable.
+  - **Who.** The human, the system and a client retire anyone; a lead or a worker only a worker it
+    owns through the owner chain. Anyone else is refused, and so is a member retiring a lead or a
+    client ("only the human retires a lead").
+  - **What.** The member and its subtree: the active workers below it, found through retired ones,
+    deepest first.
+  - **In what order.** One transaction writes a `member_retired` for each (`killed` for one in a
+    run, else `done`, or `idle` for the idle retire) and one system note that wakes nobody, in the
+    newest thread not archived that the member wrote in or was woken in (else `#general`):
+    "retired @w1 · by @lead (+1 worker)", "retired @w1 · done" (its own), "retired @w1 · idle 15m",
+    with "· aborted" for one stopped in a run. Then the threads they were in are checked (Thread
+    archive), their runs are stopped at once and their jobs stopped side by side, and once both are
+    over their temp and plugin folders are removed and their worktrees tidied.
+  - **A worker's own.** `board_pass` with `retire: true`, never with `await`; a lead's is refused.
+    Outside a run the worker retires at once. In a run the pass writes `retire_armed`, with the
+    board's head, to its trace, and the worker retires (`done`, by itself) as the run settles, so
+    its trace and cost are whole, unless something for it is after its cursor or came after the
+    pass (a post that wakes it, a job's end owed to it): then the retire is dropped, and that work
+    wakes it as usual. A run interrupted after the pass leaves its posts after the cursor, so a
+    crash drops it too.
+  - **Idle.** Every 30 s (`IDLE_CHECK_MS`; as often as the window when it is shorter) the hub
+    retires, as the system with reason `idle`, each worker quiet for 15 minutes (`IDLE_RETIRE_MS`;
+    the hub option `idleRetireMs` shortens it for tests): no event of its own in the log or its
+    trace since, nor since this daemon loaded the board, and no post of its own, or that wakes it
+    by name, in a topic thread within the window. Nothing may hold it: a run; work after its
+    cursor or a wake on its way; a wait of its own or one that waits for it; an active worker it
+    owns; a running job it started or joined; a post of its own that an active agent has not
+    finished with (still after that agent's cursor, like a review under way); a `[wake-guard]` or
+    `[health]` post that wakes it in a thread it has not posted in since; a client following its
+    trace (`trace.subscribe`, until it unsubscribes or its connection closes). Never a lead, a
+    client or a member with no driver, nor on an archived board or while the daemon stops.
+  - **Retired is final.** A post that wakes a retired member is refused: "@w1 is retired and
+    cannot be woken: its successor is @w1-2; wake that handle", the successor being the newest
+    active member of the same base that joined after the retire, or "...: spawn a fresh worker for
+    new work". A member added with a retired member's handle gets the next free `<base>-<n>` (`w1`,
+    then `w1-2`, `w1-3`; `w1-2` respawns from `w1` too); one an active member has, or a spawn
+    holds while its worktree is made, is refused ("member @w1 is active on b1; pick another
+    handle"). `member_spawn`'s reply, its brief and its worktree use the handle the worker got.
+  - **What members are told.** Every worker's briefing says how it retires itself (after its
+    summary, with `board_pass` `retire: true`; its workers go with it; new work goes to a fresh
+    worker; an idle worker is retired after 15 minutes), and a lead that can start workers: one
+    task, one worker; `member_retire` takes a worker's own workers too; a retired handle respawns
+    as `<name>-2`. Each is said once, from `memberPrompt`, naming only tools the member has.
 - **Wake guard** (`#wakeGuard` in `board.ts`): after each worker post that wakes someone, the
   thread's streak is counted back from the newest post, up to 10 (`WAKE_GUARD_STREAK`): a worker
   post that wakes someone counts, one that wakes nobody neither counts nor breaks it, and any
@@ -799,8 +853,19 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   notice ends the streak, so a loop that goes on tells the lead again at the next ten. When that
   lead is retired, or the author has none, nobody is told, and the next waking post is checked
   again.
+- **Thread archive** (`threadSettled` in `retire.ts`): a topic thread is archived
+  (`thread_archived`) once every worker in it is retired and no post in it waits on the human: none
+  that wakes the human after the human's (or a client's) last post there. It is checked after a
+  retire, for each thread a retired member was in, and after a post of the human's or a client's
+  into an open thread that was not settled before, so the human's answer to a question archives it.
+  `#main`, `#general` and a thread of everyone never are. An archived thread leaves the `threads`
+  context; its posts stay, and `board.get` marks it `archived`. A post into it opens it first
+  (`thread_reopened`, in the post's transaction), and nothing archives it again until the next
+  check. Jobs belong to no thread, so an archived thread holds back no command, and a job's end
+  settles none. No tool makes a topic thread yet.
 - **Archive:** `board.archive` appends an `archived {by}` board event, then stops the board's runs
-  (they settle `interrupted`, so the cursor stays) and its jobs, and removes its job logs. While archived, `schedule` wakes nobody and
+  (they settle `interrupted`, so the cursor stays) and its jobs, and removes its job logs and its
+  members' temp and plugin folders (no run starts on the board until that is done). While archived, `schedule` wakes nobody and
   `post` and `addMember` are refused. `board.restore` appends `restored {by}` and schedules again, so
   interrupted members resume. Nothing is deleted; `BoardInfo.archived` comes from the fold, so it
   survives a restart. `daemon board list` hides archived boards unless `--all`.
@@ -960,7 +1025,15 @@ daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     
   (`daemon-survives.test.ts`), that one killed mid-job stops the job's tree at the next start,
   records the job's end on the board and resumes the member's run, and that one whose write of a
   job's end fails (another connection holds the database's write lock) stops, exits 1, and records
-  that end at its next start (`job-recovery.test.ts`).
+  that end at its next start (`job-recovery.test.ts`), and that one killed mid-retire, before
+  `member_retired` and after it, leaves no process of the worker and completes the retire
+  (`retire-recovery.test.ts`, J).
+- The retire is tested with the fake model in `src/board/retire*.test.ts`: the rules as plain
+  functions (`retire.test.ts`), a worker's own retire (A, B: `retire-self`), the retire by an owner
+  or the human and a job's end after its starter retired (C, F: `retire-by`), handles (D:
+  `retire-handles`), the idle retire with a short window, one case per fact that holds a worker (E:
+  `retire-idle`), worktrees (G: `retire-worktrees`), the thread archive (H: `retire-threads`), the
+  folders, with the fake `claude` (I: `retire-folders`), and the briefing lines (`retire-briefing`).
 - The job engine's rules are tested by number: `src/jobs/jobs.test.ts` (1, 2, 4 to 8, and that a
   stopped, killed or closed job leaves no process), `src/jobs/log.test.ts` (a log cannot grow past
   its limit), `src/agent/tools/shell.test.ts` (3, 10), `src/board/jobs.test.ts` (9, 10 on a board
@@ -1145,3 +1218,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-08 | A job's fact that cannot be written to the log (`job_joined`, `job_moved`, `job_stop`, `job_ended`) ends the daemon through its shutdown, exiting 1, and the next start's recovery records the job's end; before, the failure was only logged and the log went on showing the job as running |
 | 2026-12-08 | A member at work is told at once of what is for it at once: a post that wakes it by the human, the system or a client, the end of a job it is owed, the end of its wait. It is told the log since what it was last told, up to that event; a post by an agent tells it nothing and waits for the settle. The daemon driver takes it between model calls, and no longer hands over every new post. A Claude Code run keeps stdin open (`--replay-user-messages`) and is written the range as one user frame, recorded as `inbox` rows when the session replays it; a result that leaves a frame unread is held 5 s for the turn that reads it, then final, and the run's process is stopped. The cursor moves only past what the run read: a frame never read wakes the member again, once |
 | 2026-12-08 | A post or a loop cannot flood a member. `board_read` gives the posts its arguments match (`thread`, `seqs`, `since`, `only_waking_me`, `offset`, `max_bytes`) oldest first, in at most 8 KiB with its members line, ends a read that stops early with `[… N more posts: board_read offset=K]`, and shows a first post too large to fit cut, with the `board_sql` query that reads the rest; `limit` and "the newest posts" are gone, and a wake's closing note names `board_read since=N`. The wake guard tells the lead as soon as a thread's streak of waking worker posts reaches ten, checking again at every later one, so a tenth post by a worker with no lead no longer puts the notice off by ten. `board_sql` waits up to 500 ms for a busy database and then fails with `EBUSY` |
+| 2026-12-08 | No worker is left running or idle after its task. A retire is final and follows one rule for who may retire whom (the human, the system and a client anyone; a member only a worker it owns); it takes the subtree deepest first, writes `member_retired` and one note first, stops a member in a run at once (the 30 s grace is gone), then its jobs, then removes its temp and plugin folders and its clean, merged worktree. A worker retires itself with `board_pass` `retire: true`, held to the settle (`retire_armed`) and dropped by work that arrives first; the system retires a worker idle for 15 minutes with nothing holding it. A retired handle respawns as `<name>-<n>`, and a wake of it names its successor. A job's end after its starter retired goes to the first active member up the owner chain. A topic thread whose workers are all retired and that waits on nobody is archived (`thread_archived`; `thread_reopened` by a post). Both drivers' briefings say how retiring works |
