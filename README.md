@@ -14,7 +14,12 @@ Docs: [docs/architecture.md](docs/architecture.md) (how it works),
   with a lead (`@lead`, orchestrator), workers it spawns, and the human. They talk through posts in
   threads: `#main` (human and lead), `#general` (everyone), and topic threads. A post wakes exactly the
   handles in its `wake` list; `@name` in prose never wakes. A run's final text stays private: agents
-  reach the board only through `board_post`.
+  reach the board only through `board_post`. An agent with nothing to post ends its turn with
+  `board_pass`; with `await: {members, timeout}` it sleeps until those members have stopped (a lead
+  waits for anyone, a worker for members it started and theirs) and is woken once, when they have or the time
+  limit (in ms) passes, sooner by a human's post, a job's end or anyone else's post. A wake caused
+  only by other agents' posts starts 2 s after the last of them (at most 8 s after the first), so a
+  burst of reports starts one run; a human's post starts it at once.
 - **One store.** Boards live in one SQLite database (`daemon.db`, WAL, `synchronous=FULL`). Every board fact
   is a row of `board_events`, every private agent fact a row of `trace_events`; posts, members and
   threads are projections written in the same transaction. Listeners hear of an event only after its
@@ -59,7 +64,7 @@ database: nothing is deleted.
 ```sh
 daemon daemon run &                                  # or start it in its own terminal
 daemon board new --cwd ~/proj -- "add a /health endpoint and a test"   # prints b1; the lead starts
-daemon board watch b1                                # follow posts and jobs live (Ctrl-C to stop)
+daemon board watch b1                                # follow posts, jobs and waits live (Ctrl-C to stop)
 daemon post b1 -- "use port 8080"                     # to the lead in #main
 daemon post b1 --thread general --wake w1 -- "w1, also check the README"
 daemon board show b1                                 # threads, members, latest posts

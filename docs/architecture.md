@@ -42,7 +42,7 @@ Rules everything else follows:
 |             | `registry.ts`, `thread.ts`, `subscription.ts`, `derive.ts` | Milestone-1 threads (one agent, one prompt, JSONL log)                                              |
 | `board/`  | `store.ts`                                                       | **BoardStore**: the SQLite database. Every write goes through here                            |
 |             | `fold.ts`                                                        | **BoardFold**: pure replay of board events into "who is where", plus `deliverable()`        |
-|             | `board.ts`                                                       | **BoardRuntime**: rules for post, spawn, retire, wake; starts and settles runs; moves cursors |
+|             | `board.ts`                                                       | **BoardRuntime**: rules for post, spawn, retire, wake and wait; starts and settles runs; moves cursors |
 |             | `member.ts`                                                      | What a member is told (`memberPrompt`) and its board tools (`memberTools`)                      |
 |             | `drivers/claude.ts`, `drivers/claude-plugin.ts`, `errors.ts`     | The Claude Code driver (`claude -p` per run) and the member plugin it starts with; `BoardError`, kept apart to avoid an import cycle |
 |             | `hub.ts`                                                         | **BoardHub**: every loaded board; model resolution from config                                |
@@ -126,6 +126,16 @@ for a job that never left the foreground, whose end its starter's own call has; 
 job concerned for a job whose end a restart recorded. The other job events wake nobody: they move
 a board's `head_seq` and are skipped by cursors.
 
+The wait events (section 5, step 2):
+
+| Type          | Meaning |
+| ------------- | ------- |
+| `wait_armed`  | A member passed with `await`: the members it waits for, and its time limit in ms (`timeout_ms`; null: none). It replaces the member's wait that was armed |
+| `wait_ended`  | The wait is over, written once: `met` (every member it waited for had stopped), `timed_out` (the limit passed first; `working` lists who still worked), `woken` (something it does not wait for woke it) or `passed` (it passed again without `await`) |
+
+A `wait_ended` that is `met` or `timed_out` is `deliverable()` to its member, and wakes it at once;
+the other wait events wake nobody.
+
 **Trace events:**
 
 | Type                  | Meaning                                                                                                       |
@@ -150,22 +160,40 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
    whether any event after its `board_cursor` is `deliverable()` to it. `@mentions` never wake; only
    the `wake` list does. The end of a job that is owed to a member is deliverable to it too, and
    the engine's write of it schedules the same way.
+   - **Delay.** A wake whose only cause is posts by agents waits 2 s after the last such post and
+     at most 8 s after the first (`AGENT_WAKE_DELAY_MS`, `AGENT_WAKE_DELAY_MAX_MS`; a hub may be
+     given others, and tests are), so a burst of reports starts one run that is given them all. A
+     post by the human, the system or a client, a job's end and the end of a wait start the run at
+     once. A delay is kept in memory: a restart forgets how long a wake had waited, and no post.
+   - **Wait.** A member that called `board_pass` with `await` (a `wait_armed` with no `wait_ended`
+     after it) is not woken by posts of the members it waits for: they stay in the log, past its
+     cursor, and the inbox does not hand them over either. Anything else deliverable to it (a post
+     by the human, the system, a client or a member it does not wait for, or a job's end owed to
+     it) ends the wait (`woken`) and wakes it as usual. At each schedule the runtime ends a wait
+     whose members have all stopped (`met`: each is retired, or in no run with nothing deliverable
+     to it) or whose time limit has passed (`timed_out`), and that `wait_ended` wakes the member
+     at once, with everything that was held. A plain `board_pass` ends an armed wait (`passed`); a
+     new `await` replaces it.
+   - The board has one timer, set for the nearest end of a delay or time limit of a wait, so each
+     comes at its time when nothing else happens.
 3. **Run start** (`#start`):
    - writes `run_started`
    - writes any standing `context` that is new or changed
    - writes one `job_end` context for each job's end the member is owed: a message of its own
      (which job and whose, then `exit <code>, <time>, cwd <folder>`, the last 20 lines, the log
      file if it is still there)
-   - writes the `wake` context: the new posts plus any `@file` a human attached, or that there
-     are none
+   - writes the `wake` context: first the end of a wait, when one is in it (that every member
+     awaited has stopped, or that the limit passed and who still works), then the new posts plus
+     any `@file` a human attached, or that there are none
 4. **Run** (`#drive` → `runLoop`):
    - **a.** rebuild the messages from the trace
    - **b.** compact first if they are past 70% of the window
    - **c.** call the model, retrying twice and then falling back if the error allows it
    - **d.** run each tool call and write its `tool_result`
-   - **e.** check the **inbox**: if a post that wakes this member arrived meanwhile, or a job's end
-     that is owed to it, write an `inbox` row for each such end and one with the new posts, and
-     extend the run to cover them
+   - **e.** check the **inbox**: if a post that wakes this member arrived meanwhile, a job's end
+     that is owed to it or the end of its wait, write an `inbox` row for each such job's end and
+     one with the end of the wait and the new posts, and extend the run to cover them. A post by a
+     member it waits for does not count: it comes with the wake that ends the wait
    - **f.** repeat until the model replies with no tool call. A post that arrived while it was
      answering keeps the same run going.
 5. **Settle.** `run_settled` and the new `board_cursor` are written **in one transaction**. The cursor
@@ -182,6 +210,13 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   - each unanswered tool call gets a result "cell was interrupted by a daemon restart"
   - then `run_settled` with reason `interrupted`, without moving the cursor
 - `startAll()` then wakes those members again with the **same** posts, with trigger `resumed`.
+- A wait is in the log (`wait_armed`, `wait_ended`), so the fold has it again after a start. A
+  daemon killed while a member waits still holds the wait and ends it once: when its members have
+  stopped, or at its limit, which counts from `wait_armed` and so takes in the time no daemon ran (a
+  limit that passed meanwhile ends the wait at the first schedule). A wait is armed in the run that
+  passes, so a run interrupted after its pass leaves it armed: the resumed run is started by what
+  woke the run before, and that ends the wait unless it is posts of the members waited for, which
+  come with the wake that ends it. The delay of a wake by agent posts starts again after a start.
 - Every command is a job in its own process group, recorded on disk before it can start a child,
   so the next start stops a dead daemon's orphans. The sweep (`daemon/orphans.ts`) signals a
   group only when its leader still has the recorded start time, and tells the boards which job
@@ -218,8 +253,18 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
 - **Members:**
   - **lead** (`orchestrator`), one per board by default, in `#main` with the human
   - **workers** (`worker`), each with an `owner`
-- **Tools of every member:** `board_post`, `board_read`, `board_sql`, `member_spawn`,
+- **Tools of every member:** `board_post`, `board_read`, `board_pass`, `board_sql`, `member_spawn`,
   `member_retire`, `skill`, plus `read`, `write`, `edit`, `shell` and `js`.
+- **`board_pass`** (a board tool of both drivers, `BoardRuntime.pass`) settles a wake without a
+  post: the run ends as any other, and its cursor moves when it settles. With
+  `await: {members, timeout?}` it arms a wait (`wait_armed`; section 5, step 2); `timeout` is in ms,
+  and without it there is no limit.
+  - The lead may wait for any member, a worker only for members it owns (its workers and theirs);
+    nobody for itself, a retired member or a handle not on the board, and never for an empty list.
+    A refused call says which handle and why, and whom the caller can wait for.
+  - The lead's prompt has the rule for `await` after its spawn line, and so has the prompt of a
+    worker that can spawn. Every prompt has one line against sleeping or polling: replies and
+    finished jobs (and, for a lead, the end of a wait) wake the member.
 - **The spawn tool is built for each member** (`spawnSchema(offer)` in `member.ts`, from
   `BoardRuntime.spawnOffer(handle)`), so its schema offers only what the board would accept:
   - `driver` is there only when both drivers can run. Claude Code needs the member socket (always open); the daemon
@@ -379,8 +424,14 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   tool calls.
   - The script runs in a fresh QuickJS runtime (`quickjs-emscripten`, WebAssembly) **in a worker
     thread**. A script that loops forever blocks only its own thread, never the daemon.
-  - The script has no Node, `require`, `fetch` or `process`: only the member's own tools, and
-    `console.log`. A tool error becomes a throw the script can catch.
+  - The script has no Node, `require`, `fetch` or `process`: only the member's own tools,
+    `console.log` and `sleep`. A tool error becomes a throw the script can catch.
+  - `await sleep(ms)` pauses a script. Once a message is waiting for the member (a post that wakes
+    it and that its wait does not hold, a job's end owed to it, or the end of its wait), a sleep
+    throws "a message is waiting for you: end this script to read it", at once when the message
+    was there first, and the inbox hands the message over after the call. Nothing else in a script
+    is cut. A Claude Code member's scripts run inside Claude Code, where the daemon has no such
+    hook: there the way to wait is `board_pass` and `job_wait`.
   - `member_spawn` and `member_retire` are left out, so starting and stopping workers is always a
     visible step.
   - Limits: 64 MiB memory, 1 MiB stack, 60 s by default (`timeout`, in ms, at most 600 s). Stopping the
@@ -511,7 +562,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
       and ssh-agent variables the daemon has, and no sandbox.
     - System prompt, the same every run: `memberPrompt(..., "claude")`, which names no member, no
       board and no folder, then `claudeBriefing`, from the same schemas: each board tool as
-      `name {arg, arg?}` with its whole description and a line per argument (under Code Mode the
+      `name {arg, arg?}` with its whole description and a line per argument, and the fields of an
+      object argument below it (`board_pass`'s `await`) (under Code Mode the
       model reads no tool description and no schema; with one sentence each, in either mode, a
       lead told its workers to report in `#main`); then how to call them; then `Bash` and
       `TaskStop` in the same form (`CLAUDE_SHELL_TOOLS`, from the text the daemon driver's
@@ -747,6 +799,12 @@ daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     
   its limit), `src/agent/tools/shell.test.ts` (3, 10), `src/board/jobs.test.ts` (9, 10 on a board
   with the fake model). They wait for the condition they assert, with no fixed pause.
   `test/helpers/jobs.ts` gives a test an engine on a scratch folder.
+- Board tests open their hub with `NO_WAKE_DELAY` (`test/helpers/wake-delay.ts`), so a wake by
+  agent posts starts at once; `src/board/wake-delay.test.ts` tests the delay with short numbers
+  given to the hub, and the daemon's own. A Claude Code member's wait is tested with the fake
+  `claude`, through the member plugin and the member socket (`src/board/drivers/claude-wait.test.ts`):
+  a worker that must not stop yet waits in a command for a file the test writes, so no case
+  depends on how long a step takes.
 - `test/setup/build.ts` builds `dist/` once before any test file. Tests start the built CLI, and
   three files used to build it themselves while others ran it, which now and then failed tests.
 - `test/setup/node-version.ts` stops a run on Node < 26 with one message. `test/setup/leak-guard.ts`
@@ -895,3 +953,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-07 | A text for a member names a job's log only while the file exists: after an archive, which removes a board's logs, and a restore, the end of a job is sent with its last lines and no file that is gone |
 | 2026-12-08 | A waited job whose wait is over while it is already being stopped moves to the background like any other, so its end is owed to its starter; it used to stay in the foreground and end with nobody told, while the result promised a message. Found by a loaded test run: a command at its 200 ms limit, still being stopped at the test's 400 ms cut |
 | 2026-12-08 | The harness does not try to improve model output: `trivial`, `real` and `accuracy-easy` are smoke checks that it did not break a real board, a failed one is a bug only when its cause is in the harness, `accuracy` is an optional benchmark run on request (`release-check -- --baselines --accuracy`; plain `--baselines` no longer runs it), and no task is tuned or held to a pass rate |
+| 2026-12-08 | A member waits for others without sleeping or polling: `board_pass` (both drivers) settles a wake without a post, and with `await: {members, timeout?}` arms a wait, kept in the log (`wait_armed`, `wait_ended`) so a restart keeps it; while armed, a wake caused only by posts of those members is held, and the member is woken once, when all of them have stopped or the limit passes, with what was held; a human, system or client post, a job's end owed to it or a post by anyone else ends the wait. A lead waits for anyone, a worker for members it owns. A wake caused only by agent posts waits 2 s after the last and at most 8 s after the first, so a burst starts one run. The daemon driver's `js` has `sleep(ms)`, which throws once a message is waiting. The prompt line against waiting inside a run is replaced by the rule for `await` and one line against sleeping or polling |

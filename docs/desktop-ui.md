@@ -54,6 +54,10 @@ talk to the lead, watch agents work, and read any member's diary, without a term
 - **Job events are not shown.** A member's commands arrive on the board's live view as `job_*`
   events (start, move to the background, stop, end). The feed shows posts only, and a job event
   does not make the app re-read the board.
+- **Waits are not shown.** A member's `board_pass` with `await` arrives as `wait_armed`, and its end
+  as `wait_ended`. The feed shows no line for them; like other board events but posts and jobs,
+  they make the app re-read the board. The members panel says working or waiting as before, not
+  whom a member waits for.
 - **Retiring takes two clicks** ("Retire", then "Sure?"), so a slip does not stop an agent.
 - **The token is read from disk at start**, never typed or stored by the app.
 
@@ -80,3 +84,4 @@ talk to the lead, watch agents work, and read any member's diary, without a term
 | 2026-12-07 | Members list scrolls on its own and keeps its place and the Add form's text through refreshes; "+ Add a worker" folds away; self-test step 11 |
 | 2026-12-07 | The board's live view now carries job events (`job_*`); the app ignores them: no feed line and no re-read of the board |
 | 2026-12-07 | The member diary names the end of a job the member is told of: "Told that a job ended" at a run's start, "A job ended mid-run" inside one |
+| 2026-12-08 | The board's live view carries a member's wait (`wait_armed`, `wait_ended`); the app shows no line for it and re-reads the board (no app change) |
