@@ -569,7 +569,9 @@ daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     
   the typecheck, `npm test`, acceptance and the escape tests, then with `--real` the real-Claude
   suite and with `--baselines` the fixed boards (`trivial`, `real` and `accuracy-easy` must pass;
   `accuracy` is printed as `MEASURED` and does not gate the check, since it is the board built to be
-  failed where the harness or the model falls short). One line per stage (`PASS`, `FAIL` or `NOT
+  failed where the harness or the model falls short; a measured stage whose output has no
+  `task check:` line, because the baseline crashed or exited before it ran a board, is printed as
+  `FAIL` and fails the check). One line per stage (`PASS`, `FAIL`, `MEASURED` or `NOT
   RUN`) and a last line `release check: PASS` or `FAIL`; a stage that is switched off is printed
   as not run and the last line counts it. A stage also fails when it leaves an orphaned process
   (the same oracle). The check moves itself into a cgroup of its own (`systemd-run --user
@@ -657,3 +659,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-07 | Claude Code members: the same strict tool list and lean session for the lead and workers by default; the daemon sends them the `AGENTS.md` files Claude Code does not read itself; a prompt line against waiting inside a run (a lead slept in a script until its workers reported); `node scripts/baseline.mjs accuracy`, a 48-file library with three planted bugs checked by hidden tests |
 | 2026-12-07 | The ledger splits failed tool calls into exited non-zero, killed or not run, and refused, and counts shell commands that only read, start with `cd`, ran over 60 s or repeat; the `accuracy` baseline is rebuilt to test the harness (worktrees, a wrong brief, a combined fault, causes of failure) and the old one is `accuracy-easy`; `npm run release-check`; the stray check on every suite; `npm run test:escape` with the known holes |
 | 2026-12-07 | The `accuracy` task ends with "Start no work beyond these three features." in place of "Do nothing else.", which two Haiku leads had given as the reason for leaving a fault they had found; Haiku then passed five runs of five |
+| 2026-12-07 | The release check fails a measured baseline whose output has no `task check:` line (it crashed, or exited before it ran a board), where it used to print `MEASURED` with "no result" and pass |

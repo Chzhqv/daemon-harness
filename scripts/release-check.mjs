@@ -8,8 +8,10 @@
  * `--real` adds the suite against the real `claude` CLI, and `--baselines` the fixed boards on a
  * scratch daemon on port 7711 (trivial, real and accuracy-easy must pass; accuracy is printed as
  * MEASURED and does not gate the check, since it is the board built to be failed where the harness
- * or the model falls short); both cost a few cents. A
- * stage that is switched off is printed as NOT RUN, never as passed.
+ * or the model falls short); both cost a few cents. A measured stage whose output has no
+ * `task check:` line has measured nothing (the baseline crashed, or exited before it ran a board):
+ * it is printed as FAIL and fails the check. A stage that is switched off is printed as NOT RUN,
+ * never as passed.
  *
  * A stage fails when its command fails or when it leaves a process behind: an orphaned process of
  * this cgroup born after the check started (test/helpers/oracle.ts). The check moves itself into a
@@ -68,21 +70,24 @@ const line = (name, verdict, note) => process.stdout.write(`${name.padEnd(22)} $
 let failed = 0;
 let notRun = 0;
 
-/** `gate: false`: the stage is a measurement; its command's failure is printed and does not fail the check. */
+/**
+ * `gate: false`: the stage is a measurement. What it measured is printed, and a task check that
+ * failed does not fail the release check. A measurement with no result does: the baseline prints a
+ * `task check:` line once its board has run, so output without one means it crashed or never ran a board.
+ */
 async function stage(name, command, argv, env = {}, gate = true) {
   const at = Date.now();
   const r = spawnSync(command, argv, { cwd: REPO, env: { ...process.env, ...env }, encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
   const left = await newStrays();
   const seconds = `${((Date.now() - at) / 1000).toFixed(0)} s`;
   const output = `${r.stdout ?? ""}${r.stderr ?? ""}`;
-  const ok = (r.status === 0 || !gate) && left.length === 0;
+  const exit = `exit ${r.status ?? r.signal ?? "none"}`;
+  const check = gate ? undefined : /^task check: (.*)$/m.exec(output)?.[1];
+  const ran = gate ? r.status === 0 : check !== undefined;
+  const ok = ran && left.length === 0;
   if (!ok) failed += 1;
-  if (!gate && ok) {
-    const check = /^task check: (.*)$/m.exec(output)?.[1] ?? "no result";
-    line(name, "MEASURED", `${seconds}, ${check.slice(0, 160)} (measured, not a gate)`);
-    return ok;
-  }
-  line(name, ok ? "PASS" : "FAIL", r.status !== 0 ? `${seconds}, exit ${r.status ?? r.signal ?? "none"}` : left.length > 0 ? `${seconds}, left ${left.length} process(es) running` : seconds);
+  if (!gate && ok) line(name, "MEASURED", `${seconds}, ${check.slice(0, 160)} (measured, not a gate)`);
+  else line(name, ok ? "PASS" : "FAIL", !ran ? `${seconds}, ${exit}${gate ? "" : ', no "task check:" line: the baseline crashed or never ran a board'}` : left.length > 0 ? `${seconds}, left ${left.length} process(es) running` : seconds);
   if (!ok || args.has("--verbose")) process.stdout.write(`${output.trimEnd()}\n`);
   for (const p of left) process.stdout.write(`  left running: ${p.pid}: ${p.cmd}\n`);
   return ok;
