@@ -55,10 +55,11 @@ import {
   type RetireReason,
   type ThreadInfo,
   type TraceEnvelope,
+  type WaitEnd,
   type WakeReason,
 } from "../proto/board.js";
 import { BoardError } from "./errors.js";
-import { BoardFold, deliverable, type Deliverable, type FoldMember, type FoldThread } from "./fold.js";
+import { BoardFold, deliverable, heldBy, type Deliverable, type FoldMember, type FoldThread, type FoldWait } from "./fold.js";
 import { boardLedger, type LedgerJob } from "./ledger.js";
 import { boardToolSchemas, CLAUDE_SHELL_TOOLS, JOB_END_KIND, memberIdentity, memberPrompt, memberTools, renderJobEnd, renderPost, type SpawnOffer } from "./member.js";
 import { claudeBriefing, ENV_MEMBER_SOCKET, ENV_MEMBER_TOKEN, ENV_STRICT_TOOLS, memberBaseEnv, writeMemberPlugin } from "./drivers/claude-plugin.js";
@@ -195,6 +196,9 @@ export class BoardRuntime {
   readonly #jobBook: JobBook;
   #scheduled = false;
   #stopping = false;
+  /** The board's one timer: set for the next time limit of a wait. */
+  #timer: NodeJS.Timeout | undefined;
+  #timerAt = Infinity;
 
   constructor(id: BoardId, deps: BoardDeps) {
     this.id = id;
@@ -989,7 +993,14 @@ export class BoardRuntime {
 
   // ------------------------------------------------------------ scheduling and runs
 
-  /** Wakes every idle member with something pending. Coalesced: runs once per tick. */
+  /**
+   * Wakes every idle member with something pending, then ends the waits that are met or out of
+   * time. Coalesced: runs once per tick.
+   *
+   * A member with an armed wait is not woken by posts of the members it waits for alone: they stay
+   * in the log until the wait ends. Anything else that is waiting for it (a human or system post, a
+   * job's end, a post by a member it does not wait for) ends the wait and starts its run.
+   */
   schedule(): void {
     if (this.#scheduled || this.#stopping) return;
     this.#scheduled = true;
@@ -998,21 +1009,135 @@ export class BoardRuntime {
       if (this.#stopping || this.fold.archived) return;
       for (const m of this.fold.activeMembers()) {
         if (m.permission === "client" || this.#working.has(m.handle) || this.#retiring.has(m.handle)) continue;
-        const pending = this.#firstPending(m.handle);
-        if (pending !== null) this.#start(m, pending);
+        const pending = this.#pending(m.handle);
+        if (pending.length === 0) continue;
+        const wait = this.fold.waits.get(m.handle);
+        // The end of an earlier wait is told at once, and leaves this one armed.
+        const told = pending.find((d) => d.wait !== undefined);
+        if (wait !== undefined) {
+          if (pending.some((d) => d.wait === undefined && !heldBy(wait, d, this.fold))) this.#endWait(m.handle, "woken", wait);
+          else if (told === undefined) continue;
+        }
+        this.#start(m, told ?? pending[0]!);
       }
+      this.#checkWaits();
     });
   }
 
-  #firstPending(handle: Handle): Deliverable | null {
-    const cursor = this.#store.cursor(this.id, handle);
-    const held = this.#heldThrough(handle);
-    for (const env of this.#log) {
-      if (env.seq <= Math.max(cursor, held)) continue;
-      const d = deliverable(handle, env, this.fold);
-      if (d !== null) return d;
+  /** What is waiting to be told to `handle`: every deliverable after its cursor (and after its hold, if any). */
+  #pending(handle: Handle): Deliverable[] {
+    const after = Math.max(this.#store.cursor(this.id, handle), this.#heldThrough(handle));
+    const out: Deliverable[] = [];
+    for (let i = this.#since(after); i < this.#log.length; i++) {
+      const d = deliverable(handle, this.#log[i]!, this.fold);
+      if (d !== null) out.push(d);
     }
-    return null;
+    return out;
+  }
+
+  /** The index in the log of the first envelope after `seq`. */
+  #since(seq: BoardSeq): number {
+    let lo = 0;
+    let hi = this.#log.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (this.#log[mid]!.seq <= seq) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  /**
+   * True when `handle` has stopped, as a wait counts it: it is retired (or no member), or it is in
+   * no run and nothing is waiting to start one. A member that is being retired is never woken again.
+   */
+  #stopped(handle: Handle): boolean {
+    const m = this.fold.members.get(handle);
+    if (m === undefined || m.retired !== null) return true;
+    if (this.#working.has(handle)) return false;
+    if (m.permission === "client" || this.#retiring.has(handle)) return true;
+    return this.#pending(handle).length === 0;
+  }
+
+  /**
+   * Ends each armed wait whose members have all stopped (`met`) or whose time limit has passed
+   * (`timed_out`), each once: its end is a board event, which the fold drops the wait for. Then sets
+   * the timer for the next limit.
+   */
+  #checkWaits(): void {
+    const now = Date.now();
+    for (const [handle, wait] of [...this.fold.waits]) {
+      const working = wait.members.filter((h) => !this.#stopped(h));
+      if (working.length === 0) this.#endWait(handle, "met", wait);
+      else if (wait.deadline !== null && now >= wait.deadline) this.#endWait(handle, "timed_out", wait, working);
+    }
+    this.#setTimer();
+  }
+
+  #endWait(handle: Handle, why: WaitEnd, wait: FoldWait, working: readonly Handle[] = []): void {
+    this.#commit([{ type: "wait_ended", member: handle, why, members: [...wait.members], working: [...working] }]);
+  }
+
+  /** Sets the board's timer for the earliest time limit of a wait; a wait ends at its limit even when nothing else happens. */
+  #setTimer(): void {
+    let next = Infinity;
+    for (const w of this.fold.waits.values()) if (w.deadline !== null) next = Math.min(next, w.deadline);
+    if (next === this.#timerAt) return;
+    clearTimeout(this.#timer);
+    this.#timer = undefined;
+    this.#timerAt = next;
+    if (next === Infinity || this.#stopping) return;
+    // A timer longer than Node's limit would fire at once; one that fires early only sets the next.
+    this.#timer = setTimeout(() => {
+      this.#timer = undefined;
+      this.#timerAt = Infinity;
+      this.schedule();
+    }, Math.min(Math.max(0, next - Date.now()), 2 ** 31 - 1));
+    this.#timer.unref();
+  }
+
+  #stopTimer(): void {
+    clearTimeout(this.#timer);
+    this.#timer = undefined;
+    this.#timerAt = Infinity;
+  }
+
+  /**
+   * `board_pass` of `handle`, in its run: it settles its wake without a post. With `wait`, it waits
+   * for those members: until all of them have stopped, or `timeout` ms have passed, it is not woken by
+   * their posts alone. A plain pass ends an armed wait; a new one replaces it. The run's cursor moves
+   * when the run settles, as for any run. Returns what the member is told.
+   */
+  pass(handle: Handle, wait?: { members: readonly string[]; timeout?: number }): string {
+    this.#notArchived();
+    const me = this.#activeMember(handle);
+    const armed = this.fold.waits.get(handle);
+    const list = (hs: readonly Handle[]): string => hs.map((h) => `@${h}`).join(", ");
+    if (wait === undefined) {
+      if (armed !== undefined) this.#endWait(handle, "passed", armed);
+      return `passed: nothing was posted${armed !== undefined ? `, and your wait on ${list(armed.members)} is over` : ""}. End your run now with a short reply.`;
+    }
+    const members = [...new Set(wait.members.map((h) => h.trim().replace(/^@/, "")).filter((h) => h !== ""))];
+    if (me.permission === "worker") {
+      const foreign = members.find((h) => !this.fold.ownerChain(h).includes(handle));
+      if (foreign !== undefined) throw new BoardError("EPERM", `a worker waits only for members it started (its workers and theirs); @${foreign} is not one`);
+    }
+    if (me.permission === "client") throw new BoardError("EPERM", "only agents may pass with `await`");
+    if (members.length === 0) throw new BoardError("EINVALID", "`await` needs at least one member");
+    for (const h of members) {
+      const m = this.fold.members.get(h);
+      const why = h === handle ? "that is you" : m === undefined ? "there is no such member on this board" : m.retired !== null ? "it is retired" : null;
+      if (why === null) continue;
+      const can = me.permission === "worker" ? this.fold.subtree(handle) : this.fold.activeMembers().filter((x) => x.handle !== handle && x.permission !== "client").map((x) => x.handle);
+      throw new BoardError("EINVALID", `cannot await @${h}: ${why}; ${can.length > 0 ? `you can wait for ${list(can)}` : "there is nobody you can wait for"}`);
+    }
+    if (wait.timeout !== undefined && (!Number.isInteger(wait.timeout) || wait.timeout <= 0)) {
+      throw new BoardError("EINVALID", "`timeout` is in ms: a whole number above 0");
+    }
+    this.#commit([{ type: "wait_armed", member: handle, members, timeout_ms: wait.timeout ?? null }]);
+    const limit = wait.timeout !== undefined ? ` (at most ${wait.timeout} ms)` : "";
+    const replaced = armed !== undefined ? ` It replaces your wait on ${list(armed.members)}.` : "";
+    return `waiting for ${list(members)} to stop${limit}.${replaced} End your run now with a short reply: you are woken once, when all of them have stopped or the time limit passes. A human post, a job's end or a post by anyone else wakes you sooner, and ends the wait.`;
   }
 
   /** The board seq `handle` is held at after a usage limit, or 0. */
@@ -1252,10 +1377,31 @@ export class BoardRuntime {
         "",
       );
     }
+    // The end of a wait comes first: it says why this run started.
+    const notes = this.#waitNotes(m, from, to);
+    if (notes.length > 0) lines.push(...notes, "");
     const posts = this.#postLines(m, from, to);
     // A run started by a job's end alone has no post to read.
     lines.push(posts.length > 0 ? `New posts on ${formatBoardId(this.id)} since you last ran:` : `No new posts on ${formatBoardId(this.id)} since you last ran.`, ...posts);
     return lines.join("\n");
+  }
+
+  /** What `m` is told of the end of its waits in (from, to]: that all it waited for stopped, or that the time limit passed first. */
+  #waitNotes(m: FoldMember, from: BoardSeq, to: BoardSeq): string[] {
+    const list = (hs: readonly Handle[]): string => hs.map((h) => `@${h}`).join(", ");
+    const out: string[] = [];
+    for (let i = this.#since(from); i < this.#log.length; i++) {
+      const env = this.#log[i]!;
+      if (env.seq > to) break;
+      if (env.event.type !== "wait_ended" || deliverable(m.handle, env, this.fold) === null) continue;
+      const e = env.event;
+      out.push(
+        e.why === "met"
+          ? `Every member you awaited has stopped: ${list(e.members)}. Read their reports with board_read.`
+          : `Your wait on ${list(e.members)} timed out; still working: ${list(e.working)}. Read the board with board_read, then wait again with board_pass (\`await\`) or go on.`,
+      );
+    }
+    return out;
   }
 
   /** The posts in (from, to] that `m` should read, rendered, plus the files a human attached with `@`. */
@@ -1284,10 +1430,12 @@ export class BoardRuntime {
    */
   #inbox(m: FoldMember, working: Working): boolean {
     if (this.#stopping || this.#retiring.has(m.handle)) return false;
+    // A post by a member it waits for is held in a run too: it comes with the wake that ends the wait.
+    const wait = this.fold.waits.get(m.handle);
     let found = false;
-    for (const env of this.#log) {
-      if (env.seq <= working.to) continue;
-      if (deliverable(m.handle, env, this.fold) !== null) {
+    for (let i = this.#since(working.to); i < this.#log.length; i++) {
+      const d = deliverable(m.handle, this.#log[i]!, this.fold);
+      if (d !== null && !heldBy(wait, d, this.fold)) {
         found = true;
         break;
       }
@@ -1295,10 +1443,12 @@ export class BoardRuntime {
     if (!found) return false;
     const from = working.to;
     const to = this.fold.head;
-    // Each job's end is a message of its own; the posts, when there are any, are one more.
+    // Each job's end is a message of its own; the end of a wait and the posts, when there are any, are one more.
     const texts = this.#jobEndTexts(m, from, to);
+    const notes = this.#waitNotes(m, from, to);
     const posts = this.#postLines(m, from, to);
-    if (posts.length > 0) texts.push([`New posts arrived on ${formatBoardId(this.id)} while you were working:`, ...posts].join("\n"));
+    const said = [...notes, ...(notes.length > 0 && posts.length > 0 ? [""] : []), ...(posts.length > 0 ? [`New posts arrived on ${formatBoardId(this.id)} while you were working:`, ...posts] : [])];
+    if (said.length > 0) texts.push(said.join("\n"));
     for (const text of texts) this.#store.appendTrace(this.id, m.handle, { type: "inbox", run: working.run, from_board_seq: from, to_board_seq: to, text });
     working.to = to;
     // The run goes on only for something it was given to read.
@@ -1463,6 +1613,7 @@ export class BoardRuntime {
   /** Stops every run and resolves once they have settled. No new run starts afterwards. */
   async interruptAll(): Promise<void> {
     this.#stopping = true;
+    this.#stopTimer();
     const runs = [...this.#working.values()];
     for (const w of runs) w.controller.abort();
     await Promise.all(runs.map((w) => w.settled));
@@ -1470,6 +1621,7 @@ export class BoardRuntime {
 
   close(): void {
     this.#stopping = true;
+    this.#stopTimer();
     this.#offAppend();
   }
 }
