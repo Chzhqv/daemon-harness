@@ -61,7 +61,7 @@ import {
 } from "../proto/board.js";
 import { BoardError } from "./errors.js";
 import { BoardFold, deliverable, heldBy, immediate, type Deliverable, type FoldMember, type FoldThread, type FoldWait } from "./fold.js";
-import { IDLE_RETIRE_MS, isIdle, retireNote, type IdleFacts } from "./retire.js";
+import { IDLE_RETIRE_MS, isIdle, nextFreeHandle, retireNote, successor, type IdleFacts } from "./retire.js";
 import { boardLedger, type LedgerJob } from "./ledger.js";
 import { BOARD_KINDS, boardSections, boardToolSchemas, CLAUDE_SHELL_TOOLS, fitWakePosts, JOB_END_KIND, memberIdentity, memberPrompt, memberTools, renderJobEnd, WAKE_BUDGET, WAKE_POSTS_FLOOR, wakeTier, type SpawnOffer, type WakeTier } from "./member.js";
 import { claudeBriefing, ENV_MEMBER_SOCKET, ENV_MEMBER_TOKEN, ENV_STRICT_TOOLS, memberBaseEnv, writeMemberPlugin } from "./drivers/claude-plugin.js";
@@ -291,6 +291,8 @@ export class BoardRuntime {
   readonly #working = new Map<Handle, Working>();
   readonly #offAppend: () => void;
   readonly #offTrace: () => void;
+  /** The handles of spawns under way, while their worktrees are made. */
+  readonly #spawning = new Set<Handle>();
   /** When this daemon loaded the board: a member's quiet time counts from here at the earliest. */
   readonly #loadedAt = Date.now();
   /** When each member was last heard from: an event of its own in the board's log or its trace. */
@@ -504,17 +506,15 @@ export class BoardRuntime {
     /** May use this computer's screen, mouse and keyboard (the desktop_* tools). */
     desktop?: boolean;
   }): MemberInfo {
-    const { handle, permission } = params;
+    const { permission } = params;
     this.#notArchived();
-    if (!isMemberHandle(handle)) {
+    if (!isMemberHandle(params.handle)) {
       throw new BoardError(
         "EINVALID",
-        `handle "${handle}" is not allowed: use lowercase letters, digits, - and _, start with a letter, at most 32 characters, and not human, system or all`,
+        `handle "${params.handle}" is not allowed: use lowercase letters, digits, - and _, start with a letter, at most 32 characters, and not human, system or all`,
       );
     }
-    if (this.fold.members.has(handle)) {
-      throw new BoardError("EINVALID", `@${handle} already exists on ${formatBoardId(this.id)} (handles are never reused)`);
-    }
+    const handle = this.#handleFor(params.handle);
     const owner = params.owner ?? null;
     const ownerMember = owner !== null ? this.#activeMember(owner) : null;
     const driver = params.driver ?? this.#deps.defaultDriver?.() ?? "daemon";
@@ -567,22 +567,49 @@ export class BoardRuntime {
   ): Promise<MemberInfo> {
     const { workspace, repo, ...rest } = params;
     if (workspace !== "worktree") return this.addMember(rest);
-    if (!isMemberHandle(rest.handle) || this.fold.members.has(rest.handle)) return this.addMember(rest); // its own refusal
-    const from = repo === undefined ? this.fold.cwd : resolvePath(this.fold.cwd, repo);
-    let wt: WorktreeInfo & { cwd: string };
+    this.#notArchived();
+    if (!isMemberHandle(rest.handle)) return this.addMember(rest); // its own refusal
+    // The handle is settled before the worktree is made, which is named after it, and held until
+    // the member is added.
+    const handle = this.#handleFor(rest.handle);
+    this.#spawning.add(handle);
     try {
-      wt = await createWorktree({ from, stateDir: this.#deps.paths.stateDir, board: this.id, handle: rest.handle });
-    } catch (err) {
-      if (err instanceof WorktreeError) throw new BoardError("EINVALID", err.message);
-      throw err;
+      const from = repo === undefined ? this.fold.cwd : resolvePath(this.fold.cwd, repo);
+      let wt: WorktreeInfo & { cwd: string };
+      try {
+        wt = await createWorktree({ from, stateDir: this.#deps.paths.stateDir, board: this.id, handle });
+      } catch (err) {
+        if (err instanceof WorktreeError) throw new BoardError("EINVALID", err.message);
+        throw err;
+      }
+      const { cwd, ...info } = wt;
+      try {
+        this.#spawning.delete(handle);
+        return this.addMember({ ...rest, handle, cwd, worktree: info });
+      } catch (err) {
+        await cleanupWorktree(info); // nothing was done in it yet
+        throw err;
+      }
+    } finally {
+      this.#spawning.delete(handle);
     }
-    const { cwd, ...info } = wt;
-    try {
-      return this.addMember({ ...rest, cwd, worktree: info });
-    } catch (err) {
-      await cleanupWorktree(info); // nothing was done in it yet
-      throw err;
+  }
+
+  /**
+   * The handle a new member asked for as `requested` gets: itself when nobody has had it; the next
+   * free `<base>-<n>` when a retired member has it, for a retired handle is never reused. One held by
+   * an active member, or by a spawn under way, is refused, so a spawn tried again never makes a
+   * second worker.
+   */
+  #handleFor(requested: Handle): Handle {
+    const m = this.fold.members.get(requested);
+    if (m === undefined && !this.#spawning.has(requested)) return requested;
+    if (m === undefined || m.retired === null) {
+      throw new BoardError("EINVALID", `member @${requested} is active on ${formatBoardId(this.id)}; pick another handle`);
     }
+    const next = nextFreeHandle(requested, (h) => this.fold.members.has(h) || this.#spawning.has(h));
+    if (next === null) throw new BoardError("EINVALID", `no free respawn handle for @${requested}; pick another name`);
+    return next;
   }
 
   /**
@@ -990,6 +1017,10 @@ export class BoardRuntime {
           throw new BoardError("EPERM", "a worker cannot wake human; wake your lead instead");
         }
       } else if (h !== ALL) {
+        if (this.#retired(h) && this.fold.members.has(h)) {
+          const next = successor(this.fold.members, h);
+          throw new BoardError("EINVALID", `@${h} is retired and cannot be woken: ${next !== null ? `its successor is @${next}; wake that handle` : "spawn a fresh worker for new work"}`);
+        }
         this.#activeMember(h);
       }
       wake.push(h);

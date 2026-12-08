@@ -753,11 +753,14 @@ export async function boardTool(
         ...(a.repo ? { repo: a.repo } : {}),
         ...(a.desktop === true ? { desktop: true } : {}),
       });
-      const wt = board.worktreeOf(name);
+      // A retired handle respawns as `<name>-<n>`: what follows uses the handle the worker got.
+      const got = added.handle;
+      const wt = board.worktreeOf(got);
       const brief = wt === null ? a.brief : `${a.brief}\n\n[worktree] You work in ${added.cwd}, on branch \`${wt.branch}\`. Commit your work there before you report.`;
-      const r = board.post({ author: handle, thread: "general", body: brief, wake: [name] });
+      const r = board.post({ author: handle, thread: "general", body: brief, wake: [got] });
       const where = wt === null ? "" : `; it works on branch ${wt.branch} at ${wt.path}`;
-      return { text: `spawned @${name} (${added.options["model"]})${where}; brief posted #${r.seq} in #general`, isError: false };
+      const renamed = got !== name ? ` (@${name} is retired, so the new worker is @${got})` : "";
+      return { text: `spawned @${got} (${added.options["model"]})${renamed}${where}; brief posted #${r.seq} in #general`, isError: false };
     }
     case "board_sql": {
       const a = parse(SqlArgs, args);
