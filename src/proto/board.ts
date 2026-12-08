@@ -236,6 +236,40 @@ const JobDeliveredSchema = z.looseObject({
   member: HandleSchema,
 });
 
+// ---------------------------------------------------------------- waits
+
+/**
+ * A member waits for others (`board_pass` with `await`): until the wait ends, a wake whose only
+ * cause is posts by the members it waits for is held, and it is woken once, when all of them have
+ * stopped or when `timeout_ms` has passed since this event. A later `wait_armed` of the same member
+ * replaces this one; its retirement ends it.
+ */
+const WaitArmedSchema = z.looseObject({
+  type: z.literal("wait_armed"),
+  member: HandleSchema,
+  members: z.array(HandleSchema).min(1),
+  /** How long it may last, in ms from this event; null: until they have all stopped. */
+  timeout_ms: z.number().int().positive().nullable().default(null),
+});
+
+/**
+ * How a wait ended. `met`: every member it waited for had stopped. `timed_out`: its time limit passed
+ * first. Both are a message to the member that waited, and start its run. `woken`: a human post, a
+ * job's end or a post by a member it did not wait for woke it. `passed`: it passed without `await`.
+ */
+export const WaitEndSchema = z.enum(["met", "timed_out", "woken", "passed"]);
+export type WaitEnd = z.infer<typeof WaitEndSchema>;
+
+const WaitEndedSchema = z.looseObject({
+  type: z.literal("wait_ended"),
+  member: HandleSchema,
+  why: WaitEndSchema,
+  /** The members it waited for. */
+  members: z.array(HandleSchema),
+  /** For `timed_out`: those of them still at work. */
+  working: z.array(HandleSchema).default([]),
+});
+
 export const BoardEventSchema = z.discriminatedUnion("type", [
   CreatedSchema,
   ThreadCreatedSchema,
@@ -251,8 +285,11 @@ export const BoardEventSchema = z.discriminatedUnion("type", [
   JobStopSchema,
   JobEndedSchema,
   JobDeliveredSchema,
+  WaitArmedSchema,
+  WaitEndedSchema,
 ]);
 export type BoardEvent = z.infer<typeof BoardEventSchema>;
+export type WaitEndedEvent = z.infer<typeof WaitEndedSchema>;
 export type PostedEvent = z.infer<typeof PostedSchema>;
 export type MemberAddedEvent = z.infer<typeof MemberAddedSchema>;
 export type JobSpawnedEvent = z.infer<typeof JobSpawnedSchema>;

@@ -22,3 +22,14 @@ describe("job events as lines", () => {
     expect(line(19, { type: "job_delivered", job: 8, member: "w1" })).toBe("#19 @w1 asked for the end of job j8 and was given it");
   });
 });
+
+describe("wait events as lines", () => {
+  it("says whom a member waits for, for how long, and how its wait ended", () => {
+    expect(line(20, { type: "wait_armed", member: "lead", members: ["w1", "w2"], timeout_ms: null })).toBe("#20 @lead waits for @w1 @w2 to stop");
+    expect(line(21, { type: "wait_armed", member: "lead", members: ["w1"], timeout_ms: 600_000 })).toBe("#21 @lead waits for @w1 to stop (at most 600.0s)");
+    expect(line(22, { type: "wait_ended", member: "lead", why: "met", members: ["w1", "w2"], working: [] })).toBe("#22 @lead's wait is over: @w1 @w2 have stopped -> @lead");
+    expect(line(23, { type: "wait_ended", member: "lead", why: "timed_out", members: ["w1", "w2"], working: ["w2"] })).toBe("#23 @lead's wait timed out; still working: @w2 -> @lead");
+    expect(line(24, { type: "wait_ended", member: "lead", why: "woken", members: ["w1"], working: [] })).toBe("#24 @lead's wait ended: something it did not wait for woke it");
+    expect(line(25, { type: "wait_ended", member: "lead", why: "passed", members: ["w1"], working: [] })).toBe("#25 @lead's wait ended: it passed without one");
+  });
+});

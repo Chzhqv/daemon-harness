@@ -60,8 +60,20 @@ export interface FoldJob {
   stop: { by: Handle; reason: string; timeout: boolean } | null;
 }
 
-/** What wakes a member: a post, or (`job` set) the end of a job it is owed. */
-export type Deliverable = { kind: "notified"; seq: BoardSeq; from: Handle; thread: number; job?: number };
+/** A member's armed wait (`wait_armed`): whom it waits for, and until when. */
+export interface FoldWait {
+  /** The seq of its `wait_armed`. */
+  seq: BoardSeq;
+  members: Handle[];
+  /** When its time limit passes (ms since the epoch); null when it has none. */
+  deadline: number | null;
+}
+
+/**
+ * What wakes a member: a post, the end of a job it is owed (`job` set), or the end of its wait that
+ * it is told of (`wait` set: all it waited for stopped, or its time limit passed).
+ */
+export type Deliverable = { kind: "notified"; seq: BoardSeq; from: Handle; thread: number; job?: number; wait?: "met" | "timed_out" };
 
 export class BoardFold {
   readonly id: BoardId;
@@ -83,6 +95,8 @@ export class BoardFold {
   readonly #jobGiven = new Map<number, Set<Handle>>();
   /** The highest job number given out; the next job is one more. */
   lastJob = 0;
+  /** The armed wait of each member that has one. */
+  readonly waits = new Map<Handle, FoldWait>();
 
   constructor(id: BoardId) {
     this.id = id;
@@ -158,6 +172,8 @@ export class BoardFold {
         if (member !== undefined && member.retired === null) {
           member.retired = { at_ms: env.at_ms, by: event.by, reason: event.reason };
         }
+        // A retired member waits for nobody.
+        this.waits.delete(event.handle);
         break;
       }
       case "job_spawned":
@@ -202,6 +218,17 @@ export class BoardFold {
         this.#jobGiven.set(event.job, given);
         break;
       }
+      case "wait_armed":
+        // It replaces the member's wait, if it had one.
+        this.waits.set(event.member, {
+          seq: env.seq,
+          members: [...event.members],
+          deadline: event.timeout_ms === null ? null : env.at_ms + event.timeout_ms,
+        });
+        break;
+      case "wait_ended":
+        this.waits.delete(event.member);
+        break;
       case "posted": {
         this.posts.push({
           seq: env.seq,
@@ -301,6 +328,12 @@ export class BoardFold {
 /** What `env` must tell `handle`, if anything. */
 export function deliverable(handle: Handle, env: BoardEnvelope, fold: BoardFold): Deliverable | null {
   const event = env.event;
+  // The end of a wait is told to the member that waited when it was met or timed out; when the
+  // member was woken by something else, or passed, there is nothing to tell.
+  if (event.type === "wait_ended") {
+    if (event.member !== handle || (event.why !== "met" && event.why !== "timed_out")) return null;
+    return { kind: "notified", seq: env.seq, from: SYSTEM, thread: GENERAL_THREAD, wait: event.why };
+  }
   // A job's end is owed to its starter and to those that joined, unless they have been given it.
   if (event.type === "job_ended") {
     if (!event.owed.includes(handle) || fold.jobEndGiven(event.job, handle)) return null;
@@ -311,4 +344,20 @@ export function deliverable(handle: Handle, env: BoardEnvelope, fold: BoardFold)
   const direct = event.wake.includes(handle);
   const broadcast = handle !== HUMAN && event.wake.includes(ALL) && fold.wasParticipant(event.thread, handle, env.seq);
   return direct || broadcast ? { kind: "notified", seq: env.seq, from: event.author, thread: event.thread } : null;
+}
+
+/**
+ * True when `d` starts its member's run at once, without the wait for more agent posts: a post by
+ * the human or the system, a job's end, a wait's end, or a post by a client (a person's tool).
+ */
+export function immediate(d: Deliverable, fold: BoardFold): boolean {
+  return d.from === HUMAN || d.from === SYSTEM || fold.members.get(d.from)?.permission === "client";
+}
+
+/**
+ * True when `wait` holds `d` back: it is a post by a member the wait is for. Nothing else is held: a
+ * human or system post, a job's end, the end of a wait, a post by a member the wait is not for.
+ */
+export function heldBy(wait: FoldWait | undefined, d: Deliverable, fold: BoardFold): boolean {
+  return wait !== undefined && !immediate(d, fold) && wait.members.includes(d.from);
 }

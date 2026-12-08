@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { BoardEventSchema, parseMentions, type BoardEnvelope, type BoardEvent } from "../proto/board.js";
-import { BoardFold, deliverable } from "./fold.js";
+import { BoardFold, deliverable, heldBy, immediate } from "./fold.js";
 
 function build(events: BoardEvent[]): { fold: BoardFold; envs: BoardEnvelope[] } {
   const fold = new BoardFold(1);
@@ -196,6 +196,61 @@ describe("deliverable", () => {
   it("does not deliver a post that only mentions", () => {
     const { fold, envs } = build([created, member("w1", "worker"), { ...post(2, "human", []), body: "@w1 look" } as BoardEvent]);
     expect(deliverable("w1", envs[2]!, fold)).toBeNull();
+  });
+});
+
+describe("waits", () => {
+  const armed = (members: string[], timeout_ms: number | null = null): BoardEvent => ({ type: "wait_armed", member: "lead", members, timeout_ms });
+  const ended = (why: "met" | "timed_out" | "woken" | "passed"): BoardEvent => ({ type: "wait_ended", member: "lead", why, members: ["w1", "w2"], working: [] });
+
+  it("keeps a member's armed wait, its deadline counted from the event, until it ends, is replaced or the member is retired", () => {
+    const base = [created, member("lead", "orchestrator"), member("w1", "worker", "lead"), member("w2", "worker", "lead")];
+    const { fold } = build([...base, armed(["w1", "w2"], 5000)]);
+    expect(fold.waits.get("lead")).toEqual({ seq: 5, members: ["w1", "w2"], deadline: 1004 + 5000 });
+    expect(build([...base, armed(["w1", "w2"])]).fold.waits.get("lead")?.deadline).toBeNull();
+    expect(build([...base, armed(["w1", "w2"]), armed(["w2"])]).fold.waits.get("lead")).toEqual({ seq: 6, members: ["w2"], deadline: null });
+    for (const why of ["met", "timed_out", "woken", "passed"] as const) expect(build([...base, armed(["w1"]), ended(why)]).fold.waits.has("lead")).toBe(false);
+    expect(build([...base, armed(["w1"]), { type: "member_retired", handle: "lead", by: "human", reason: "done" }]).fold.waits.has("lead")).toBe(false);
+    // The wait of one member is no other's.
+    expect(build([...base, armed(["w1"]), { type: "member_retired", handle: "w1", by: "lead", reason: "done" }]).fold.waits.has("lead")).toBe(true);
+  });
+
+  it("tells the member that waited, and nobody else, that its wait was met or timed out; a wait woken or passed tells nobody", () => {
+    const base = [created, member("lead", "orchestrator"), member("w1", "worker", "lead"), armed(["w1"])];
+    for (const why of ["met", "timed_out"] as const) {
+      const { fold, envs } = build([...base, ended(why)]);
+      expect(deliverable("lead", envs[4]!, fold)).toEqual({ kind: "notified", seq: 5, from: "system", thread: 2, wait: why });
+      expect(deliverable("w1", envs[4]!, fold)).toBeNull();
+      expect(deliverable("human", envs[4]!, fold)).toBeNull();
+    }
+    for (const why of ["woken", "passed"] as const) {
+      const { fold, envs } = build([...base, ended(why)]);
+      expect(deliverable("lead", envs[4]!, fold)).toBeNull();
+    }
+    // The wait itself is no message.
+    const { fold, envs } = build(base);
+    expect(deliverable("lead", envs[3]!, fold)).toBeNull();
+  });
+
+  it("holds only posts by the members waited for; a human or system post, a job's end, a wait's end and anyone else's post start the run at once or end the wait", () => {
+    const { fold, envs } = build([
+      created,
+      member("lead", "orchestrator"),
+      member("w1", "worker", "lead"),
+      member("w2", "worker", "lead"),
+      armed(["w1"]),
+      post(2, "w1", ["lead"]),
+      post(2, "w2", ["lead"]),
+      post(1, "human", ["lead"]),
+      post(2, "system", ["lead"]),
+      { type: "job_ended", job: 1, owner: "lead", command: "x", cwd: "/w", ended: "exited", exit_code: 0, signal: null, stopped_by: null, reason: null, ms: 5, tail: "", log: null, delivered_to: [], owed: ["lead"], remained: [] },
+      ended("met"),
+    ]);
+    const wait = fold.waits.get("lead") ?? { seq: 5, members: ["w1"], deadline: null };
+    const d = (i: number) => deliverable("lead", envs[i]!, fold)!;
+    expect([5, 6, 7, 8, 9, 10].map((i) => immediate(d(i), fold))).toEqual([false, false, true, true, true, true]);
+    expect([5, 6, 7, 8, 9, 10].map((i) => heldBy(wait, d(i), fold))).toEqual([true, false, false, false, false, false]);
+    expect(heldBy(undefined, d(5), fold)).toBe(false);
   });
 });
 

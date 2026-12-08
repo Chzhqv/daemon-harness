@@ -72,6 +72,23 @@ export function renderBoardEvent(raw: Raw, slugs: Map<number, string>): string {
     }
     case "job_delivered":
       return `${at} @${String(e["member"])} asked for the end of job j${String(e["job"])} and was given it`;
+    case "wait_armed": {
+      const limit = typeof e["timeout_ms"] === "number" ? ` (at most ${seconds(e["timeout_ms"])})` : "";
+      return `${at} @${String(e["member"])} waits for ${handles(e["members"])} to stop${limit}`;
+    }
+    case "wait_ended": {
+      const who = `@${String(e["member"])}`;
+      switch (e["why"]) {
+        case "met":
+          return `${at} ${who}'s wait is over: ${handles(e["members"])} have stopped -> ${who}`;
+        case "timed_out":
+          return `${at} ${who}'s wait timed out; still working: ${handles(e["working"])} -> ${who}`;
+        case "woken":
+          return `${at} ${who}'s wait ended: something it did not wait for woke it`;
+        default:
+          return `${at} ${who}'s wait ended: it passed without one`;
+      }
+    }
     default:
       return `${at} ${String(e["type"])}`;
   }
@@ -180,6 +197,8 @@ export async function boardList(paths: StatePaths, opts: { json: boolean; all?: 
 const thousands = (n: number): string => n.toLocaleString("en-US");
 const dollars = (micros: number): string => `$${(micros / 1_000_000).toFixed(4)}`;
 const seconds = (ms: number | null): string => (ms === null ? "-" : `${(ms / 1000).toFixed(1)}s`);
+/** A list of handles as `@a @b`. */
+const handles = (list: unknown): string => ((list as string[] | undefined) ?? []).map((h) => `@${h}`).join(" ");
 
 /**
  * The ledger as a table: one line per run, one per member, and the board's total, then one line on
