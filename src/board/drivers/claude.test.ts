@@ -144,9 +144,9 @@ afterEach(async () => {
 });
 
 describe("claudeArgs", () => {
-  it("asks for stream-json, the permission mode, the tools, the model, the session and no MCP servers", () => {
+  it("asks for stream-json in and out with every frame it reads replayed, the permission mode, the tools, the model, the session and no MCP servers", () => {
     const a = claudeArgs({ permissionMode: "acceptEdits", allowedTools: ["Read", "Bash(curl:*)"], model: "sonnet", sessionId: "s1", systemPrompt: "P" });
-    expect(a.slice(0, 7)).toEqual(["-p", "--output-format", "stream-json", "--input-format", "stream-json", "--verbose", "--permission-mode"]);
+    expect(a.slice(0, 8)).toEqual(["-p", "--output-format", "stream-json", "--input-format", "stream-json", "--replay-user-messages", "--verbose", "--permission-mode"]);
     expect(a).toContain("acceptEdits");
     expect(a[a.indexOf("--allowedTools") + 1]).toBe("Read,Bash(curl:*)");
     expect(a[a.indexOf("--model") + 1]).toBe("sonnet");

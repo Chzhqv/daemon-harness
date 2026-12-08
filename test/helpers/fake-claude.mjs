@@ -2,6 +2,14 @@
 /**
  * A stand-in for `claude -p --output-format stream-json`, for the Claude Code driver's tests.
  *
+ * Stdin is read as Claude Code reads `--input-format stream-json`, as the probe of the installed
+ * Claude Code (2.1.339) showed it: one user frame per line, read as it comes. The first is the run's
+ * message. A frame written while a turn runs is taken into that turn at its next tool boundary,
+ * after the tool's result; one still waiting when the turn's `result` is out is read in a turn of
+ * its own (`init`, the frame, the turn, its own `result`). With `--replay-user-messages` each frame
+ * read is printed back (`isReplay: true`), the run's message right after `init`. With stdin open it
+ * waits for more; it ends once stdin is closed and every frame written was read.
+ *
  * FAKE_CLAUDE_SCENARIO names a JSON file: { "<member handle>": [run1Steps, run2Steps, ...] }. Each run
  * takes the next list; a step is one of
  *   {"text": "..."}               an assistant text message
@@ -41,51 +49,136 @@
  *                                 for as long as the command runs
  *   {"afterBackground": {text, total, bare?}}  once that command ends, one more turn with its own
  *                                 result; `bare`: a result with no assistant message before it
- * FAKE_CLAUDE_LOG names a file that gets one JSON line per run: its args, input and some env.
- * `--resume gone-session` answers like Claude Code does for a session it does not have.
+ *   {"untilFrame": true}          waits, printing nothing, until a frame has been written to it that
+ *                                 it has not taken yet (or stdin is closed): a frame that comes after
+ *                                 the turn's last tool boundary, so it is read in a turn of its own
+ *   {"onFrame": [steps]}          the steps of the next turn a frame starts on its own; without one,
+ *                                 such a turn says "noted"
+ *   {"deaf": true}                from here it reads no frame (Claude Code stuck): one written to it
+ *                                 is never taken into a turn nor printed back
+ *   {"selfTurn": <ms>}            as a run's first step: before the run's message is read, a turn it
+ *                                 starts on its own (a task notification, `init`, a `result` with no
+ *                                 text), as Claude Code does on --resume for a background task that
+ *                                 ended meanwhile; then it waits that long before reading the message
+ * FAKE_CLAUDE_LOG names a file that gets one JSON line per run: its args, input, pid, what its stdin
+ * is (`stdin`, from /proc) and some env. FAKE_CLAUDE_FRAMES names a file that gets a line, with its
+ * member, pid and time (`at`), for each frame after the first when it arrives (`frame`) and when it
+ * is read (`replayed`), for each `result` it prints (`result`), and when its stdin is closed
+ * (`stdinClosed`).
+ * `--resume gone-session` answers like Claude Code does for a session it does not have, reading
+ * nothing; with `"$gone": {"frames": n}` in the scenario only once n frames, its message the first,
+ * were written to it.
  */
 import { execSync, spawn } from "node:child_process";
 import { request } from "node:http";
 import { join } from "node:path";
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+import { appendFileSync, existsSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
 
 const args = process.argv.slice(2);
 const at = args.indexOf("--resume");
 const resume = at >= 0 ? args[at + 1] : undefined;
-let raw = "";
-for await (const chunk of process.stdin) raw += chunk;
-const input = JSON.parse(raw.trim().split("\n")[0]).message.content;
+const replays = args.includes("--replay-user-messages");
 const member = process.env.DAEMON_MEMBER ?? "?";
+const logFrame = (m) => {
+  if (process.env.FAKE_CLAUDE_FRAMES) appendFileSync(process.env.FAKE_CLAUDE_FRAMES, `${JSON.stringify({ member, pid: process.pid, at: Date.now(), ...m })}\n`);
+};
+
+// Stdin: the frames read and not yet taken into a turn, oldest first.
+const received = [];
+let seen = 0;
+let stdinEnded = false;
+let wakeUp;
+const stdinLines = createInterface({ input: process.stdin });
+stdinLines.on("line", (line) => {
+  if (line.trim() === "") return;
+  const content = JSON.parse(line).message.content;
+  seen += 1;
+  if (seen > 1) logFrame({ frame: content });
+  received.push(content);
+  wakeUp?.();
+});
+stdinLines.on("close", () => {
+  stdinEnded = true;
+  logFrame({ stdinClosed: true });
+  wakeUp?.();
+});
+/** Resolves at the next frame written, or when stdin is closed. */
+const changed = () => new Promise((resolve) => (wakeUp = () => ((wakeUp = undefined), resolve())));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+while (received.length === 0 && !stdinEnded) await changed();
+if (received.length === 0) {
+  process.stderr.write("fake claude: no input\n");
+  process.exit(1);
+}
+const input = received.shift();
+let stdinLink = null;
+try {
+  stdinLink = readlinkSync("/proc/self/fd/0");
+} catch {
+  // not Linux
+}
 
 if (process.env.FAKE_CLAUDE_LOG) {
   appendFileSync(
     process.env.FAKE_CLAUDE_LOG,
-    `${JSON.stringify({ member, args, input, cwd: process.cwd(), hasToken: (process.env.DAEMON_MEMBER_TOKEN ?? "").startsWith("dhm_"), env: Object.keys(process.env).sort(), tmp: process.env.TMPDIR ?? null, strict: process.env.DAEMON_STRICT_TOOLS ?? null })}\n`,
+    `${JSON.stringify({ member, args, input, pid: process.pid, stdin: stdinLink, cwd: process.cwd(), hasToken: (process.env.DAEMON_MEMBER_TOKEN ?? "").startsWith("dhm_"), env: Object.keys(process.env).sort(), tmp: process.env.TMPDIR ?? null, strict: process.env.DAEMON_STRICT_TOOLS ?? null })}\n`,
   );
 }
 
 const session = resume === "gone-session" ? "x" : (resume ?? `sess-${member}-${process.pid}`);
-const out = (m) => process.stdout.write(`${JSON.stringify({ ...m, session_id: session })}\n`);
+const out = (m) => {
+  if (m.type === "result") logFrame({ result: m.result });
+  process.stdout.write(`${JSON.stringify({ ...m, session_id: session })}\n`);
+};
+const scenario = process.env.FAKE_CLAUDE_SCENARIO ? JSON.parse(readFileSync(process.env.FAKE_CLAUDE_SCENARIO, "utf8")) : {};
 
 if (resume === "gone-session") {
+  const want = scenario.$gone?.frames ?? 1;
+  while (seen < want && !stdinEnded) await changed();
   out({ type: "result", subtype: "error_during_execution", is_error: true, result: "No conversation found with session ID: gone-session" });
   process.exit(1);
 }
 
-const scenario = JSON.parse(readFileSync(process.env.FAKE_CLAUDE_SCENARIO, "utf8"));
 const counter = `${process.env.FAKE_CLAUDE_SCENARIO}.${member}.n`;
 const n = existsSync(counter) ? Number(readFileSync(counter, "utf8")) : 0;
 writeFileSync(counter, String(n + 1));
 const steps = (scenario[member] ?? [])[n] ?? [{ text: "nothing scripted" }];
 
-if (steps[0]?.quiet !== undefined) await new Promise((r) => setTimeout(r, steps[0].quiet));
-out({ type: "system", subtype: "init", model: "claude-fake-1", cwd: process.cwd() });
 let id = 0;
 let last = "";
 let total = 0.0123;
 let background;
 let after;
 let resultUsage;
+let deaf = false;
+let replayId = 0;
+const frameTurns = [];
+
+/** Claude Code has read a frame: with --replay-user-messages it prints it back. */
+function replay(content, logged) {
+  if (replays) out({ type: "user", message: { role: "user", content }, parent_tool_use_id: null, uuid: `replay-${++replayId}`, timestamp: new Date().toISOString(), isReplay: true });
+  if (logged) logFrame({ replayed: content });
+}
+
+/** At a tool boundary the frames written since are taken into the running turn, each printed back there. */
+function boundary() {
+  while (!deaf && received.length > 0) replay(received.shift(), true);
+}
+
+// The steps that open a run, in their order: a wait before the first line, a turn of its own.
+for (const step of steps) {
+  if (step.quiet !== undefined) await sleep(step.quiet);
+  else if (step.selfTurn !== undefined) {
+    out({ type: "system", subtype: "task_notification", task_id: "bself", status: "completed", summary: "a background task of an earlier run" });
+    out({ type: "system", subtype: "init", model: "claude-fake-1", cwd: process.cwd() });
+    out({ type: "result", subtype: "success", is_error: false, result: "", total_cost_usd: 0.0001, usage: { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } });
+    await sleep(step.selfTurn);
+  } else break;
+}
+out({ type: "system", subtype: "init", model: "claude-fake-1", cwd: process.cwd() });
+replay(input, false);
 
 /** The hooks module of this run's plugin; empty when the run was given no plugin. */
 function pluginModule() {
@@ -185,72 +278,90 @@ function toolCall(name, toolArgs) {
   });
 }
 const usage = { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 2, cache_creation_input_tokens: 1 };
-for (const step of steps) {
-  id += 1;
-  if (step.text !== undefined) {
-    last = step.text;
-    out({ type: "assistant", message: { id: `msg_${id}`, model: "claude-fake-1", content: [{ type: "text", text: step.text }], stop_reason: "end_turn", usage } });
-  } else if (step.bash !== undefined) {
-    const callId = `toolu_${id}`;
-    const input = typeof step.bash === "string" ? { command: step.bash } : step.bash;
-    out({ type: "assistant", message: { id: `msg_${id}`, model: "claude-fake-1", content: [{ type: "tool_use", id: callId, name: "Bash", input }], stop_reason: "tool_use", usage } });
-    const r = await bashCall(input, { cut: step.cut, die: step.die });
-    out({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: callId, content: r.text, is_error: r.isError }] } });
-  } else if (step.stop !== undefined) {
-    const callId = `toolu_${id}`;
-    out({ type: "assistant", message: { id: `msg_${id}`, model: "claude-fake-1", content: [{ type: "tool_use", id: callId, name: "TaskStop", input: { task_id: step.stop } }], stop_reason: "tool_use", usage } });
-    const r = await stopCall(step.stop);
-    out({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: callId, content: r.text, is_error: r.isError }] } });
-  } else if (step.own !== undefined) {
-    // A process of this one, shown as a tool call: what a command was before the plugin answered Bash.
-    const callId = `toolu_${id}`;
-    out({ type: "assistant", message: { id: `msg_${id}`, model: "claude-fake-1", content: [{ type: "tool_use", id: callId, name: "Own", input: { command: step.own } }], stop_reason: "tool_use", usage } });
-    let text;
-    let isError = false;
-    try {
-      text = execSync(step.own, { encoding: "utf8", shell: "/bin/sh", stdio: ["ignore", "pipe", "pipe"] });
-    } catch (err) {
-      isError = true;
-      text = `${err.stdout ?? ""}${err.stderr ?? ""}`;
-    }
-    out({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: callId, content: text, is_error: isError }] } });
-  } else if (step.parallel !== undefined) {
-    for (const [i, command] of step.parallel.entries()) {
-      const callId = `toolu_${id}_${i}`;
-      out({ type: "assistant", message: { id: `msg_${id}`, model: "claude-fake-1", content: [{ type: "tool_use", id: callId, name: "Bash", input: { command } }], stop_reason: null, usage } });
-      const r = await bashCall({ command });
+
+/** Runs a turn's steps. After each tool's result, the frames written meanwhile join the turn. */
+async function runSteps(list) {
+  for (const step of list) {
+    id += 1;
+    if (step.text !== undefined) {
+      last = step.text;
+      out({ type: "assistant", message: { id: `msg_${id}`, model: "claude-fake-1", content: [{ type: "text", text: step.text }], stop_reason: "end_turn", usage } });
+    } else if (step.bash !== undefined) {
+      const callId = `toolu_${id}`;
+      const input = typeof step.bash === "string" ? { command: step.bash } : step.bash;
+      out({ type: "assistant", message: { id: `msg_${id}`, model: "claude-fake-1", content: [{ type: "tool_use", id: callId, name: "Bash", input }], stop_reason: "tool_use", usage } });
+      const r = await bashCall(input, { cut: step.cut, die: step.die });
       out({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: callId, content: r.text, is_error: r.isError }] } });
+      boundary();
+    } else if (step.stop !== undefined) {
+      const callId = `toolu_${id}`;
+      out({ type: "assistant", message: { id: `msg_${id}`, model: "claude-fake-1", content: [{ type: "tool_use", id: callId, name: "TaskStop", input: { task_id: step.stop } }], stop_reason: "tool_use", usage } });
+      const r = await stopCall(step.stop);
+      out({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: callId, content: r.text, is_error: r.isError }] } });
+      boundary();
+    } else if (step.own !== undefined) {
+      // A process of this one, shown as a tool call: what a command was before the plugin answered Bash.
+      const callId = `toolu_${id}`;
+      out({ type: "assistant", message: { id: `msg_${id}`, model: "claude-fake-1", content: [{ type: "tool_use", id: callId, name: "Own", input: { command: step.own } }], stop_reason: "tool_use", usage } });
+      let text;
+      let isError = false;
+      try {
+        text = execSync(step.own, { encoding: "utf8", shell: "/bin/sh", stdio: ["ignore", "pipe", "pipe"] });
+      } catch (err) {
+        isError = true;
+        text = `${err.stdout ?? ""}${err.stderr ?? ""}`;
+      }
+      out({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: callId, content: text, is_error: isError }] } });
+      boundary();
+    } else if (step.parallel !== undefined) {
+      for (const [i, command] of step.parallel.entries()) {
+        const callId = `toolu_${id}_${i}`;
+        out({ type: "assistant", message: { id: `msg_${id}`, model: "claude-fake-1", content: [{ type: "tool_use", id: callId, name: "Bash", input: { command } }], stop_reason: null, usage } });
+        const r = await bashCall({ command });
+        out({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: callId, content: r.text, is_error: r.isError }] } });
+      }
+      boundary();
+    } else if (step.resultUsage !== undefined) {
+      resultUsage = step.resultUsage;
+    } else if (step.ownBackground !== undefined) {
+      // A background task of this process's own: the call, then a result saying it runs in the background.
+      const callId = `toolu_${id}`;
+      out({ type: "assistant", message: { id: `msg_${id}`, model: "claude-fake-1", content: [{ type: "tool_use", id: callId, name: "Own", input: { command: step.ownBackground, run_in_background: true } }], stop_reason: "tool_use", usage } });
+      background = spawn("/bin/sh", ["-c", step.ownBackground], { detached: true, stdio: "ignore" });
+      out({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: callId, content: `Command running in background with ID: b${id}`, is_error: false }] } });
+      boundary();
+    } else if (step.afterBackground !== undefined) {
+      after = step.afterBackground;
+    } else if (step.total !== undefined) {
+      total = step.total;
+    } else if (step.tool !== undefined) {
+      const callId = `toolu_${id}`;
+      out({ type: "assistant", message: { id: `msg_${id}`, model: "claude-fake-1", content: [{ type: "tool_use", id: callId, name: step.tool.name, input: step.tool.arguments }], stop_reason: "tool_use", usage } });
+      const r = await toolCall(step.tool.name, step.tool.arguments ?? {});
+      out({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: callId, content: `${r.text}\n[tools: ${r.names.join(",")}]${step.tool.schema === true ? `\n[schema: ${JSON.stringify(r.schema)}]` : ""}`, is_error: r.isError }] } });
+      boundary();
+    } else if (step.compact !== undefined) {
+      out({ type: "system", subtype: "compact_boundary", uuid: `compact-${id}`, ...(step.compact !== null ? { compact_metadata: step.compact } : {}) });
+    } else if (step.sleep !== undefined) {
+      await sleep(step.sleep);
+    } else if (step.untilFrame !== undefined) {
+      while (received.length === 0 && !stdinEnded) await changed();
+    } else if (step.onFrame !== undefined) {
+      frameTurns.push(step.onFrame);
+    } else if (step.deaf !== undefined) {
+      deaf = true;
+    } else if (step.error !== undefined) {
+      if (step.stderr !== undefined) process.stderr.write(`${step.stderr}\n`);
+      out({ type: "result", subtype: "error_during_execution", is_error: true, result: step.error, total_cost_usd: 0.001 });
+      process.exit(1);
+    } else if (step.exit !== undefined) {
+      process.stderr.write(`${step.stderr ?? "fake claude: exiting early"}\n`);
+      process.exit(step.exit);
     }
-  } else if (step.resultUsage !== undefined) {
-    resultUsage = step.resultUsage;
-  } else if (step.ownBackground !== undefined) {
-    // A background task of this process's own: the call, then a result saying it runs in the background.
-    const callId = `toolu_${id}`;
-    out({ type: "assistant", message: { id: `msg_${id}`, model: "claude-fake-1", content: [{ type: "tool_use", id: callId, name: "Own", input: { command: step.ownBackground, run_in_background: true } }], stop_reason: "tool_use", usage } });
-    background = spawn("/bin/sh", ["-c", step.ownBackground], { detached: true, stdio: "ignore" });
-    out({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: callId, content: `Command running in background with ID: b${id}`, is_error: false }] } });
-  } else if (step.afterBackground !== undefined) {
-    after = step.afterBackground;
-  } else if (step.total !== undefined) {
-    total = step.total;
-  } else if (step.tool !== undefined) {
-    const callId = `toolu_${id}`;
-    out({ type: "assistant", message: { id: `msg_${id}`, model: "claude-fake-1", content: [{ type: "tool_use", id: callId, name: step.tool.name, input: step.tool.arguments }], stop_reason: "tool_use", usage } });
-    const r = await toolCall(step.tool.name, step.tool.arguments ?? {});
-    out({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: callId, content: `${r.text}\n[tools: ${r.names.join(",")}]${step.tool.schema === true ? `\n[schema: ${JSON.stringify(r.schema)}]` : ""}`, is_error: r.isError }] } });
-  } else if (step.compact !== undefined) {
-    out({ type: "system", subtype: "compact_boundary", uuid: `compact-${id}`, ...(step.compact !== null ? { compact_metadata: step.compact } : {}) });
-  } else if (step.sleep !== undefined) {
-    await new Promise((r) => setTimeout(r, step.sleep));
-  } else if (step.error !== undefined) {
-    if (step.stderr !== undefined) process.stderr.write(`${step.stderr}\n`);
-    out({ type: "result", subtype: "error_during_execution", is_error: true, result: step.error, total_cost_usd: 0.001 });
-    process.exit(1);
-  } else if (step.exit !== undefined) {
-    process.stderr.write(`${step.stderr ?? "fake claude: exiting early"}\n`);
-    process.exit(step.exit);
   }
 }
+
+await runSteps(steps);
 out({ type: "result", subtype: "success", is_error: false, result: last, total_cost_usd: total, usage: resultUsage ?? usage });
 if (background !== undefined && after !== undefined) {
   background.on("exit", () => {
@@ -259,3 +370,18 @@ if (background !== undefined && after !== undefined) {
     out({ type: "result", subtype: "success", is_error: false, result: after.text, total_cost_usd: after.total, usage });
   });
 }
+// With stdin open it waits for more: each frame not taken into a turn is read in a turn of its own,
+// also one still waiting when stdin is closed. It ends when stdin is closed and nothing waits.
+for (;;) {
+  if (!deaf && received.length > 0) {
+    out({ type: "system", subtype: "init", model: "claude-fake-1", cwd: process.cwd() });
+    replay(received.shift(), true);
+    last = "";
+    await runSteps(frameTurns.shift() ?? [{ text: "noted" }]);
+    out({ type: "result", subtype: "success", is_error: false, result: last, total_cost_usd: total, usage });
+    continue;
+  }
+  if (stdinEnded) break;
+  await changed();
+}
+stdinLines.close();

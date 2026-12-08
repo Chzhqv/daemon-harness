@@ -68,6 +68,8 @@ export interface ClaudeDriverConfig {
   denyDaemonFiles?: { lead?: boolean; worker?: boolean };
   /** How long Claude Code may stay up after its result; the driver's default when unset. Not in the file: tests set it. */
   resultGraceMs?: number;
+  /** How long a result that leaves a frame written to the session unread waits for the turn that reads it; the driver's default (5 s) when unset. Not in the file: tests set it. */
+  frameHoldMs?: number;
 }
 
 /**

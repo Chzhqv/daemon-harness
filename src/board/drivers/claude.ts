@@ -3,6 +3,13 @@
  * of the daemon's own model loop. Each run is one `claude -p` process:
  *
  * - The wake text (and any project context that changed) goes in as one stream-json user message.
+ *   Stdin stays open for the run: a frame the daemon writes into a session that is working
+ *   (`onFeed`) is read by Claude Code either inside the running turn or as a turn of its own after
+ *   that turn's `result`. Claude Code replays every frame it reads (`--replay-user-messages`), the
+ *   run's own message first, so the run knows which frames were read. A `result` that leaves a
+ *   written frame unread, or that comes before the run's own message was read, is held for
+ *   FRAME_HOLD_MS for the turn that reads it; after that it is final, and the run's process is
+ *   ended at once. A final `result` closes stdin.
  * - `--resume <session>` continues the member's Claude Code session from its last run, so Claude Code
  *   keeps its own history; the session id is recorded as a `context` row of kind "claude_session".
  * - Its stream-json output becomes the member's trace: `assistant_message` and `tool_result` rows, in
@@ -25,8 +32,8 @@
  *   (`setsid nohup ... &`) is still found. After a crash of the daemon, the next start's sweep stops
  *   what the record names, the tag included.
  * - Claude Code stays up while a background command of its runs, such as a server. So a run does not
- *   wait for it: if no new turn starts within a grace period after a `result`, the driver ends
- *   Claude Code and everything under it, and the run settles by that result.
+ *   wait for it: if no new turn starts within a grace period after a final `result`, the driver
+ *   ends Claude Code and everything under it, and the run settles by that result.
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -40,6 +47,8 @@ export const CLAUDE_SESSION_KIND = "claude_session";
 const KILL_GRACE_MS = 2000;
 /** How long Claude Code may stay up after a result, with no new turn, before the run ends it. */
 const RESULT_GRACE_MS = 10_000;
+/** How long a result that leaves a written frame unread waits for the turn that reads it, before it is final. */
+const FRAME_HOLD_MS = 5000;
 /** After it exits: how long something still holding its output may delay the end of the run. */
 const CLOSE_WAIT_MS = 500;
 /** How often the processes below Claude Code are looked up and recorded. */
@@ -60,6 +69,14 @@ export interface ClaudeTraceSink {
    */
   compacted?(compaction: { trigger?: string; tokensBefore?: number }): void;
 }
+
+/**
+ * Writes one more user frame into a working session. `read` is called when Claude Code has read it
+ * (its replay): `ownTurn` is true when it was read in a turn of its own, after a `result`, and false
+ * when it was folded into the running turn. False when the session can take no more input: its
+ * `result` is final, or the run is ending.
+ */
+export type ClaudeFeed = (text: string, read: (ownTurn: boolean) => void) => boolean;
 
 export interface ClaudeRunOptions {
   command: string;
@@ -90,6 +107,10 @@ export interface ClaudeRunOptions {
   processGroupsDir: string;
   /** Overrides RESULT_GRACE_MS. */
   resultGraceMs?: number;
+  /** Overrides FRAME_HOLD_MS. */
+  frameHoldMs?: number;
+  /** Given the run's feed once its first message is written: how the daemon writes more frames into the session. */
+  onFeed?(feed: ClaudeFeed): void;
   signal: AbortSignal;
   sink: ClaudeTraceSink;
 }
@@ -141,6 +162,8 @@ export function claudeArgs(
     "stream-json",
     "--input-format",
     "stream-json",
+    // Every frame Claude Code reads is printed back, so the run knows which of its frames were read.
+    "--replay-user-messages",
     "--verbose",
     "--permission-mode",
     o.permissionMode,
@@ -224,6 +247,10 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
 
     let sessionId = o.sessionId;
     let finished = false;
+    // "open": frames may be written; "closed": stdin is closed, or about to be; "dropped": a held
+    // result became final with frames unread, which no later replay counts as read.
+    let input: "open" | "closed" | "dropped" = "open";
+    let holdTimer: NodeJS.Timeout | undefined;
     // `said`: the result's own text, empty when it has none; `text` falls back to its subtype.
     let result: { isError: boolean; text: string; said: string; subtype: string; costMicros: number } | null = null;
     let stderr = "";
@@ -265,9 +292,12 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
     const finish = (r: ClaudeRunResult): void => {
       if (finished) return;
       finished = true;
+      input = "closed";
       clearTimeout(resultTimer);
+      clearTimeout(holdTimer);
       clearTimeout(closeTimer);
       clearInterval(trackTimer);
+      child.stdin?.destroy();
       o.signal.removeEventListener("abort", onAbort);
       // Nothing it started outlives the run: wait for the grace, then settle.
       void endTree().then(() => {
@@ -283,6 +313,7 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
     };
 
     const onAbort = (): void => {
+      input = "closed";
       void endTree();
     };
     o.signal.addEventListener("abort", onAbort, { once: true });
@@ -330,7 +361,25 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
       stderr = (stderr + chunk.toString("utf8")).slice(-STDERR_KEEP);
     });
     child.stdin?.on("error", () => {});
-    child.stdin?.end(`${JSON.stringify({ type: "user", message: { role: "user", content: o.input } })}\n`);
+    const frame = (text: string): string => `${JSON.stringify({ type: "user", message: { role: "user", content: text } })}\n`;
+    child.stdin?.write(frame(o.input));
+    // The frames written after the first, not yet read, oldest first. Claude Code reads them in that
+    // order, and replays each it reads; the first replay is of the run's own message.
+    const unread: Array<(ownTurn: boolean) => void> = [];
+    let promptRead = false;
+    /** Closes stdin once: Claude Code ends when it has read what was written. */
+    const closeInput = (): void => {
+      if (input !== "open") return;
+      input = "closed";
+      child.stdin?.end();
+    };
+    const feed: ClaudeFeed = (text, read) => {
+      if (input !== "open" || finished || ending !== null || child.stdin === null || child.stdin.writableEnded || child.stdin.destroyed) return false;
+      child.stdin.write(frame(text));
+      unread.push(read);
+      return true;
+    };
+    o.onFeed?.(feed);
 
     const lines = createInterface({ input: child.stdout! });
     lines.on("line", (line) => {
@@ -383,6 +432,16 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
         }
         case "user": {
           if (m["parent_tool_use_id"]) return;
+          if (m["isReplay"] === true) {
+            // Claude Code has read a frame. After a held result, this starts a turn of its own.
+            flush();
+            const ownTurn = holdTimer !== undefined;
+            clearTimeout(holdTimer);
+            holdTimer = undefined;
+            if (!promptRead) promptRead = true;
+            else if (input !== "dropped") unread.shift()?.(ownTurn);
+            return;
+          }
           const msg = isRecord(m["message"]) ? m["message"] : {};
           const content = Array.isArray(msg["content"]) ? msg["content"] : [];
           for (const c of content) {
@@ -441,6 +500,21 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
           const subtype = String(m["subtype"] ?? "");
           result = { isError: m["is_error"] === true, text: typeof m["result"] === "string" ? said : subtype, said, subtype, costMicros };
           clearTimeout(resultTimer);
+          clearTimeout(holdTimer);
+          holdTimer = undefined;
+          if (!result.isError && input === "open" && (!promptRead || unread.length > 0)) {
+            // A frame written to it is not read yet, or its own message is not (a result before that
+            // is of a turn Claude Code started itself): hold this result for the turn that reads it.
+            // After the hold it is final: the run ends now, and what was not read wakes the member again.
+            holdTimer = setTimeout(() => {
+              holdTimer = undefined;
+              input = "dropped";
+              child.stdin?.end();
+              void endTree();
+            }, o.frameHoldMs ?? FRAME_HOLD_MS);
+            return;
+          }
+          closeInput();
           resultTimer = setTimeout(() => void endTree(), o.resultGraceMs ?? RESULT_GRACE_MS);
           return;
         }
@@ -461,6 +535,7 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
     });
 
     child.on("exit", () => {
+      if (input === "open") input = "closed"; // no more frames: none could be read
       // A leftover may hold the pipes open, so 'close' would never come.
       closeTimer = setTimeout(() => {
         child.stdout?.destroy();

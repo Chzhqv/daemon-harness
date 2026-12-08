@@ -24,7 +24,7 @@ import {
   type ClaudeDriverConfig,
   type ResolvedModel,
 } from "../config.js";
-import { CLAUDE_SESSION_KIND, runClaude, type ClaudeRunResult } from "./drivers/claude.js";
+import { CLAUDE_SESSION_KIND, runClaude, type ClaudeFeed, type ClaudeRunResult } from "./drivers/claude.js";
 import { runLoop, type RunLog, type RunResult } from "../agent/loop.js";
 import { COMPACTED_PREFIX, INTERRUPTED_TEXT } from "../agent/context.js";
 import { refsText, standingContext, STANDING_KINDS, type ProjectPlace } from "../agent/project.js";
@@ -206,11 +206,18 @@ interface Working {
   to: BoardSeq;
   /**
    * The last board seq the daemon told this run of while it worked (`#pushRange`); `to` until then.
-   * What is in (to, sent] was told and not yet read: the daemon driver's loop takes it at its next step.
+   * What is in (to, sent] was told and not yet read: the daemon driver's loop takes it at its next
+   * step, and a Claude Code session has it in a frame it has not replayed yet.
    */
   sent: BoardSeq;
   /** A Claude Code run: what its commands get in their environment, as Claude Code's own shell had it. */
   env?: Readonly<Record<string, string>>;
+  /** A Claude Code run: writes a frame into its session while the session can still read one. */
+  feed?: ClaudeFeed | undefined;
+  /** A Claude Code run: the frames written to its session and not read yet, by number. */
+  frames?: Map<number, { from: BoardSeq; to: BoardSeq }>;
+  /** A Claude Code run: how many frames were written to its sessions. */
+  written?: number;
 }
 
 /** What a run is told while it works: the texts it is given, and their sections and posts for `wake_sections`. */
@@ -713,8 +720,9 @@ export class BoardRuntime {
   }
 
   /**
-   * One run of a Claude Code member: one `claude -p`, resuming its session. Posts that arrive while
-   * it works wait for its next run (Claude Code takes no input mid-run here).
+   * One run of a Claude Code member: one `claude -p`, resuming its session. What the daemon tells
+   * the run while it works (`#pushRange`) is written into the session as frames, and the run has
+   * it once Claude Code has read it.
    */
   async #driveClaude(m: FoldMember, run: number, working: Working): Promise<RunResult> {
     const handle = m.handle;
@@ -801,6 +809,11 @@ export class BoardRuntime {
         input,
         processGroupsDir: this.#deps.paths.processGroupsDir,
         ...(cfg.resultGraceMs !== undefined ? { resultGraceMs: cfg.resultGraceMs } : {}),
+        ...(cfg.frameHoldMs !== undefined ? { frameHoldMs: cfg.frameHoldMs } : {}),
+        onFeed: (feed) => {
+          working.feed = feed;
+          this.#catchUp(handle, working);
+        },
         signal,
         sink: {
           session: (id) => append({ type: "context", kind: CLAUDE_SESSION_KIND, text: id }),
@@ -830,6 +843,10 @@ export class BoardRuntime {
       if (r.resumeFailed === true) {
         // Its session is gone: start a new one with the whole standing context, not only the changes.
         // What it is given again goes in the trace as rows of this run, after the start's record.
+        // A frame written to the session that is gone was never read: the new one is written it again.
+        working.feed = undefined;
+        this.#unreadFrames(handle, working, "it is written to the new session");
+        working.sent = working.to;
         const wake = thisRun.filter((t) => !t.startsWith("["));
         const standing = SESSION_KINDS.flatMap((kind) => {
           const text = latest.get(kind);
@@ -840,6 +857,8 @@ export class BoardRuntime {
       }
       return { reason: r.reason, ...(r.error !== undefined ? { error: r.error } : {}), ...(r.limited === true ? { hold: true } : {}) };
     } finally {
+      working.feed = undefined;
+      this.#unreadFrames(handle, working, "it wakes the member again");
       grant.revoke();
     }
   }
@@ -1664,16 +1683,60 @@ export class BoardRuntime {
 
   /**
    * Tells a working member of (from, upto], `from` being the last seq it was told of or given. The
-   * daemon driver's loop takes it at its next step (`#inbox`). A Claude Code run takes no input
-   * while it works: what is for it waits for its next run.
+   * daemon driver's loop takes it at its next step (`#inbox`). A Claude Code session is written the
+   * range as one frame, rendered now, and has it once Claude Code replays the frame (its `read` callback). A frame
+   * that cannot be written now (no session takes input yet, or its result is final) is not told:
+   * it is written when a session takes input (`#catchUp`), or else it wakes the member after the run.
    */
   #pushRange(handle: Handle, working: Working, upto: BoardSeq): void {
     if (this.#stopping || this.#retiring.has(handle)) return;
     const from = Math.max(working.sent, working.to);
     if (upto <= from) return;
     const m = this.fold.members.get(handle);
-    if (m === undefined || m.driver === "claude") return;
+    if (m === undefined) return;
+    if (m.driver !== "claude") {
+      working.sent = upto;
+      return;
+    }
+    if (working.feed === undefined) return;
+    const given = this.#midRun(m, from, upto);
+    if (given.texts.length === 0) return;
+    const n = (working.written ?? 0) + 1;
+    const where = `${formatBoardId(this.id)} @${handle} run ${working.run}`;
+    const wrote = working.feed(given.texts.join("\n\n"), (ownTurn) => {
+      // Read: the run has been given the range now, and the trace says so.
+      working.frames?.delete(n);
+      this.#given(handle, working.run, from, upto, given);
+      working.to = Math.max(working.to, upto);
+      this.#deps.logMessage(`${where}: frame ${n} (seq ${from + 1} to ${upto}) read ${ownTurn ? "in a turn of its own" : "in the running turn"}`);
+    });
+    if (!wrote) {
+      this.#deps.logMessage(`${where}: seq ${from + 1} to ${upto} not written, the session takes no more input: it wakes the member after the run`);
+      return;
+    }
+    working.written = n;
+    (working.frames ??= new Map()).set(n, { from, to: upto });
     working.sent = upto;
+    this.#deps.logMessage(`${where}: frame ${n} (seq ${from + 1} to ${upto}) written to its session`);
+  }
+
+  /** Tells a Claude Code session that now takes input of what came for its member at once while none did. */
+  #catchUp(handle: Handle, working: Working): void {
+    let upto = 0;
+    for (let i = this.#since(Math.max(working.sent, working.to)); i < this.#log.length; i++) {
+      const env = this.#log[i]!;
+      const d = deliverable(handle, env, this.fold);
+      if (d !== null && immediate(d, this.fold)) upto = env.seq;
+    }
+    if (upto > 0) this.#pushRange(handle, working, upto);
+  }
+
+  /** Logs each frame written to `working`'s session that it never read, and forgets them: the cursor stays before them. */
+  #unreadFrames(handle: Handle, working: Working, then: string): void {
+    for (const [n, f] of working.frames ?? []) {
+      this.#deps.logMessage(`${formatBoardId(this.id)} @${handle} run ${working.run}: frame ${n} (seq ${f.from + 1} to ${f.to}) not read: ${then}`);
+    }
+    working.frames?.clear();
   }
 
   /**
