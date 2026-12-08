@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { descendants, groupExists, parsePs, parsePsEnv, parseRecord, processStartTime, processTable, RUN_TAG_VAR, recordJob, recordTag, recordText, stopTree, taggedProcesses, treeBelow, type TableSource } from "./processes.js";
+import { descendants, groupExists, parsePs, parsePsEnv, parseRecord, pidMark, processStartTime, processTable, RUN_TAG_VAR, recordJob, recordTag, recordText, stopTree, tableReads, taggedProcesses, treeBelow, type TableSource } from "./processes.js";
 
 const hasSetsid = spawnSync("sh", ["-c", "command -v setsid"]).status === 0;
 const hasPs = spawnSync("sh", ["-c", "command -v ps"]).status === 0;
@@ -271,6 +271,60 @@ it.runIf(process.platform === "linux")("finds a tagged process without a table, 
   expect(groupExists(pid)).toBe(false);
   expect(groupExists(0)).toBe(false);
   expect(groupExists(1)).toBe(false);
+});
+
+it.runIf(process.platform === "linux")("with a mark of the pid counter, the tag scan reads only the pids given out since, and every pid when the counter may have gone round", async () => {
+  const tag = `m${process.pid}${Date.now().toString(16)}`;
+  const start = (): ChildProcess => {
+    const c = spawn("sleep", ["30"], { detached: true, stdio: "ignore", env: { ...process.env, [RUN_TAG_VAR]: tag } });
+    spawned.push(c);
+    return c;
+  };
+  const before = start();
+  await until(() => taggedProcesses(tag).length === 1, "the first tagged process");
+  const mark = pidMark();
+  expect(mark).not.toBeNull();
+  if (mark === null) return;
+  expect(mark.pid).toBeGreaterThanOrEqual(before.pid as number);
+  const after = start();
+  await until(() => taggedProcesses(tag).length === 2, "the second tagged process");
+  const found = (since?: { pid: number; forks: number }): number[] => taggedProcesses(tag, "proc", undefined, since).map((t) => t.pid).sort((a, b) => a - b);
+  const both = [before.pid as number, after.pid as number].sort((a, b) => a - b);
+
+  // Since the mark: only the one started after it. The one before is not even read.
+  expect(found(mark)).toEqual([after.pid]);
+  expect(found()).toEqual(both);
+  // The counter is below the mark: it wrapped once, so low pids were given out since, as were those above the mark.
+  expect(found({ pid: 4_000_000_000, forks: mark.forks })).toEqual(both);
+  // So many processes since the mark that the counter may have gone all the way round: every pid is read.
+  expect(found({ pid: mark.pid, forks: 0 })).toEqual(both);
+  // A mark from the future (a counter that was reset): nothing is assumed, every pid is read.
+  expect(found({ pid: mark.pid, forks: mark.forks + 1_000_000_000 })).toEqual(both);
+});
+
+it.runIf(process.platform === "linux")("a stop looks at what it signalled directly and reads the whole table only now and then", async () => {
+  // Ignores SIGTERM, so the stop waits out the whole grace of 600 ms, twelve polls, and then kills it.
+  const c = spawn("/bin/sh", ["-c", 'trap "" TERM; echo ready; while :; do sleep 0.05; done'], { detached: true, stdio: ["ignore", "pipe", "ignore"] });
+  spawned.push(c);
+  await new Promise<void>((r) => c.stdout?.once("data", () => r()));
+  const pid = c.pid as number;
+  const before = tableReads();
+  const t0 = Date.now();
+  const r = await stopTree(pid, [], 600, "proc");
+  const reads = tableReads() - before;
+  expect(r).toEqual({ signalled: true, forced: true, remained: [] });
+  expect(Date.now() - t0).toBeGreaterThanOrEqual(590);
+  expect(processStartTime(pid)).toBeNull();
+  // One at the start, one at every fifth poll, one when the grace is over; none is needed to see it gone.
+  expect(reads).toBeGreaterThanOrEqual(2);
+  expect(reads).toBeLessThanOrEqual(5);
+
+  // One that goes at SIGTERM: the table is read once, to find the tree, and not again.
+  const polite = spawn("sleep", ["30"], { detached: true, stdio: "ignore" });
+  spawned.push(polite);
+  const again = tableReads();
+  expect(await stopTree(polite.pid as number, [], 600, "proc")).toEqual({ signalled: true, forced: false, remained: [] });
+  expect(tableReads() - again).toBe(1);
 });
 
 it.runIf(process.platform === "linux" && hasPs && hasSetsid)("ps and /proc agree on a tree's shape", async () => {

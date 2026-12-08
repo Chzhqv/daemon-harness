@@ -32,6 +32,8 @@ export type TableSource = "proc" | "ps";
 export const DEFAULT_SOURCE: TableSource = process.platform === "linux" ? "proc" : "ps";
 
 const POLL_MS = 50;
+/** While something signalled is still there by a direct look, the whole table is read at every fifth poll. */
+const TABLE_EVERY = 5;
 
 /** The environment variable that tags every process a run starts. */
 export const RUN_TAG_VAR = "DAEMON_RUN_TAG";
@@ -105,7 +107,14 @@ function ps(args: string[]): string | null {
 }
 
 /** Every process on the machine; empty when the table cannot be read. */
+/** How many times this process has read the whole table: what a stop costs is counted in these. */
+let tablesRead = 0;
+export function tableReads(): number {
+  return tablesRead;
+}
+
 export function processTable(source: TableSource = DEFAULT_SOURCE): ProcessInfo[] {
+  tablesRead += 1;
   if (source === "proc") return procTable();
   const text = ps(["-A", "-o", "pid=,ppid=,pgid=,stat=,lstart="]);
   return text === null ? [] : parsePs(text);
@@ -136,7 +145,56 @@ export function parsePsEnv(text: string, needle: string): number[] {
 }
 
 /** The live processes whose environment holds RUN_TAG_VAR=`tag` (only the user's own are readable). */
-export function taggedProcesses(tag: string, source: TableSource = DEFAULT_SOURCE, table?: ProcessInfo[]): TreeMember[] {
+/**
+ * Where the kernel's pid counter stands: the pid it gave out last, and how many processes and
+ * threads it has ever created. Linux gives pids out in rising order and starts again low when it
+ * reaches pid_max, so two marks tell which pids can have been given out between them.
+ */
+export interface PidMark {
+  pid: number;
+  forks: number;
+}
+
+/** The lowest pid the kernel gives out again after it has gone round (RESERVED_PIDS in the kernel). */
+const FIRST_REUSED_PID = 300;
+
+/** Reads the mark; null where the kernel does not tell (anything but Linux). */
+export function pidMark(): PidMark | null {
+  try {
+    const pid = Number(readFileSync("/proc/loadavg", "latin1").trim().split(/\s+/)[4]);
+    const forks = /^processes (\d+)$/m.exec(readFileSync("/proc/stat", "latin1"));
+    if (!Number.isSafeInteger(pid) || pid < 1 || forks === null) return null;
+    return { pid, forks: Number(forks[1]) };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Says which pids can have been given out since `since`, or null when any pid can have been: the
+ * counter cannot be read, or enough processes were created for it to have gone all the way round.
+ * Call it after listing the pids, so that every pid listed was given out before this reads the counter.
+ */
+function givenOutSince(since: PidMark): ((pid: number) => boolean) | null {
+  const now = pidMark();
+  if (now === null) return null;
+  let max: number;
+  try {
+    max = Number(readFileSync("/proc/sys/kernel/pid_max", "latin1").trim());
+  } catch {
+    return null;
+  }
+  if (!Number.isSafeInteger(max) || now.forks < since.forks || now.forks - since.forks >= max - FIRST_REUSED_PID) return null;
+  // Fewer than a whole round: either the counter only rose, or it wrapped once and is below the mark.
+  return now.pid >= since.pid ? (pid) => pid > since.pid && pid <= now.pid : (pid) => pid > since.pid || pid <= now.pid;
+}
+
+/**
+ * The live processes whose environment carries the tag. `since`, a mark taken before the tagged
+ * run was started, narrows the search to the pids that can have been given out after it: a job's
+ * end then reads a handful of environments, not every process's.
+ */
+export function taggedProcesses(tag: string, source: TableSource = DEFAULT_SOURCE, table?: ProcessInfo[], since?: PidMark | null): TreeMember[] {
   const needle = `${RUN_TAG_VAR}=${tag}`;
   if (source === "proc" && table === undefined) {
     // No table at hand: read each environment, and the state of the few that carry the tag. This
@@ -148,8 +206,10 @@ export function taggedProcesses(tag: string, source: TableSource = DEFAULT_SOURC
     } catch {
       return out;
     }
+    const candidate = since === undefined || since === null ? null : givenOutSince(since);
     for (const name of names) {
       if (!/^\d+$/.test(name)) continue;
+      if (candidate !== null && !candidate(Number(name))) continue;
       try {
         if (!readFileSync(`/proc/${name}/environ`, "latin1").split("\0").includes(needle)) continue;
       } catch {
@@ -361,12 +421,28 @@ export async function stopTree(
     return left();
   };
 
+  /**
+   * A direct look, without a table: false when no signalled group has a member and no signalled
+   * process still runs, which is certain. True may be a zombie nobody has reaped yet, which only
+   * a table tells from a live process. Reading a whole table at every poll costs about 12 ms of
+   * this thread each time, so the table is read only now and then, and when a decision needs it.
+   */
+  const direct = source === "proc";
+  const somethingThere = (): boolean => {
+    for (const g of groups) if (groupExists(g)) return true;
+    for (const [pid, start] of pids) if (processStartTime(pid, source) === start) return true;
+    return false;
+  };
+
   for (const g of groups) send(-g, "SIGTERM");
   for (const p of pids.keys()) send(p, "SIGTERM");
   const deadline = Date.now() + graceMs;
-  for (;;) {
-    if (look().length === 0) return { signalled: true, forced: false, remained: [] };
-    if (Date.now() >= deadline) break;
+  for (let poll = 1; ; poll += 1) {
+    const last = Date.now() >= deadline;
+    if (direct && !somethingThere()) return { signalled: true, forced: false, remained: [] };
+    // The table: at every poll where there is no direct look, else at every fifth and at the end.
+    if ((!direct || last || poll % TABLE_EVERY === 0) && look().length === 0) return { signalled: true, forced: false, remained: [] };
+    if (last) break;
     await sleep(Math.max(1, Math.min(POLL_MS, deadline - Date.now())));
   }
   dropEmptyGroups();
@@ -375,8 +451,12 @@ export async function stopTree(
   // A SIGKILL cannot be refused by the process, but it is not dead the moment kill() returns.
   const end = Date.now() + goneWaitMs;
   for (let pause = 1; ; pause = Math.min(pause * 2, POLL_MS)) {
-    const remained = look();
-    if (remained.length === 0 || Date.now() >= end) return { signalled: true, forced: true, remained };
+    const last = Date.now() >= end;
+    if (direct && !somethingThere()) return { signalled: true, forced: true, remained: [] };
+    if (!direct || last || pause >= POLL_MS) {
+      const remained = look();
+      if (remained.length === 0 || last) return { signalled: true, forced: true, remained };
+    }
     await sleep(Math.max(1, Math.min(pause, end - Date.now())));
   }
 }

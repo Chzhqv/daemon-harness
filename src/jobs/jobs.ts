@@ -32,12 +32,14 @@ import type { Writable } from "node:stream";
 import {
   DEFAULT_SOURCE,
   groupExists,
+  pidMark,
   processStartTime,
   recordText,
   RUN_TAG_VAR,
   stopTree,
   taggedProcesses,
   treeBelow,
+  type PidMark,
   type StopResult,
   type TableSource,
   type TreeMember,
@@ -228,6 +230,8 @@ interface Spawned {
   pid: number;
   start: string;
   tag: string;
+  /** The kernel's pid counter just before the process was created. */
+  mark: PidMark | null;
   child: ChildProcess;
   logPath: string;
   /** Called once the job has ended and its facts are written. */
@@ -251,6 +255,7 @@ export class Job {
   readonly #s: Settings;
   readonly #book: JobBook;
   readonly #tag: string;
+  readonly #mark: PidMark | null;
   readonly #child: ChildProcess;
   readonly #log: JobLog;
   readonly #recordPath: string;
@@ -279,6 +284,7 @@ export class Job {
     this.#s = settings;
     this.#book = s.spec.book;
     this.#tag = s.tag;
+    this.#mark = s.mark;
     this.#child = s.child;
     this.#gone = s.gone;
     this.id = s.id;
@@ -435,7 +441,8 @@ export class Job {
   #leftovers(): { root: number | undefined; known: TreeMember[] } | null {
     if (!this.#groupEmpty && !groupExists(this.pid)) this.#groupEmpty = true;
     const known = [...this.#known.values()].filter((m) => processStartTime(m.pid, this.#s.source) === m.start);
-    for (const t of taggedProcesses(this.#tag, this.#s.source)) if (!known.some((k) => k.pid === t.pid)) known.push(t);
+    // Only among the pids given out since the job began: every process of it is one of those.
+    for (const t of taggedProcesses(this.#tag, this.#s.source, undefined, this.#mark)) if (!known.some((k) => k.pid === t.pid)) known.push(t);
     if (this.#groupEmpty && known.length === 0) return null;
     return { root: this.#groupEmpty ? undefined : this.pid, known };
   }
@@ -683,6 +690,8 @@ export class Jobs {
     }
 
     const tag = randomBytes(8).toString("hex");
+    // Before the process exists, so that it and everything it starts get a pid after this mark.
+    const mark = pidMark();
     let child: ChildProcess;
     try {
       child = spawn("/bin/sh", ["-c", GATE, "job", ...this.#shell, spec.command], {
@@ -723,6 +732,7 @@ export class Jobs {
         pid,
         start,
         tag,
+        mark,
         child,
         logPath: this.logPath(spec.scope, id),
         gone: (j) => {
