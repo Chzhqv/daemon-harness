@@ -239,9 +239,13 @@ export class BoardHub {
     this.#idleTimer = undefined;
   }
 
-  /** Removes the merged, clean worktrees of members retired while the daemon was down or busy. */
+  /**
+   * Removes the merged, clean worktrees of members retired while the daemon was down or busy, and the
+   * temp and plugin folders of retired members and of archived boards.
+   */
   async tidyWorktrees(): Promise<void> {
     for (const b of this.#boards.values()) {
+      await b.tidyFolders();
       try {
         const kept = await b.tidyWorktrees();
         for (const k of kept) this.#logMessage(`board ${b.id}: kept the worktree of @${k.handle}: ${k.reason}`);

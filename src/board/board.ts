@@ -10,6 +10,7 @@
  */
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir, userInfo } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
 import {
@@ -291,6 +292,8 @@ export class BoardRuntime {
   readonly #working = new Map<Handle, Working>();
   readonly #offAppend: () => void;
   readonly #offTrace: () => void;
+  /** Set while members' folders are removed (a board's archive, the start-up tidy): no run starts until it is done. */
+  #removing: Promise<void> | null = null;
   /** The handles of spawns under way, while their worktrees are made. */
   readonly #spawning = new Set<Handle>();
   /** When this daemon loaded the board: a member's quiet time counts from here at the earliest. */
@@ -731,7 +734,48 @@ export class BoardRuntime {
     return kept;
   }
 
+  /**
+   * The temp and plugin folders of `handles`, removed: at a retire once their runs have settled and
+   * their jobs stopped, at a board's archive, and at start-up for those a stop left. A member that
+   * runs again (on a restored board) gets new ones.
+   */
+  async #removeFolders(handles: readonly Handle[]): Promise<void> {
+    const dirs = handles.flatMap((h) => [this.#tmpPath(h), this.#pluginPath(h)]);
+    await Promise.all(
+      dirs.map(async (dir) => {
+        try {
+          await rm(dir, { recursive: true, force: true });
+        } catch (err) {
+          this.#deps.logMessage(`${formatBoardId(this.id)}: could not remove ${dir}: ${describe(err)}`);
+        }
+      }),
+    );
+  }
+
+  /** Removes `handles`' folders while no run starts: one that started meanwhile would lose its temp folder. */
+  async #removeFoldersHeld(handles: readonly Handle[]): Promise<void> {
+    while (this.#removing !== null) await this.#removing;
+    const removing = this.#removeFolders(handles);
+    this.#removing = removing;
+    try {
+      await removing;
+    } finally {
+      this.#removing = null;
+      this.schedule();
+    }
+  }
+
+  /**
+   * At start-up: removes the folders of the retired members, and of every member of an archived
+   * board, which a daemon stopped before its tidy left behind.
+   */
+  async tidyFolders(): Promise<void> {
+    const gone = [...this.fold.members.values()].filter((m) => m.retired !== null || this.fold.archived).map((m) => m.handle);
+    if (gone.length > 0) await this.#removeFoldersHeld(gone);
+  }
+
   async #tidyAfterRetire(order: readonly Handle[], by: Handle): Promise<void> {
+    await this.#removeFolders(order); // retired: they never run again
     let kept: Awaited<ReturnType<BoardRuntime["tidyWorktrees"]>>;
     try {
       kept = await this.tidyWorktrees(order);
@@ -837,8 +881,7 @@ export class BoardRuntime {
     const toolNames = tools.map((t) => t.name);
     // The board tools as Claude Code tools, from a plugin written for this member. A run's files go
     // to a folder of its own outside the home folder.
-    const name = `${formatBoardId(this.id)}-${handle}`;
-    const pluginDir = writeMemberPlugin(join(this.#deps.paths.stateDir, "plugins", name), tools);
+    const pluginDir = writeMemberPlugin(this.#pluginPath(handle), tools);
     const tmp = this.tmpOf(handle);
     const codeMode = cfg.codeMode ?? true;
     const checked = (cfg.permissionMode ?? CLAUDE_DEFAULT_PERMISSION_MODE) !== "bypassPermissions";
@@ -1364,7 +1407,7 @@ export class BoardRuntime {
     this.#scheduled = true;
     queueMicrotask(() => {
       this.#scheduled = false;
-      if (this.#stopping || this.fold.archived) return;
+      if (this.#stopping || this.fold.archived || this.#removing !== null) return;
       for (const h of [...this.#delays.keys()]) if (this.fold.members.get(h)?.retired !== null) this.#delays.delete(h);
       for (const m of this.fold.activeMembers()) {
         if (m.permission === "client" || this.#working.has(m.handle)) {
@@ -1640,14 +1683,23 @@ export class BoardRuntime {
    * two members never share one, nor do two daemons with a board of the same number. Made on demand.
    */
   tmpOf(handle: Handle): string {
-    const daemon = createHash("sha256").update(this.#deps.paths.stateDir).digest("hex").slice(0, 8);
-    const dir = join(tmpdir(), `daemon-harness-${userInfo().uid}`, daemon, `${formatBoardId(this.id)}-${handle}`);
+    const dir = this.#tmpPath(handle);
     try {
       mkdirSync(dir, { recursive: true, mode: 0o700 });
     } catch (err) {
       this.#deps.logMessage(`${formatBoardId(this.id)} @${handle}: could not make its temp folder ${dir}: ${describe(err)}`);
     }
     return dir;
+  }
+
+  #tmpPath(handle: Handle): string {
+    const daemon = createHash("sha256").update(this.#deps.paths.stateDir).digest("hex").slice(0, 8);
+    return join(tmpdir(), `daemon-harness-${userInfo().uid}`, daemon, `${formatBoardId(this.id)}-${handle}`);
+  }
+
+  /** The folder of the Claude Code plugin written for `handle`'s runs, written again at each. */
+  #pluginPath(handle: Handle): string {
+    return join(this.#deps.paths.stateDir, "plugins", `${formatBoardId(this.id)}-${handle}`);
   }
 
   // ------------------------------------------------------------ jobs
@@ -2162,7 +2214,8 @@ export class BoardRuntime {
 
   /**
    * Puts the board away: records `archived`, then stops its runs (they settle `interrupted`, so their
-   * posts are delivered again after a restore). False when it was archived already.
+   * posts are delivered again after a restore) and their jobs, and removes its members' temp and
+   * plugin folders. False when it was archived already.
    */
   async archive(by: Handle): Promise<boolean> {
     if (this.fold.archived) return false;
@@ -2174,6 +2227,7 @@ export class BoardRuntime {
     await this.#deps.jobs.stopWhere((j) => j.scope === scope, by, "the board was archived");
     // An archived board's job logs are of no more use: the last lines of each are in its `job_ended`.
     this.#deps.jobs.removeLogs(scope);
+    await this.#removeFoldersHeld([...this.fold.members.keys()]);
     return true;
   }
 
