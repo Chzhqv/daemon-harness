@@ -88,6 +88,12 @@ const results = (b: BoardRuntime, h: string) => trace(b, h).flatMap((e) => (e.ty
 const notes = (b: BoardRuntime) => b.posts({ limit: 500 }).filter((p) => p.author === "system").map((p) => p.body);
 const wakes = (b: BoardRuntime, h: string) => trace(b, h).flatMap((e) => (e.type === "context" && e.kind === "wake" ? [e.text] : []));
 
+/** w1's pass was taken as a retire: its reply says so, and the trace holds it. */
+function armed(b: BoardRuntime): void {
+  expect(results(b, "w1")[0]).toBe("passed: nothing was posted. You retire when this run ends, and @h1 with you, unless work for you arrives first. End your run now with a short reply.");
+  expect(trace(b, "w1").filter((e) => e.type === "retire_armed")).toHaveLength(1);
+}
+
 /** A board with a lead, w1 (the lead's) and h1 (w1's). */
 function board(): BoardRuntime {
   const b = hub.create({ cwd: work, lead: false });
@@ -151,6 +157,7 @@ describe("B. work that arrives after the pass drops the retire", () => {
     b.post({ author: "lead", thread: "general", body: "do it", wake: ["w1"] });
     await until(() => fake.requests.length === 2, "the last model call");
 
+    armed(b);
     b.post({ author: "lead", thread: "general", body: "ONE MORE THING", wake: ["w1"] });
     last.release();
     await until(() => settles(b, "w1") === 2, "a second run for the post");
@@ -167,6 +174,7 @@ describe("B. work that arrives after the pass drops the retire", () => {
     b.post({ author: "lead", thread: "general", body: "do it", wake: ["w1"] });
     await until(() => fake.requests.length === 2, "the last model call");
 
+    armed(b);
     const late = b.post({ author: "human", thread: "general", body: "WAIT, ALSO THIS", wake: ["w1"] });
     last.release();
     await until(() => settles(b, "w1") === 1, "the run's settle");
