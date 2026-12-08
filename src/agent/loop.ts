@@ -81,6 +81,8 @@ export interface RunOptions {
   jobs: JobScope;
   /** Extra environment for the run's shell commands. */
   env?: Readonly<Record<string, string>>;
+  /** The whole environment `env` is added to, in place of the daemon's own (a board member's: without what it must not inherit). */
+  baseEnv?: Readonly<Record<string, string>>;
   signal: AbortSignal;
   /** Text and thinking deltas, for subscribers; never awaited. */
   onDelta: (delta: Delta) => void;
@@ -142,7 +144,14 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
 async function step(o: RunOptions): Promise<RunResult> {
   const { log, signal } = o;
   const tools = o.tools ?? NATIVE_TOOLS;
-  const ctx: ShellContext = { cwd: o.cwd, home: o.home, signal, jobs: o.jobs, ...(o.env !== undefined ? { env: o.env } : {}) };
+  const ctx: ShellContext = {
+    cwd: o.cwd,
+    home: o.home,
+    signal,
+    jobs: o.jobs,
+    ...(o.env !== undefined ? { env: o.env } : {}),
+    ...(o.baseEnv !== undefined ? { baseEnv: o.baseEnv } : {}),
+  };
   const delays = o.retryDelaysMs ?? RETRY_DELAYS_MS;
   /** The model in use: the member's, until a failure moves the rest of the run to its fallback. */
   let model = o.model;

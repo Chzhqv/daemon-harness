@@ -531,6 +531,54 @@ describe("a member's shell tool on a board", () => {
     expect(environment).toContain(`\n- temp folder: ${folder} (yours alone, and TMPDIR in every command you run: put scratch files there, not in /tmp)\n`);
   });
 
+  it("C1. a daemon-driver member's commands get the daemon's environment less what a member must not inherit: no CLAUDECODE and no token of the daemon's, and the user's own variables kept", async () => {
+    // What the daemon's own environment may hold when a Claude Code session or a run of the daemon
+    // started it, beside the user's own settings.
+    const outer: Record<string, string> = {
+      CLAUDECODE: "1",
+      CLAUDE_CODE_ENTRYPOINT: "cli",
+      DAEMON_TOKEN: "outer-door-token",
+      DAEMON_URL: "http://127.0.0.1:9/outer",
+      DAEMON_MEMBER_TOKEN: "outer-member-token",
+      DAEMON_MEMBER_SOCKET: "/tmp/outer-member.sock",
+      C1_USER_SETTING: "kept",
+    };
+    const saved = Object.fromEntries(Object.keys(outer).map((k) => [k, process.env[k]]));
+    Object.assign(process.env, outer);
+    try {
+      const { hub, store } = fakeHub();
+      fake.enqueueFor("You are @lead", { toolCalls: [call("env", { command: "env" })] }, { text: "done" });
+      const b = hub.create({ cwd: work, text: "print your environment" });
+      await until(() => settled(store, b.id, "lead") && b.working === 0, "the run");
+      const [env] = results(store, b.id, "lead");
+      expect(env?.is_error).toBe(false);
+      const vars = new Map(
+        env!.text
+          .split("\n")
+          .slice(1)
+          .flatMap((line) => {
+            const eq = line.indexOf("=");
+            return eq > 0 ? [[line.slice(0, eq), line.slice(eq + 1)] as const] : [];
+          }),
+      );
+      // Not one of the session's markers or of the daemon's tokens reached the member's command.
+      for (const name of ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "DAEMON_TOKEN", "DAEMON_URL", "DAEMON_MEMBER_TOKEN", "DAEMON_MEMBER_SOCKET"]) {
+        expect(vars.has(name), `${name} reached the member's command`).toBe(false);
+      }
+      expect(env!.text).not.toContain("outer-");
+      // The user's own variables and the member's own folder did.
+      expect(vars.get("C1_USER_SETTING")).toBe("kept");
+      expect(vars.get("HOME")).toBe(process.env["HOME"]);
+      expect(vars.get("PATH")).toBe(process.env["PATH"]);
+      expect(vars.get("TMPDIR")).toBe(b.tmpOf("lead"));
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
   it("the daemon stopping while a waited job and a background job both ignore SIGTERM: the two are stopped side by side, and it all ends inside the daemon's cap", async () => {
     // The engine as the daemon makes it: the real grace before SIGKILL, which both jobs use up.
     const store = BoardStore.open(paths.db);

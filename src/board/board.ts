@@ -684,6 +684,9 @@ export class BoardRuntime {
         run,
         log: this.#runLog(handle),
         env,
+        // The daemon's environment less the session markers and tokens of whatever started it, as a
+        // Claude Code member's commands have it.
+        baseEnv: memberBaseEnv(),
         tools: memberTools(this, handle),
         systemPrompt: memberPrompt(this.fold, handle, this.spawnOffer(handle) !== null),
         model,
