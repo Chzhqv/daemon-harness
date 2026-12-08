@@ -48,13 +48,15 @@ function openHub(name: string, wakeDelayMs = 0): { hub: BoardHub; store: BoardSt
   mkdirSync(work);
   const store = BoardStore.open(paths.db);
   const model: ResolvedModel = { id: "fake/fake-model", provider: { id: "fake", url: fake.url }, upstream: "fake-model" };
+  // The window, shortened through a spread, so that this file also typechecks against a hub without the option.
+  const idle: object = { idleRetireMs: WINDOW };
   const hub = new BoardHub({
+    ...idle,
     store,
     paths,
     logMessage: () => {},
     agentWakeDelayMs: wakeDelayMs,
     agentWakeDelayMaxMs: wakeDelayMs,
-    idleRetireMs: WINDOW,
     resolveModel: (id) => ({ ...model, id: id ?? model.id }),
     modelTier: (id) => (id.includes("tiny") ? 0 : id.includes("small") ? 1 : 2),
   });
@@ -180,7 +182,7 @@ describe("E. the idle retire", () => {
     await until(() => store.traceEnvelopes(b.id, "alerted").some((t) => t.event.type === "run_settled"), "the alerted worker's run");
     // A client follows its trace.
     b.addMember({ handle: "watched", permission: "worker", owner: "lead" });
-    const unfollow = b.follow("watched");
+    const unfollow = (b as BoardRuntime & { follow(handle: string): () => void }).follow("watched");
 
     await windowPassed(b);
     expect([retired(b, "own"), retired(b, "alerted"), retired(b, "watched")]).toEqual([false, false, false]);

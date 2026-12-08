@@ -91,7 +91,7 @@ const wakes = (b: BoardRuntime, h: string) => trace(b, h).flatMap((e) => (e.type
 /** w1's pass was taken as a retire: its reply says so, and the trace holds it. */
 function armed(b: BoardRuntime): void {
   expect(results(b, "w1")[0]).toBe("passed: nothing was posted. You retire when this run ends, and @h1 with you, unless work for you arrives first. End your run now with a short reply.");
-  expect(trace(b, "w1").filter((e) => e.type === "retire_armed")).toHaveLength(1);
+  expect(trace(b, "w1").filter((e) => (e.type as string) === "retire_armed")).toHaveLength(1);
 }
 
 /** A board with a lead, w1 (the lead's) and h1 (w1's). */
@@ -119,7 +119,7 @@ describe("A. a worker's own retire", () => {
     await until(() => results(b, "w1").length === 2, "the pass's result");
     await until(() => fake.requests.length === 3, "the last model call");
     expect(results(b, "w1")[1]).toBe("passed: nothing was posted. You retire when this run ends, and @h1 with you, unless work for you arrives first. End your run now with a short reply.");
-    expect(trace(b, "w1").some((e) => e.type === "retire_armed")).toBe(true);
+    expect(trace(b, "w1").some((e) => (e.type as string) === "retire_armed")).toBe(true);
     expect(status(b, "w1").state).toBe("working");
     expect(status(b, "h1").state).toBe("waiting");
     expect(notes(b)).toEqual([]);
