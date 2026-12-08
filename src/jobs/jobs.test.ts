@@ -525,6 +525,7 @@ describe("the job engine", () => {
       tail: Array.from({ length: 20 }, (_, i) => `${81 + i}\n`).join(""),
       log: null,
       delivered_to: ["w1"],
+      owed: [], // its starter's own call has it
       remained: [],
     });
     expect(e.ms).toBeGreaterThanOrEqual(0);
@@ -537,6 +538,7 @@ describe("the job engine", () => {
     await alone.job.ended();
     const a = ended(alone.job.id);
     expect([a.ended, a.exit_code, a.signal, a.delivered_to, a.log]).toEqual(["signalled", null, "SIGSEGV", [], alone.job.logPath]);
+    expect(a.owed).toEqual(["w2"]); // it ended in the background and its starter was not given it
     expect(Buffer.byteLength(a.tail)).toBeLessThanOrEqual(4096); // about 4 KiB, whole lines
     expect(a.tail).toBe(`${"z".repeat(3000)}\nlast\n`);
 
@@ -546,6 +548,45 @@ describe("the job engine", () => {
     await cut.job.wait({ member: "w1", starter: true });
     expect(ended(cut.job.id).command).toBe(`${longCommand.slice(0, 1000)}…`);
     expect(cut.job.command).toBe(longCommand);
+  });
+
+  it("8b. who a job's end is owed to: for one that ended in the background, its starter and each member that joined, less those whose wait was answered; for one stopped with its starter's run, nobody", async () => {
+    const jobs = engine();
+    const go = join(root, "go");
+    const command = (n: number): string => `while [ ! -e '${go}${n}' ]; do sleep 0.01; done; echo end ${n}`;
+
+    // Moved to the background, joined by two; one of them waits when it ends.
+    const one = jobs.start(spec(command(1), { owner: "w1" }));
+    expect(await one.job.wait({ member: "w1", starter: true, capMs: 20 })).toMatchObject({ state: "running", moved: "wait_cut" });
+    expect([jobs.start(spec(command(1), { owner: "w2" })).joined, jobs.start(spec(command(1), { owner: "w3" })).joined]).toEqual([true, true]);
+    const w2 = one.job.wait({ member: "w2", capMs: 60_000 });
+    mkdirSync(`${go}1`);
+    const end = await w2;
+    expect(end.state === "ended" && [end.end.deliveredTo, end.end.owed]).toEqual([["w2"], ["w1", "w3"]]);
+    expect([ended(one.job.id).delivered_to, ended(one.job.id).owed]).toEqual([["w2"], ["w1", "w3"]]);
+
+    // Its starter went away (a cut connection): the command goes on, and its end is owed to the starter.
+    const gone = new AbortController();
+    const two = jobs.start(spec(command(2), { owner: "w1" }));
+    const waiting = two.job.wait({ member: "w1", starter: true, gone: gone.signal });
+    gone.abort();
+    expect(await waiting).toMatchObject({ state: "running", moved: "caller_gone" });
+    mkdirSync(`${go}2`);
+    await two.job.ended();
+    expect([ended(two.job.id).ended, ended(two.job.id).delivered_to, ended(two.job.id).owed]).toEqual(["exited", [], ["w1"]]);
+
+    // Stopped with its starter's run while still waited for: that is the run's own end, owed to nobody.
+    const run = new AbortController();
+    const three = jobs.start(spec(command(3), { owner: "w1" }));
+    const stopped = three.job.wait({ member: "w1", starter: true, stop: run.signal });
+    run.abort();
+    await stopped;
+    expect([ended(three.job.id).ended, ended(three.job.id).delivered_to, ended(three.job.id).owed]).toEqual(["stopped", [], []]);
+
+    // Stopped by someone else in the background: its starter is owed the end.
+    const four = jobs.start(spec(command(4), { owner: "w1", foreground: false }));
+    await four.job.stop("lead", "not needed");
+    expect([ended(four.job.id).ended, ended(four.job.id).stopped_by, ended(four.job.id).owed]).toEqual(["stopped", "lead", ["w1"]]);
   });
 
   it("a job that ended at once has its tag looked for among the new pids only; one that ran for longer, among every pid", async () => {

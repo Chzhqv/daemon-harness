@@ -10,15 +10,22 @@
  * - `GET  /v1/me`             `{board, handle, permission, tools: [names]}`: who the token is
  * - `POST /v1/tools/<name>`   the body is the tool's arguments (a JSON object); the reply is
  *                             `{text, is_error}`, the same text the member would see in a run
+ * - `POST /v1/shell`          a Claude Code member's Bash call: the body is Bash's own arguments
+ *                             (`command`, `timeout`, `run_in_background`); the command runs as a
+ *                             job of the daemon and the reply is `{text, is_error}`
  *
  * A request that cannot be served is answered `{message}` with 400 (not JSON), 401 (no token, or
  * one whose run has ended), 403 (a board tool this member is not offered), 404, 405, 413 or 500.
  * A tool that ran and failed is a 200 with `is_error: true`.
+ *
+ * A caller that goes away before it is answered (its connection closes: a hook's request that
+ * gave up, a Claude Code that died) leaves no command behind unseen: the command it was waiting
+ * for goes on as a job in the background, and its end is sent to the member.
  */
 import { chmodSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { BoardError, type BoardRuntime } from "../board/board.js";
-import { boardTool, boardToolSchemas } from "../board/member.js";
+import { boardTool, boardToolSchemas, HOOKED_TOOLS } from "../board/member.js";
 import type { BoardId } from "../proto/board.js";
 import { MAX_FRAME } from "../rpc/framing.js";
 import type { MemberGrant, MemberTokens } from "./tokens.js";
@@ -70,8 +77,10 @@ export async function openMemberApi(o: MemberApiOptions): Promise<MemberApi> {
     const path = new URL(req.url ?? "/", "http://x").pathname;
     if (path === "/health") return send(res, 200, { ok: true });
     const tool = /^\/v1\/tools\/([a-z_]+)$/.exec(path)?.[1];
-    if (path !== "/v1/me" && tool === undefined) return send(res, 404, { message: "not found: GET /v1/me or POST /v1/tools/<name>" });
-    if (req.method !== (tool === undefined ? "GET" : "POST")) return send(res, 405, { message: tool === undefined ? "use GET" : "use POST" });
+    const shell = path === "/v1/shell";
+    if (path !== "/v1/me" && tool === undefined && !shell) return send(res, 404, { message: "not found: GET /v1/me, POST /v1/tools/<name> or POST /v1/shell" });
+    const post = tool !== undefined || shell;
+    if (req.method !== (post ? "POST" : "GET")) return send(res, 405, { message: post ? "use POST" : "use GET" });
 
     const grant = grantOf(req);
     if (grant === null) return send(res, 401, { message: "a member token is needed, and it is good only while its run lasts" });
@@ -82,12 +91,15 @@ export async function openMemberApi(o: MemberApiOptions): Promise<MemberApi> {
       return send(res, 401, { message: "this token's board is gone" });
     }
     const offered = boardToolSchemas(board, grant.handle).map((t) => t.name);
-    if (tool === undefined) {
+    if (!post) {
       const m = board.fold.members.get(grant.handle);
       return send(res, 200, { board: grant.board, handle: grant.handle, permission: m?.permission ?? null, tools: offered });
     }
-    // Refused before the body is read: a tool this member's role is not offered.
-    if (!offered.includes(tool)) return send(res, 403, { message: `${tool} is not one of your board tools (${offered.join(", ")})` });
+    // Refused before the body is read: a tool this member's role is not offered. A hooked tool is
+    // every member's: a Claude Code member reaches it through one of Claude Code's own tools.
+    if (tool !== undefined && !offered.includes(tool) && !HOOKED_TOOLS.includes(tool)) {
+      return send(res, 403, { message: `${tool} is not one of your board tools (${offered.join(", ")})` });
+    }
 
     const body = await readBody(req);
     if (body === null) return send(res, 413, { message: "the request is too large" });
@@ -107,6 +119,11 @@ export async function openMemberApi(o: MemberApiOptions): Promise<MemberApi> {
       if (!res.writableFinished) gone.abort();
     });
     try {
+      if (tool === undefined) {
+        // A command: the caller going away moves it to the background, the run ending stops it.
+        const out = await board.memberBash(grant.handle, args, { gone: gone.signal, revoked: grant.signal });
+        return send(res, 200, { text: out.text, is_error: out.isError });
+      }
       const out = await boardTool(board, grant.handle, tool, args, AbortSignal.any([grant.signal, gone.signal]));
       if (out === null) return send(res, 404, { message: `${tool} is not a board tool` });
       send(res, 200, { text: out.text, is_error: out.isError });

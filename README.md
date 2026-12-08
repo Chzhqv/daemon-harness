@@ -304,6 +304,10 @@ http = "127.0.0.1:7700"     # host:port; keep 127.0.0.1 unless other machines mu
   agent that started or joined the job was given all of its output, and with its board when that
   is archived). Anything but exit 0 is a failed call. A command still running after 25 s goes on in the background, and the agent is
   told its job id and log file; running the same command again in the same folder joins it.
+  When such a job ends, the agent that started it (and any that joined it) is sent a message with
+  its exit code, time, folder and last lines. An agent waits for jobs by id with `job_wait` (at
+  most 25 s a call) and a daemon-driver agent stops one with `job_stop`: its own, or one of a
+  worker below it. Each agent has a temp folder of its own, the `TMPDIR` of its commands.
   `daemon board watch` shows each job's start and end. Jobs are stopped when their member is
   retired, their board is archived or the daemon stops. A daemon killed while a job runs stops
   what is left of it at its next start and records the job's end on the board. A job in the

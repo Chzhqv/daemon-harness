@@ -147,6 +147,8 @@ export interface StartSpec {
   cwd: string;
   /** Added to the daemon's environment. */
   env?: Readonly<Record<string, string>>;
+  /** The whole environment `env` is added to, in place of the daemon's own. */
+  baseEnv?: Readonly<Record<string, string>>;
   /** A time limit the caller asks for. It holds in the background too. */
   timeoutMs?: number;
   /** Start a new job even when the same command is running in this folder. */
@@ -168,6 +170,8 @@ export interface JobEnded {
   log: string | null;
   /** The members whose wait this result answered. */
   deliveredTo: string[];
+  /** The members still to be told of this end: see `owed` of the `job_ended` event. */
+  owed: string[];
   /** Processes the job started that could not be stopped. */
   remained: number[];
 }
@@ -514,6 +518,10 @@ export class Job {
     const allGiven = everyone.every((m) => deliveredTo.includes(m));
     const log = (allGiven && whole) || !existsSync(this.logPath) ? null : this.logPath;
     if (log === null) removeFile(this.logPath);
+    // An end in the background is owed to everyone the job concerns who was not given it just now.
+    // A job that never left the foreground is its starter's own call: that call has the end, or
+    // was stopped with it, and nobody else could join.
+    const owed = this.#foreground ? [] : everyone.filter((m) => !deliveredTo.includes(m));
     const end: JobEnded = {
       ended,
       exitCode: exited.code,
@@ -524,6 +532,7 @@ export class Job {
       output,
       log,
       deliveredTo,
+      owed,
       remained,
     };
     this.#write({
@@ -541,6 +550,7 @@ export class Job {
       tail,
       log,
       delivered_to: deliveredTo,
+      owed,
       remained: end.remained,
     });
     // The record stays while anything of the tree is left: the next start-up tries again.
@@ -739,7 +749,7 @@ export class Jobs {
         cwd,
         detached: true, // a session and a process group of its own
         stdio: ["ignore", "pipe", "ignore", "pipe"],
-        env: { ...process.env, ...spec.env, [RUN_TAG_VAR]: tag },
+        env: { ...(spec.baseEnv ?? process.env), ...spec.env, [RUN_TAG_VAR]: tag },
       });
     } catch (err) {
       throw new JobError("ESPAWN", `cannot start the command: ${describe(err)}`);

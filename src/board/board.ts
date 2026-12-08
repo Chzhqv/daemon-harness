@@ -8,6 +8,7 @@
  *
  * A run holds no reference to any client connection: closing a client never stops a run.
  */
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
@@ -45,6 +46,7 @@ import {
   type BoardLedger,
   type BoardSeq,
   type Handle,
+  type JobEndedEvent,
   type MemberInfo,
   type MemberState,
   type Permission,
@@ -58,14 +60,16 @@ import {
 import { BoardError } from "./errors.js";
 import { BoardFold, deliverable, type Deliverable, type FoldMember, type FoldThread } from "./fold.js";
 import { boardLedger } from "./ledger.js";
-import { boardToolSchemas, memberIdentity, memberPrompt, memberTools, renderPost, type SpawnOffer } from "./member.js";
+import { boardToolSchemas, JOB_END_KIND, memberIdentity, memberPrompt, memberTools, renderJobEnd, renderPost, type SpawnOffer } from "./member.js";
 import { claudeBriefing, ENV_MEMBER_SOCKET, ENV_MEMBER_TOKEN, ENV_STRICT_TOOLS, memberBaseEnv, writeMemberPlugin } from "./drivers/claude-plugin.js";
 import { boardSql, type SqlOutcome } from "./sql.js";
 import { cleanupWorktree, createWorktree, worktreeOf, WorktreeError, type WorktreeInfo } from "./worktree.js";
 import type { BoardStore } from "./store.js";
 import type { SweptJob } from "../daemon/orphans.js";
-import type { JobBook, Jobs, JobScope } from "../jobs/jobs.js";
+import type { Job, JobBook, Jobs, JobScope } from "../jobs/jobs.js";
 import { lastLines } from "../jobs/log.js";
+import { ToolError } from "../agent/tools/common.js";
+import { bashTool, type ShellContext } from "../agent/tools/shell.js";
 import { DesktopError, type Desktop, type DesktopToolName } from "../desktop/desktop.js";
 import type { ToolOutcome } from "../agent/tools/registry.js";
 
@@ -134,7 +138,19 @@ interface Working {
   settled: Promise<void>;
   /** The last board seq this run has delivered; posts after it reach the run through its inbox. */
   to: BoardSeq;
+  /** A Claude Code run: what its commands get in their environment, as Claude Code's own shell had it. */
+  env?: Readonly<Record<string, string>>;
 }
+
+/** How long a stop's own call waits for the job's end: the grace, the wait after SIGKILL, and the drain, with room. */
+const STOP_ANSWER_MS = 10_000;
+
+/** One job, as a `job_wait` or a stop reports it. */
+export type JobReport =
+  /** It has ended. `output`: what the call that waited for it was given; null when only the event's last lines are known. */
+  | { id: number; state: "ended"; event: JobEndedEvent; output: string | null }
+  | { id: number; state: "running"; job: Job; ms: number }
+  | { id: number; state: "unknown" };
 
 /** How long a retire waits for a working member's run to finish before stopping it. */
 export const RETIRE_GRACE_MS = 30_000;
@@ -190,9 +206,11 @@ export class BoardRuntime {
     });
     this.#jobBook = {
       next: () => this.fold.lastJob + 1,
-      // A job event wakes nobody, so nothing is scheduled.
       write: (event) => {
         this.#store.appendBoard(this.id, [event]);
+        // An end that is owed to someone is a message to them: it starts their run when they are in
+        // none. No other job event wakes anybody.
+        if (event.type === "job_ended" && event.owed.length > 0) this.schedule();
       },
     };
   }
@@ -556,14 +574,15 @@ export class BoardRuntime {
     const access = this.#deps.memberAccess?.() ?? null;
     const grant = access === null ? null : access.mint(this.id, handle);
     try {
-      const env =
-        access === null || grant === null
-          ? undefined
-          : { DAEMON_URL: access.url, DAEMON_TOKEN: grant.token, DAEMON_BOARD: formatBoardId(this.id), DAEMON_MEMBER: handle };
+      // Every command of the member gets its own temp folder; with the door open, the way to the daemon too.
+      const env = {
+        TMPDIR: this.tmpOf(handle),
+        ...(access === null || grant === null ? {} : { DAEMON_URL: access.url, DAEMON_TOKEN: grant.token, DAEMON_BOARD: formatBoardId(this.id), DAEMON_MEMBER: handle }),
+      };
       return await runLoop({
         run,
         log: this.#runLog(handle),
-        ...(env !== undefined ? { env } : {}),
+        env,
         tools: memberTools(this, handle),
         systemPrompt: memberPrompt(this.fold, handle, this.spawnOffer(handle) !== null),
         model,
@@ -583,8 +602,9 @@ export class BoardRuntime {
    * One run of a Claude Code member: one `claude -p`, resuming its session. Posts that arrive while
    * it works wait for its next run (Claude Code takes no input mid-run here).
    */
-  async #driveClaude(m: FoldMember, run: number, signal: AbortSignal): Promise<RunResult> {
+  async #driveClaude(m: FoldMember, run: number, working: Working): Promise<RunResult> {
     const handle = m.handle;
+    const signal = working.controller.signal;
     const access = this.#deps.memberSocket?.() ?? null;
     if (access === null) {
       return { reason: "error", error: "a Claude Code member reaches the board through the daemon's member socket, which is not open: see the daemon's log" };
@@ -612,8 +632,10 @@ export class BoardRuntime {
         sessionCost = 0;
         continue;
       }
-      if (e.kind !== "wake") latest.set(e.kind, e.text);
-      if (inRun) thisRun.push(e.kind === "wake" ? e.text : `[${e.kind}]\n${e.text}`);
+      // A wake prompt and a job's end are messages of this run; the rest is standing context.
+      const message = e.kind === "wake" || e.kind === JOB_END_KIND;
+      if (!message) latest.set(e.kind, e.text);
+      if (inRun) thisRun.push(message ? e.text : `[${e.kind}]\n${e.text}`);
     }
     const alias = typeof m.options["model"] === "string" ? m.options["model"].replace(/^claude\//, "") : "default";
     const role = m.permission === "orchestrator" ? "lead" : "worker";
@@ -624,8 +646,7 @@ export class BoardRuntime {
     // to a folder of its own outside the home folder.
     const name = `${formatBoardId(this.id)}-${handle}`;
     const pluginDir = writeMemberPlugin(join(this.#deps.paths.stateDir, "plugins", name), tools);
-    const tmp = join(tmpdir(), `daemon-harness-${userInfo().uid}`, name);
-    mkdirSync(tmp, { recursive: true, mode: 0o700 });
+    const tmp = this.tmpOf(handle);
     const codeMode = cfg.codeMode ?? true;
     const checked = (cfg.permissionMode ?? CLAUDE_DEFAULT_PERMISSION_MODE) !== "bypassPermissions";
     const env = {
@@ -636,6 +657,8 @@ export class BoardRuntime {
       DAEMON_MEMBER: handle,
       TMPDIR: tmp,
     };
+    // Its Bash runs as a job of the daemon, with what Claude Code's own shell would have had.
+    working.env = env;
     // Who it is goes in its first message, not in the briefing: members with the same tools then
     // share one system prompt, word for word.
     const identity = `[you]\n${memberIdentity(this.fold, handle)}`;
@@ -918,6 +941,9 @@ export class BoardRuntime {
           tail: lastLines(job.log),
           log: existsSync(job.log) ? job.log : null,
           delivered_to: [],
+          // Nobody was given anything: everyone the job concerned is told that it died, the
+          // starter of a job that was still waited for as well (its run is picked up again).
+          owed: [...new Set([job.owner, ...job.joined])],
           remained: found?.remained ?? [],
         },
       ]);
@@ -1015,6 +1041,8 @@ export class BoardRuntime {
       // Standing context (environment, instructions, skills, memory) is recorded when it first
       // appears or changes, so the trace holds exactly what the model read.
       for (const c of this.#changedContext(m, trace)) this.#store.appendTrace(this.id, handle, { type: "context", kind: c.kind, text: c.text });
+      // Each job's end it is owed is a message of its own, before the posts.
+      for (const text of this.#jobEndTexts(m, from, to)) this.#store.appendTrace(this.id, handle, { type: "context", kind: JOB_END_KIND, text });
       this.#store.appendTrace(this.id, handle, { type: "context", kind: "wake", text: this.#wakeText(m, from, to, resumed) });
     } catch (err) {
       this.#working.delete(handle);
@@ -1033,7 +1061,158 @@ export class BoardRuntime {
 
   /** Where a member works, for reading its project context. */
   place(m: FoldMember): ProjectPlace {
-    return { cwd: m.cwd, projectRoot: this.fold.projectRoot || m.cwd, home: this.#deps.paths.home };
+    return { cwd: m.cwd, projectRoot: this.fold.projectRoot || m.cwd, home: this.#deps.paths.home, tmp: this.tmpOf(m.handle) };
+  }
+
+  /**
+   * The member's own temp folder: `TMPDIR` of every command it runs, and named in its environment
+   * text. It is under the system's temp folder, in a folder of this daemon's state directory, so
+   * two members never share one, nor do two daemons with a board of the same number. Made on demand.
+   */
+  tmpOf(handle: Handle): string {
+    const daemon = createHash("sha256").update(this.#deps.paths.stateDir).digest("hex").slice(0, 8);
+    const dir = join(tmpdir(), `daemon-harness-${userInfo().uid}`, daemon, `${formatBoardId(this.id)}-${handle}`);
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+    } catch (err) {
+      this.#deps.logMessage(`${formatBoardId(this.id)} @${handle}: could not make its temp folder ${dir}: ${describe(err)}`);
+    }
+    return dir;
+  }
+
+  // ------------------------------------------------------------ jobs
+
+  /** Who may stop a job: the member that started it, a member up that member's owner chain, or the human. */
+  mayStopJob(by: Handle, owner: Handle): boolean {
+    return by === owner || by === HUMAN || by === SYSTEM || this.fold.ownerChain(owner).includes(by);
+  }
+
+  /**
+   * A Claude Code member's Bash call, run as a job of this board in the member's folder, with the
+   * environment its run has. `gone` fires when the caller's connection closes and `revoked` when
+   * its run has ended: either way nobody reads the answer, and the command goes on as a job. The
+   * run being stopped stops a command that is still waited for. Never rejects for a bad call: that
+   * is a failed result.
+   */
+  async memberBash(handle: Handle, args: unknown, o: { gone: AbortSignal; revoked: AbortSignal }): Promise<ToolOutcome> {
+    const m = this.#activeMember(handle);
+    const working = this.#working.get(handle);
+    if (working === undefined) throw new BoardError("EINVALID", `@${handle} has no run, and a command is run only during one`);
+    const ctx: ShellContext = {
+      cwd: m.cwd,
+      home: this.#deps.paths.home,
+      // Its run being stopped stops a command the call still waits for. A caller that is no longer
+      // there (its connection closed, or its run ended without the call being answered) does not:
+      // the command goes on as a job.
+      signal: working.controller.signal,
+      gone: AbortSignal.any([o.gone, o.revoked]),
+      jobs: this.jobScope(handle),
+      env: working.env ?? { TMPDIR: this.tmpOf(handle) },
+      baseEnv: memberBaseEnv(),
+      dialect: "claude",
+      mayStop: (owner) => this.mayStopJob(handle, owner),
+    };
+    try {
+      return await bashTool(ctx, args);
+    } catch (err) {
+      if (err instanceof ToolError) return { text: `${err.code}: ${err.message}`, isError: true };
+      throw err;
+    }
+  }
+
+  /** Records that `handle` was given the end of a job after it had ended, if that end was still owed to it. */
+  #gaveJobEnd(job: number, handle: Handle): void {
+    const ended = this.fold.endedJobs.get(job);
+    if (ended === undefined || !ended.event.owed.includes(handle) || this.fold.jobEndGiven(job, handle)) return;
+    this.#store.appendBoard(this.id, [{ type: "job_delivered", job, member: handle }]);
+  }
+
+  /**
+   * Waits as `handle` until any (or all) of the jobs has ended, at most `timeoutMs` and never
+   * longer than a command's own call is waited for, or until `signal` fires (its run stopped, its
+   * caller gone). Reports every job asked for: its end, or that it still runs. A member that is
+   * given an end here is not told of it again.
+   */
+  async waitJobs(handle: Handle, ids: readonly number[], until: "any" | "all", timeoutMs: number | undefined, signal: AbortSignal): Promise<JobReport[]> {
+    const scope = formatBoardId(this.id);
+    const most = this.#deps.jobs.foregroundWaitMs;
+    const capMs = Math.min(timeoutMs ?? most, most);
+    const unique = [...new Set(ids)];
+    const reports = new Map<number, JobReport>();
+    const release = new AbortController();
+    const live: { id: number; job: Job }[] = [];
+    for (const id of unique) {
+      const job = this.#deps.jobs.get(scope, id);
+      if (job !== undefined) {
+        live.push({ id, job });
+        continue;
+      }
+      const ended = this.fold.endedJobs.get(id);
+      if (ended === undefined) reports.set(id, { id, state: "unknown" });
+      else {
+        reports.set(id, { id, state: "ended", event: ended.event, output: null });
+        this.#gaveJobEnd(id, handle);
+      }
+      // One is answered already (or is no job at all): with "any" there is nothing to wait for.
+      if (until === "any") release.abort();
+    }
+    await Promise.all(
+      live.map(async ({ id, job }) => {
+        const r = await job.wait({ member: handle, capMs, stop: AbortSignal.any([signal, release.signal]) });
+        const ended = r.state === "ended" ? this.fold.endedJobs.get(id) : undefined;
+        if (r.state === "ended" && ended !== undefined) {
+          reports.set(id, { id, state: "ended", event: ended.event, output: r.end.output.text });
+          if (until === "any") release.abort();
+        } else {
+          reports.set(id, { id, state: "running", job, ms: Date.now() - job.spawnedMs });
+        }
+      }),
+    );
+    return unique.map((id) => reports.get(id) ?? { id, state: "unknown" });
+  }
+
+  /**
+   * Stops job `id` as `by`, if `by` may (`mayStopJob`), and reports its end. A job that had ended
+   * already is reported as it ended. The one that stops a job is given its end here, so it is not
+   * told of it again; its starter, when that is someone else, is.
+   */
+  async stopJob(by: Handle, id: number, reason?: string): Promise<{ report: JobReport; already: boolean }> {
+    const job = this.#deps.jobs.get(formatBoardId(this.id), id);
+    if (job === undefined) {
+      const ended = this.fold.endedJobs.get(id);
+      if (ended === undefined) throw new BoardError("ENOTFOUND", `no job j${id} on ${formatBoardId(this.id)}`);
+      this.#gaveJobEnd(id, by);
+      return { report: { id, state: "ended", event: ended.event, output: null }, already: true };
+    }
+    if (!this.mayStopJob(by, job.owner)) {
+      throw new BoardError(
+        "EPERM",
+        `@${by} may not stop job j${id}: @${job.owner} started it. A job is stopped by the member that started it, by a member that started that member (up to the lead), or by the human. Ask @${job.owner}.`,
+      );
+    }
+    // Waiting first: the end then counts as given to the one that stops it.
+    const over = new AbortController();
+    const waiting = job.wait({ member: by, capMs: STOP_ANSWER_MS, stop: over.signal });
+    const stopped = await job.stop(by, reason ?? "no reason given");
+    if (!stopped.ended) over.abort();
+    const r = await waiting;
+    const ended = this.fold.endedJobs.get(id);
+    if (r.state !== "ended" || ended === undefined) {
+      throw new BoardError("EFAILED", `job j${id} could not be stopped: pid ${stopped.remained.join(", ") || job.pid} is still running after SIGKILL`);
+    }
+    return { report: { id, state: "ended", event: ended.event, output: r.end.output.text }, already: false };
+  }
+
+  /** The ends of jobs in (from, to] that are owed to `m` and that it was not given: one message each. */
+  #jobEndTexts(m: FoldMember, from: BoardSeq, to: BoardSeq): string[] {
+    const out: string[] = [];
+    for (const env of this.#log) {
+      if (env.seq <= from) continue;
+      if (env.seq > to) break;
+      if (env.event.type !== "job_ended" || deliverable(m.handle, env, this.fold) === null) continue;
+      out.push(renderJobEnd(env.event, m.handle));
+    }
+    return out;
   }
 
   /** The standing contexts whose text differs from the last one of their kind in the trace. */
@@ -1056,7 +1235,9 @@ export class BoardRuntime {
         "",
       );
     }
-    lines.push(`New posts on ${formatBoardId(this.id)} since you last ran:`, ...this.#postLines(m, from, to));
+    const posts = this.#postLines(m, from, to);
+    // A run started by a job's end alone has no post to read.
+    lines.push(posts.length > 0 ? `New posts on ${formatBoardId(this.id)} since you last ran:` : `No new posts on ${formatBoardId(this.id)} since you last ran.`, ...posts);
     return lines.join("\n");
   }
 
@@ -1097,17 +1278,21 @@ export class BoardRuntime {
     if (!found) return false;
     const from = working.to;
     const to = this.fold.head;
-    const text = [`New posts arrived on ${formatBoardId(this.id)} while you were working:`, ...this.#postLines(m, from, to)].join("\n");
-    this.#store.appendTrace(this.id, m.handle, { type: "inbox", run: working.run, from_board_seq: from, to_board_seq: to, text });
+    // Each job's end is a message of its own; the posts, when there are any, are one more.
+    const texts = this.#jobEndTexts(m, from, to);
+    const posts = this.#postLines(m, from, to);
+    if (posts.length > 0) texts.push([`New posts arrived on ${formatBoardId(this.id)} while you were working:`, ...posts].join("\n"));
+    for (const text of texts) this.#store.appendTrace(this.id, m.handle, { type: "inbox", run: working.run, from_board_seq: from, to_board_seq: to, text });
     working.to = to;
-    return true;
+    // The run goes on only for something it was given to read.
+    return texts.length > 0;
   }
 
   async #drive(m: FoldMember, run: number, working: Working, first: Deliverable): Promise<void> {
     const handle = m.handle;
     let result: RunResult & { hold?: boolean };
     try {
-      result = m.driver === "claude" ? await this.#driveClaude(m, run, working.controller.signal) : await this.#driveNative(m, run, working);
+      result = m.driver === "claude" ? await this.#driveClaude(m, run, working) : await this.#driveNative(m, run, working);
     } catch (err) {
       result = { reason: "error", error: describe(err) };
     }

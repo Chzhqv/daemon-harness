@@ -184,7 +184,7 @@ describe("shellTool on the engine", () => {
     expect(body(moved.text)).toMatch(
       new RegExp(
         `^\\[the daemon moved this command to the background as job j1 after waiting 0\\.\\ds: it is still running, and it has no time limit\\. Its output is written to ${log}\\. ` +
-          "The same command in the same folder joins it and waits for it again; it is not started a second time\\.\\]\\nstarted\\n$",
+          'When it ends you are sent a message, which starts a run if you are in none: so do not poll it\\. To wait for it inside this run: job_wait \\{jobs: \\["j1"\\]\\}\\. To stop it: job_stop \\{job: "j1"\\}\\.\\]\\nstarted\\n$',
       ),
     );
     expect(moved.isError).toBe(false);
@@ -193,7 +193,9 @@ describe("shellTool on the engine", () => {
     // Again, still running: the wait is cut again, and nothing is moved twice.
     const still = await run(command);
     expect(still.text).toMatch(first("none (still running)"));
-    expect(body(still.text)).toMatch(/^\[joined job j1: the same command was already running here, started \d+\.\ds before this call, and this is its result; pass fresh: true to start it again instead\]\n\[job j1 is still running in the background, and it has no time limit\. /);
+    expect(body(still.text)).toMatch(
+      /^\[joined job j1: you started this same command in this folder \d+\.\ds before this call, and it is still that run\. What follows is that run's output and result, not a new run's\. To start it again instead, pass fresh: true; to stop that run, job_stop \{job: "j1"\}\.\]\n\[job j1 is still running in the background, and it has no time limit\. /,
+    );
     expect(jobs.events.filter((e) => e.type === "job_moved").length).toBe(1);
 
     // Again, and it ends while this call waits: the call gets the result of job 1.

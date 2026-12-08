@@ -97,10 +97,10 @@ describe("the member API", () => {
       board: b.id,
       handle: "lead",
       permission: "orchestrator",
-      tools: ["board_post", "board_read", "board_sql", "member_spawn", "member_retire", "skill"],
+      tools: ["board_post", "board_read", "board_sql", "job_wait", "job_stop", "member_spawn", "member_retire", "skill"],
     });
     // A worker with no cheaper tier to spawn is offered no spawn tool.
-    expect((await call("GET", "/v1/me", { token: w1.token })).body).toMatchObject({ handle: "w1", permission: "worker", tools: ["board_post", "board_read", "board_sql", "skill"] });
+    expect((await call("GET", "/v1/me", { token: w1.token })).body).toMatchObject({ handle: "w1", permission: "worker", tools: ["board_post", "board_read", "board_sql", "job_wait", "job_stop", "skill"] });
   });
 
   it("runs a board tool as the token's member, with the text a run would see", async () => {
@@ -125,7 +125,7 @@ describe("the member API", () => {
     const lead = tokens.mint(b.id, "lead");
     const members = b.fold.members.size;
     const refused = await tool(w1.token, "member_spawn", { brief: "x" });
-    expect(refused).toEqual({ status: 403, body: { message: "member_spawn is not one of your board tools (board_post, board_read, board_sql, skill)" } });
+    expect(refused).toEqual({ status: 403, body: { message: "member_spawn is not one of your board tools (board_post, board_read, board_sql, job_wait, job_stop, skill)" } });
     expect((await tool(w1.token, "desktop_screenshot", {})).status).toBe(403); // not given the desktop
     expect(b.fold.members.size).toBe(members);
     // The lead has it.
@@ -142,6 +142,22 @@ describe("the member API", () => {
     expect((await call("POST", "/v1/tools/board_read", { token: w1.token, body: "[1]" })).status).toBe(400);
     expect((await call("POST", "/v1/tools/board_read", { token: w1.token })).body.is_error).toBe(false); // no body: no arguments
     expect((await call("POST", "/v1/tools/board_read", { token: w1.token, body: "x".repeat(17 * 1024 * 1024) })).status).toBe(413);
+  });
+
+  it("serves the shell route only with POST and a run's token, and starts nothing for a member that is in no run", async () => {
+    const w1 = tokens.mint(b.id, "w1");
+    expect((await call("GET", "/v1/shell", { token: w1.token })).status).toBe(405);
+    expect((await call("POST", "/v1/shell", { body: JSON.stringify({ command: "true" }) })).status).toBe(401);
+    expect((await call("POST", "/v1/shell", { token: w1.token, body: "not json" })).status).toBe(400);
+    // A token, but no run of the member: the same text a run would see, and no job.
+    expect(await call("POST", "/v1/shell", { token: w1.token, body: JSON.stringify({ command: "touch ran" }) })).toEqual({
+      status: 200,
+      body: { text: "EINVALID: @w1 has no run, and a command is run only during one", is_error: true },
+    });
+    expect(store.boardEnvelopes(b.id).some((e) => e.event.type === "job_spawned")).toBe(false);
+    // A stop reaches the board for every member, whatever its tool for it is called: here there is no such job.
+    expect(await tool(w1.token, "job_stop", { job: "j7" })).toEqual({ status: 200, body: { text: `ENOTFOUND: no job j7 on b${b.id}`, is_error: true } });
+    expect(await tool(w1.token, "job_stop", { job: "seven" })).toEqual({ status: 200, body: { text: 'EINVALID: "seven" is not a job id: a job id looks like j3', is_error: true } });
   });
 
   it("gives a token no way to act on another board", async () => {

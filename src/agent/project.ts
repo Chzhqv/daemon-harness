@@ -25,6 +25,8 @@ export interface ProjectPlace {
   /** The board's project root; instructions are looked for from cwd up to here. */
   projectRoot: string;
   home: string;
+  /** The member's own temp folder, when it has one: `TMPDIR` of the commands it runs. */
+  tmp?: string;
 }
 
 export interface Skill {
@@ -72,6 +74,7 @@ export function environmentText(place: ProjectPlace, now = new Date()): string {
     `- git branch: ${branch ?? "(not a git repository)"}`,
     `- platform: ${process.platform} ${release()}`,
     `- shell: ${shellName()}`,
+    ...(place.tmp !== undefined ? [`- temp folder: ${place.tmp} (yours alone, and TMPDIR in every command you run: put scratch files there, not in /tmp)`] : []),
     `- today: ${now.toISOString().slice(0, 10)}`,
   ].join("\n");
 }

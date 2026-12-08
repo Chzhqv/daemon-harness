@@ -9,10 +9,13 @@ import { z } from "zod";
 import type { ToolSet } from "../agent/loop.js";
 import { loadSkill } from "../agent/project.js";
 import { innerContext, jsArgs, jsSchema, runJs } from "../agent/tools/js.js";
-import { runTool, TOOL_SCHEMAS, type ToolOutcome } from "../agent/tools/registry.js";
-import type { ShellContext } from "../agent/tools/shell.js";
-import { formatBoardId, isMemberHandle, type Handle, type PostView } from "../proto/board.js";
-import type { BoardRuntime } from "./board.js";
+import { capResult } from "../agent/tools/common.js";
+import { runTool, SHELL_TIMEOUT_DOC, shellDoc, TOOL_SCHEMAS, type ToolOutcome } from "../agent/tools/registry.js";
+import { exitText, firstLine, type ShellContext } from "../agent/tools/shell.js";
+import { FOREGROUND_WAIT_MS, OUTPUT_BYTES } from "../jobs/jobs.js";
+import { END_LINES } from "../jobs/log.js";
+import { formatBoardId, isMemberHandle, type Handle, type JobEndedEvent, type PostView } from "../proto/board.js";
+import type { BoardRuntime, JobReport } from "./board.js";
 import { BoardError } from "./errors.js";
 import { SQL_MAX_ROWS, SQL_VIEWS } from "./sql.js";
 import { DESKTOP_SCHEMAS, isDesktopTool } from "../desktop/desktop.js";
@@ -25,6 +28,59 @@ export function renderPost(p: PostView, fold: BoardFold): string {
   const wake = p.wake.length > 0 ? ` -> wakes ${p.wake.map((h) => `@${h}`).join(" ")}` : "";
   const reply = p.reply_to !== null ? ` (reply to #${p.reply_to})` : "";
   return `#${slug} · post ${p.seq} · @${p.author}${kind}${reply}${wake}\n${p.body}`;
+}
+
+/** The kind of the trace's `context` row that tells a member of a job's end: a message of its own. */
+export const JOB_END_KIND = "job_end";
+
+const cut = (text: string, n: number): string => (text.length > n ? `${text.slice(0, n)}…` : text);
+
+/** The first line of a job's result, from its `job_ended` event. */
+function endLine(e: JobEndedEvent): string {
+  return firstLine(exitText({ ended: e.ended, exitCode: e.exit_code, signal: e.signal, stoppedBy: e.stopped_by, reason: e.reason }), e.ms, e.cwd);
+}
+
+/** What is known of a job's output from its event alone: its last lines, and where all of it is. */
+function endTail(e: JobEndedEvent): string {
+  const left = e.remained.length > 0 ? `[pid ${e.remained.join(", ")} of this command could not be stopped and may still be running]\n` : "";
+  const where = e.log !== null ? `; all of its output is in ${e.log}` : "";
+  return `${left}[its last lines, at most ${END_LINES}${where}]\n${e.tail.length > 0 ? e.tail : "(no output)\n"}`;
+}
+
+/**
+ * A job's end as the member it is owed to is told of it, in a message of its own: which job and
+ * whose, then the line every command result starts with (exit code, time, folder), then its last
+ * lines and where its whole output is. It never starts with "[": that marks standing context.
+ */
+export function renderJobEnd(e: JobEndedEvent, to: Handle): string {
+  const whose = e.owner === to ? "which you started" : `which @${e.owner} started and you joined`;
+  return `Job j${e.job} has ended: \`${cut(e.command, 200)}\`, ${whose}.\n${endLine(e)}${endTail(e)}`.replace(/\n$/, "");
+}
+
+/** One job in the result of `job_wait` or of a stop. */
+function renderJobReport(r: JobReport, budget: number): string {
+  if (r.state === "unknown") return `job j${r.id}: there is no such job on this board\n`;
+  if (r.state === "running") {
+    const so = r.job.excerpt(budget).text;
+    const head = `job j${r.id} (\`${cut(r.job.command, 200)}\`, started by @${r.job.owner}):\n${firstLine("none (still running)", r.ms, r.job.cwd)}`;
+    const state = r.job.stopping ? "it is being stopped" : "it is still running";
+    return `${head}[${state}; its output so far follows, and all of it is written to ${r.job.logPath}]\n${so.length > 0 ? so : "(no output yet)\n"}`;
+  }
+  const e = r.event;
+  const head = `job j${r.id} (\`${cut(e.command, 200)}\`, started by @${e.owner}):\n${endLine(e)}`;
+  // The call that waited for it has its output; one that asks later has the event's last lines.
+  if (r.output === null || Buffer.byteLength(r.output) > budget) return head + endTail(e);
+  const left = e.remained.length > 0 ? `[pid ${e.remained.join(", ")} of this command could not be stopped and may still be running]\n` : "";
+  return `${head}${left}${r.output.length > 0 ? r.output : "(no output)\n"}`;
+}
+
+const failed = (r: JobReport): boolean => r.state === "unknown" || (r.state === "ended" && !(r.event.ended === "exited" && r.event.exit_code === 0));
+
+/** A job id as a member writes it: `j3`, `3` or 3. */
+function jobRef(ref: string | number): number {
+  const n = typeof ref === "number" ? ref : Number(/^j?(\d+)$/.exec(ref.trim())?.[1] ?? NaN);
+  if (!Number.isSafeInteger(n) || n < 1) throw new BoardError("EINVALID", `${JSON.stringify(ref)} is not a job id: a job id looks like j3`);
+  return n;
 }
 
 /** `canSpawn`: whether this member is offered `member_spawn` (a worker on the cheapest tier is not). */
@@ -127,6 +183,69 @@ const READ_SCHEMA = {
     [],
   ),
 };
+
+const JOB_WAIT_SCHEMA = {
+  name: "job_wait",
+  description:
+    `Wait for jobs of this board to end. A job (\`j<n>\`) is a command that runs in the background: one the daemon moved there after ${FOREGROUND_WAIT_MS / 1000} s, or one that was started there. ` +
+    'Returns when any of the listed jobs has ended (with until "all": when every one has), or after `timeout`. ' +
+    "For each job it gives the result its command would have given, starting with `exit N, <time>, cwd <folder>`, or, when it still runs, `exit none (still running)` and the output so far. A job that ended earlier is given with its last lines and the file that holds all of its output. " +
+    "Use it in place of sleep or a loop. You need not wait at all: a job's end is sent to you as a message, and one you were given here is not sent again. " +
+    "The call is a failed one when a job it reports ended with anything but exit 0, or does not exist.",
+  parameters: object(
+    {
+      jobs: { type: "array", items: { type: "string" }, description: 'Job ids, e.g. ["j3"].' },
+      until: { type: "string", enum: ["any", "all"], description: "Default any." },
+      timeout: { type: "integer", description: `How long to wait at most, in ms. Default and most: ${FOREGROUND_WAIT_MS}.` },
+    },
+    ["jobs"],
+  ),
+};
+
+/** Stopping a job, said once: the daemon driver's `job_stop` and a Claude Code member's `TaskStop` are the same stop. */
+const STOP_DOC =
+  "Stop a job of this board (`j<n>`) and everything it started: SIGTERM, then SIGKILL after 2 s. You may stop a job you started, and one started by a worker you started or by a worker below it; nobody else's, and a refusal says whose it is. Returns how it ended and its output. A job that had already ended is reported as it ended.";
+
+const JOB_STOP_SCHEMA = {
+  name: "job_stop",
+  description: STOP_DOC,
+  parameters: object(
+    { job: { type: "string", description: 'The job id, e.g. "j3".' }, reason: { type: "string", description: "Why: the member that started it is told." } },
+    ["job"],
+  ),
+};
+
+/**
+ * A tool a Claude Code member has no name for, because a hook on one of Claude Code's own tools
+ * calls it: `TaskStop` with a job id is `job_stop`. The member API serves it to every member.
+ */
+export const HOOKED_TOOLS: readonly string[] = ["job_stop"];
+
+/**
+ * Claude Code's own `Bash` and `TaskStop` as a Claude Code member has them: the member plugin's
+ * hooks answer both from the daemon. They are catalog entries so that the member's briefing is
+ * generated from them like every other tool's. Each names only the arguments the daemon reads, in
+ * Claude Code's own words for them: a call with any other is refused whole by Claude Code.
+ */
+export const CLAUDE_SHELL_TOOLS: readonly { name: string; description: string; parameters: Record<string, unknown> }[] = [
+  {
+    name: "Bash",
+    description: shellDoc("claude"),
+    parameters: object(
+      {
+        command: { type: "string", description: "Command line run with bash -o pipefail -c in your working directory." },
+        timeout: { type: "integer", description: SHELL_TIMEOUT_DOC },
+        run_in_background: { type: "boolean", description: "Start the command as a job and return its line at once. Default false: wait for it." },
+      },
+      ["command"],
+    ),
+  },
+  {
+    name: "TaskStop",
+    description: `${STOP_DOC} It stops nothing else: this session has no background tasks of Claude Code's own.`,
+    parameters: object({ task_id: { type: "string", description: 'The job id, e.g. "j3".' } }, ["task_id"]),
+  },
+];
 
 /**
  * What one member may ask of `member_spawn`, worked out by the board (`BoardRuntime.spawnOffer`). The
@@ -235,6 +354,9 @@ const SpawnArgs = z.object({
   desktop: z.boolean().optional(),
 });
 const RetireArgs = z.object({ handle: z.string() });
+const JobRef = z.union([z.string(), z.number()]);
+const JobWaitArgs = z.object({ jobs: z.array(JobRef).min(1), until: z.enum(["any", "all"]).optional(), timeout: z.number().int().positive().optional() });
+const JobStopArgs = z.object({ job: JobRef, reason: z.string().optional() });
 const SkillArgs = z.object({ name: z.string() });
 const SqlArgs = z.object({ query: z.string() });
 
@@ -245,7 +367,7 @@ function parse<T>(schema: z.ZodType<T>, args: unknown): T {
 }
 
 /** The board tools, by name, as `handle`: the same in a run and through `member.tool`. */
-export const BOARD_TOOLS: readonly string[] = ["board_post", "board_read", "board_sql", "member_spawn", "member_retire", "skill", ...DESKTOP_SCHEMAS.map((s) => s.name)];
+export const BOARD_TOOLS: readonly string[] = ["board_post", "board_read", "board_sql", "job_wait", "job_stop", "member_spawn", "member_retire", "skill", ...DESKTOP_SCHEMAS.map((s) => s.name)];
 
 /**
  * Runs one board tool as `handle`. Null when `name` is not a board tool. Throws a BoardError when the
@@ -314,6 +436,20 @@ export async function boardTool(
       const a = parse(SqlArgs, args);
       return board.sql(handle, a.query, signal);
     }
+    case "job_wait": {
+      const a = parse(JobWaitArgs, args);
+      const ids = a.jobs.map(jobRef);
+      const reports = await board.waitJobs(handle, ids, a.until ?? "any", a.timeout, signal);
+      // One job has the room a command's own result has; several share it.
+      const budget = Math.floor(OUTPUT_BYTES / reports.length);
+      return { text: capResult(reports.map((r) => renderJobReport(r, budget)).join("\n")), isError: reports.some(failed) };
+    }
+    case "job_stop": {
+      const a = parse(JobStopArgs, args);
+      const { report, already } = await board.stopJob(handle, jobRef(a.job), a.reason);
+      const head = already ? `job j${report.id} had already ended; nothing was stopped.` : `stopped job j${report.id}.`;
+      return { text: capResult(`${head}\n${renderJobReport(report, OUTPUT_BYTES)}`), isError: false };
+    }
     case "skill": {
       const a = parse(SkillArgs, args);
       const m = board.fold.members.get(handle);
@@ -340,10 +476,14 @@ export async function boardTool(
 export function boardToolSchemas(board: BoardRuntime, handle: Handle): { name: string; description: string; parameters: Record<string, unknown> }[] {
   const offer = board.spawnOffer(handle);
   const owns = [...board.fold.members.values()].some((m) => m.owner === handle && m.retired === null);
+  // A Claude Code member stops a job with its own TaskStop, which a hook answers; it has no second stop tool.
+  const claude = board.fold.members.get(handle)?.driver === "claude";
   return [
     POST_SCHEMA,
     READ_SCHEMA,
     SQL_SCHEMA,
+    JOB_WAIT_SCHEMA,
+    ...(claude ? [] : [JOB_STOP_SCHEMA]),
     ...(offer !== null ? [spawnSchema(offer)] : []),
     ...(offer !== null || owns ? [RETIRE_SCHEMA] : []),
     SKILL_SCHEMA,

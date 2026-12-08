@@ -214,8 +214,26 @@ const JobEndedSchema = z.looseObject({
   log: z.string().nullable(),
   /** The members whose wait was answered with this result; empty when nobody has been given it. */
   delivered_to: z.array(HandleSchema).default([]),
+  /**
+   * The members this end is owed to: each is told of it by a message of its own, which wakes it.
+   * For a job that ended in the background: the member that started it and each that joined,
+   * less those in `delivered_to`. Empty for a job that never left the foreground (its starter's
+   * own call was given the end, or was stopped with it). For a job a restart found: everyone it
+   * concerned, since nobody was given anything.
+   */
+  owed: z.array(HandleSchema).default([]),
   /** The pids of processes it started that could not be stopped. */
   remained: z.array(z.number().int().positive()).default([]),
+});
+
+/**
+ * A member was given a job's end after the job had ended, by asking for it (`job_wait`): it is not
+ * told of that end again.
+ */
+const JobDeliveredSchema = z.looseObject({
+  type: z.literal("job_delivered"),
+  job: JobIdSchema,
+  member: HandleSchema,
 });
 
 export const BoardEventSchema = z.discriminatedUnion("type", [
@@ -232,6 +250,7 @@ export const BoardEventSchema = z.discriminatedUnion("type", [
   JobJoinedSchema,
   JobStopSchema,
   JobEndedSchema,
+  JobDeliveredSchema,
 ]);
 export type BoardEvent = z.infer<typeof BoardEventSchema>;
 export type PostedEvent = z.infer<typeof PostedSchema>;

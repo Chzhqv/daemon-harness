@@ -116,10 +116,15 @@ transaction so they can never disagree with the logs.
 | `job_moved`   | A waited job went to the background: `wait_cut` (its caller's wait ran out) or `caller_gone`; from here it has no default time limit |
 | `job_joined`  | Another member ran the same command in the same folder while this job ran in the background, and waits for it too |
 | `job_stop`    | Someone is stopping the job: who, why, and whether it is a timeout. Written before the first signal |
-| `job_ended`   | The job is over and its tree is gone. Readable by itself: owner, command, cwd, how it ended (`exited`, `signalled`, `stopped`, `timed_out`, `lost`), exit code, signal, who stopped it and why, its time, the last 20 lines of its output (at most 4 KiB), the log file if it was kept, the members whose wait was given the result (`delivered_to`; empty: nobody), and any process that could not be stopped |
+| `job_ended`   | The job is over and its tree is gone. Readable by itself: owner, command, cwd, how it ended (`exited`, `signalled`, `stopped`, `timed_out`, `lost`), exit code, signal, who stopped it and why, its time, the last 20 lines of its output (at most 4 KiB), the log file if it was kept, the members whose wait was given the result (`delivered_to`; empty: nobody), the members that are sent its end as a message (`owed`), and any process that could not be stopped |
+| `job_delivered` | A member was given a job's end after it had ended, by asking for it (`job_wait`, or a stop of a job that was over): it is not sent the end again |
 
-Job events wake nobody: `deliverable()` ignores them, so they move a board's `head_seq` and are
-skipped by cursors. Waking a member when its job ends is not built yet.
+One job event wakes: a `job_ended` is `deliverable()` to each member in its `owed` list that was
+not given the end since (`job_delivered`). `owed` is written by the engine: for a job that ended
+in the background, its starter and each member that joined, less those in `delivered_to`; empty
+for a job that never left the foreground, whose end its starter's own call has; and everyone the
+job concerned for a job whose end a restart recorded. The other job events wake nobody: they move
+a board's `head_seq` and are skipped by cursors.
 
 **Trace events:**
 
@@ -143,25 +148,31 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
    wake list). It commits a `posted` event. Waking someone in a thread adds them to it.
 2. **Wake.** After the commit, `schedule()` (coalesced in a microtask) asks, for each idle member,
    whether any event after its `board_cursor` is `deliverable()` to it. `@mentions` never wake; only
-   the `wake` list does.
+   the `wake` list does. The end of a job that is owed to a member is deliverable to it too, and
+   the engine's write of it schedules the same way.
 3. **Run start** (`#start`):
    - writes `run_started`
    - writes any standing `context` that is new or changed
-   - writes the `wake` context: the new posts plus any `@file` a human attached
+   - writes one `job_end` context for each job's end the member is owed: a message of its own
+     (which job and whose, then `exit <code>, <time>, cwd <folder>`, the last 20 lines, the log
+     file if it is still there)
+   - writes the `wake` context: the new posts plus any `@file` a human attached, or that there
+     are none
 4. **Run** (`#drive` → `runLoop`):
    - **a.** rebuild the messages from the trace
    - **b.** compact first if they are past 70% of the window
    - **c.** call the model, retrying twice and then falling back if the error allows it
    - **d.** run each tool call and write its `tool_result`
-   - **e.** check the **inbox**: if a post that wakes this member arrived meanwhile, write an `inbox`
-     row with the new posts, and extend the run to cover them
+   - **e.** check the **inbox**: if a post that wakes this member arrived meanwhile, or a job's end
+     that is owed to it, write an `inbox` row for each such end and one with the new posts, and
+     extend the run to cover them
    - **f.** repeat until the model replies with no tool call. A post that arrived while it was
      answering keeps the same run going.
 5. **Settle.** `run_settled` and the new `board_cursor` are written **in one transaction**. The cursor
-   goes to the last board event the run covered, including any post handed over through the inbox
-   (and the job events in between, which wake nobody). The member's
+   goes to the last board event the run covered, including any post or job's end handed over
+   through the inbox (and the job events in between, which wake nobody). The member's
    bookmark moves only when its run finished. A crash after an inbox delivery loses nothing: the
-   cursor never moved, so the resumed run gets those posts again.
+   cursor never moved, so the resumed run gets those posts and job ends again.
 
 ## 6. Crash safety
 
@@ -178,7 +189,10 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   running: `stopped` by `system` ("the daemon was restarted while it ran") when the sweep found
   its leader and stopped it; `lost` when it ended while no daemon ran, so how is not known; or
   the stop that had been recorded before the daemon died. Each carries the last lines of the
-  job's log. Running recovery again adds nothing.
+  job's log, and is owed to everyone the job concerned: the member that started it, also when its
+  own call was still waiting, and each that joined. So after a restart a member is told which of
+  its jobs died, each in a message of its own, in the run that picks its work up. Running
+  recovery again adds nothing.
 - Processes (`agent/tools/processes.ts`): a process is named by pid and start time, so a reused pid
   is never signalled. Linux reads `/proc`; macOS (any other platform) reads one `ps -A` call, start
   times as epoch seconds. `stopTree` stops a root's group, everything below it (each in its own
@@ -304,8 +318,33 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     background (`job_joined`); `fresh: true` starts another. A job whose starter still waits for
     it is never joined, and the same command then starts a job of its own: a waited job is
     stopped with its starter's run, which took the command away from a member that had joined
-    it. This is also how a daemon-driver member waits again for a job that moved to the
-    background: a tool to wait for or stop a job by its id is not built yet.
+    it. A call that joined says so first: the job's id, who started it, how long it has run, and
+    that the output is that run's and not a new one's. A member that joins its own job is on
+    record as its starter already, so the log gets a `job_joined` only for another member.
+  - **A job's end as a message.** The end of a job that nobody was waiting for is sent to each
+    member it is owed to (`job_ended.owed`): its starter and each that joined. It starts a run of
+    that member if it is in none, and reaches a daemon-driver member inside its run through the
+    inbox; a Claude Code member gets it at its next run. The message is rendered from the event
+    alone (`renderJobEnd`), so it is the same after a restart: `Job j<n> has ended`, the command,
+    whose it was, then the line every result starts with, the last 20 lines and the log file. A
+    member that was given the end by a wait of its own (`delivered_to`), or asked for it since
+    (`job_delivered`), is not sent it.
+  - **`job_wait`** (a board tool of both drivers): `jobs` (ids such as `j3`), `until` (`any`, the
+    default, or `all`) and `timeout` in ms, never longer than a command's own wait (25 s). It
+    returns one block for each job: its result as its own call would have had it, or, for one
+    still running, `exit none (still running)` and the output so far. A job that had ended before
+    is given from its event, with its last lines, and that is recorded (`job_delivered`). The
+    call is a failed one when a job it reports ended with anything but exit 0 or does not exist.
+  - **Stopping a job by its id** (`BoardRuntime.stopJob`): the daemon driver's `job_stop`
+    (`job`, `reason`). A job is stopped by the member that started it, by a member up that
+    member's owner chain (the worker that started it, up to the lead), or by the human; anyone
+    else is refused and told whose it is. The one that stops a job is given its end in the
+    call's result and is not sent it again; its starter, when that is someone else, is. A job
+    that had ended already is reported as it ended. No command of the CLI or the app stops a job
+    by its id yet.
+  - **Temp folder.** Each member has one of its own, `<tmp>/daemon-harness-<uid>/<8 hex of the
+    state directory>/b<board>-<handle>` (mode 0700), made on demand: `TMPDIR` of every command
+    it runs, and named in its `environment` context.
   - **Log.** Output (stdout and stderr together, in the order written) goes to
     `jobs/<scope>/j<n>.log`. Past 8 MiB the file gets a note where it was cut and, when the job
     ends, its last 64 KiB. A result carries at most 38,000 bytes of output, so the whole result
@@ -319,6 +358,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     `exit none (killed by SIGKILL)`, `exit none (timed out: ...)`, `exit none (stopped by @x: ...)`,
     `exit none (still running)`. Status comes from the exit code: anything but exit 0 is a failed
     call. Arguments: `command`, `cwd`, `timeout`, `fresh`; an argument it does not know is refused.
+    A result for a job that runs on says what to do about it: nothing (its end comes as a
+    message), wait with `job_wait`, or stop it.
     A time limit is `timeout`, in ms, in every tool that has one (`shell`, `js`, `job_wait`, and a
     Claude Code member's `Bash`).
   - A milestone-1 thread's jobs have scope `t<id>`. A thread has no board, so their facts are not
@@ -607,6 +648,13 @@ has `[server] http = "host:port"`, the network door in `daemon/http.ts`:
   member, so no path names them.
   - `GET /health`; `GET /v1/me` → `{board, handle, permission, tools}`; `POST /v1/tools/<name>` with
     the tool's arguments as the body → `{text, is_error}`, through `boardTool` like any member call.
+  - `POST /v1/shell` with Bash's own arguments (`command`, `timeout`, `run_in_background`) runs the
+    command as a job of the member, in its folder, during its run, and answers `{text, is_error}`
+    with the engine's result (`BoardRuntime.memberBash`). `cwd`, `fresh` or any other argument is
+    refused whole. A caller that goes away unanswered (its connection closes, or its run ends)
+    moves the job to the background (`job_moved`, `caller_gone`); the run being stopped stops it.
+  - `job_stop` is served to every member, also to one whose tool list does not name it
+    (`HOOKED_TOOLS`): a Claude Code member reaches it through its own `TaskStop`.
   - A board tool the member is not offered (`boardToolSchemas`) is refused with 403 before the body
     is read. Other refusals are `{message}` with 400, 401, 404, 405, 413 or 500. A tool that ran and
     failed is a 200 with `is_error: true`.
@@ -773,3 +821,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-07 | The job engine (`src/jobs/`): every command of the daemon driver is a job, started behind a gate under `bash -o pipefail` in its own process group, recorded before it can start a child, with one wait (cut at 25 s, then the job moves to the background), one stop sequence, joining of identical commands, a size-limited log file per job, and its facts as board events (`job_spawned`, `job_moved`, `job_joined`, `job_stop`, `job_ended`); a restart records the end of each job that was running. The `shell` tool runs on it: `cwd` and `fresh` arguments, a result that starts with exit code, time and cwd, and every non-zero exit a failed call. Probe S1 is closed |
 | 2026-12-07 | The end of a job that ran under a second looks for its tag only among the pids given out since it began (a longer job's among every pid), and a stop looks at what it signalled directly and reads the whole process table at every fifth poll, not at every one: 50 commands through the engine under 32 busy loops took 3.5 s before and 1.5 s after (0.8 s for bare spawns), and 0.68 s and 0.32 s on the idle machine (0.13 s) |
 | 2026-12-07 | Four corrections to the job engine. Only a job that has moved to the background is joined; the same command while its starter still waits starts a job of its own. A job's log is removed only when every member that started or joined the job was given the whole output, and all of a board's logs when the board is archived. The search of the new pids for a short job's tag is tested against the search of every pid over 200 jobs, and what it assumes of the kernel was read in the source of Linux 6.12. A stopping daemon stops runs and background jobs side by side, and its cap on that is the grace plus the wait after SIGKILL plus one second |
+| 2026-12-07 | A job's end is a message: `job_ended` names the members it is owed to (its starter and those that joined, less those a wait had given it), each is sent it in a message of its own with exit code, time, folder, last 20 lines and log file, at its next wake or inside its run, and after a restart a member is told which of its jobs died. `job_wait` (both drivers) waits for jobs by id, for any or all, at most 25 s; `job_stop` (daemon driver) stops one, for its starter, a member up the starter's owner chain, or the human; `job_delivered` records an end given by asking. Each member has a temp folder of its own, `TMPDIR` of its commands and named in its environment text. The member API has a shell route that runs a Claude Code member's Bash arguments as a job |

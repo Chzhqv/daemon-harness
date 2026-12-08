@@ -3,6 +3,7 @@
  * runs a call by name. `runTool` never rejects; every failure is a result the model can read.
  */
 import { FOREGROUND_WAIT_MS, OUTPUT_BYTES } from "../../jobs/jobs.js";
+import { END_LINES } from "../../jobs/log.js";
 import type { ToolSchema } from "../provider.js";
 import { ToolError } from "./common.js";
 import { editTool, readTool, writeTool } from "./fs-tools.js";
@@ -30,13 +31,33 @@ const WRITE_DOC =
   "Write a UTF-8 text file atomically, creating parent directories. Replaces the whole file. Returns the number of bytes written.";
 const EDIT_DOC =
   "Replace text in a UTF-8 file. `oldString` must occur exactly once unless `replaceAll` is true; a missing or ambiguous match writes nothing, and so does an `oldString` identical to `newString` (reported as no change). Returns the number of replacements.";
-const SHELL_DOC =
-  "Run a shell command with bash -o pipefail -c, as a job of the daemon, and wait for it. " +
-  "The result starts with `exit N, <time>, cwd <folder>`; the output follows, stdout and stderr together in the order they were written. " +
-  "Anything but exit 0 is a failed call: a non-zero exit, a command that could not run (126/127), a signal, a stop, a timeout. A pipeline fails when any command in it fails, so `cmd | tail` reports the failure of `cmd`. " +
-  `A wait is cut after ${FOREGROUND_WAIT_MS / 1000} s: the command then goes on in the background as job \`j<n>\`, and the result says so and names the file its output is written to. ` +
-  "The same command in the same folder, while that job runs in the background, joins it and waits for it again; it is not started a second time unless `fresh` is true. A command whose own call still waits for it is never joined. " +
-  `Output over ${OUTPUT_BYTES} bytes keeps its first and last halves, with a line between them that counts what was left out and names the file holding all of it; filter the output in the command (head, tail, grep) rather than printing it all.`;
+/**
+ * What running a command does, said once for both drivers: the daemon driver's `shell` and a Claude
+ * Code member's `Bash` are the same job with the same result. They differ in two things, and each
+ * text names only what its own tool has: how a job is stopped (`job_stop`, or `TaskStop` with the job
+ * id), and how the same command is started again while it runs (`fresh`, which Bash has not).
+ */
+export function shellDoc(dialect: "daemon" | "claude"): string {
+  const stop = dialect === "claude" ? "call TaskStop with the job id" : "use job_stop";
+  return (
+    "Run a shell command with bash -o pipefail -c, as a job of the daemon, and wait for it. " +
+    (dialect === "claude" ? "It is a process of the daemon, not of Claude Code. Every command starts in your working directory: a `cd` holds for that one command only. " : "") +
+    "The result starts with `exit N, <time>, cwd <folder>`; the output follows, stdout and stderr together in the order they were written. " +
+    "Anything but exit 0 is a failed call: a non-zero exit, a command that could not run (126/127), a signal, a stop, a timeout. A pipeline fails when any command in it fails, so `cmd | tail` reports the failure of `cmd`. " +
+    `A wait is cut after ${FOREGROUND_WAIT_MS / 1000} s: the command then goes on in the background as job \`j<n>\`, and the result says that the daemon moved it, gives the job id and names the file its output is written to. ` +
+    (dialect === "claude" ? "With `run_in_background` the command is started as a job and the call returns its line at once, without waiting. " : "") +
+    `When a job ends in the background you are sent a message of its own: its exit code, time, folder, last ${END_LINES} lines and that file. The message starts a run if you are in none, so do not poll a job. To wait for one inside a run use job_wait; to stop one, ${stop}. ` +
+    (dialect === "claude"
+      ? "The same command in the same folder, while that job runs in the background, is not started a second time: the call joins the job and waits for it again, and its result says which job it joined, who started it, how long it has run, and that the output is that run's. To run the command anew, stop the job, when you may, and run it again. "
+      : "The same command in the same folder, while that job runs in the background, joins it and waits for it again, and the result says which job it joined, who started it and how long it has run; it is not started a second time unless `fresh` is true. ") +
+    "A command whose own call still waits for it is never joined. " +
+    `Output over ${OUTPUT_BYTES} bytes keeps its first and last halves, with a line between them that counts what was left out and names the file holding all of it; filter the output in the command (head, tail, grep) rather than printing it all.`
+  );
+}
+
+/** The time limit of a command, the same argument under both drivers. */
+export const SHELL_TIMEOUT_DOC =
+  "A time limit in ms: the command and everything it started are stopped when it has run this long, in the background too. Without it, a command that moved to the background has no time limit.";
 
 export const TOOL_SCHEMAS: ToolSchema[] = [
   {
@@ -77,12 +98,12 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: "shell",
-    description: SHELL_DOC,
+    description: shellDoc("daemon"),
     parameters: object(
       {
         command: prop("Command line run with bash -o pipefail -c in the thread environment.", "string"),
         cwd: prop("The folder to run this command in, relative to the thread cwd or absolute. Use it instead of `cd`.", "string"),
-        timeout: prop("A time limit in ms: the command and everything it started are stopped when it has run this long, in the background too. Without it, a command that moved to the background has no time limit.", "integer"),
+        timeout: prop(SHELL_TIMEOUT_DOC, "integer"),
         fresh: prop("Start the command even when the same command is already running in the same folder. Default false: join the running one.", "boolean"),
       },
       ["command"],

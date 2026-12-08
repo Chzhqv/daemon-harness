@@ -18,5 +18,7 @@ describe("job events as lines", () => {
       "#16 job j6 ended: timed out and was stopped (it ran past its time limit of 5000 ms) after 5.1s",
     );
     expect(line(17, { type: "job_ended", job: 7, ended: "lost", reason: "the daemon was not running when it ended", ms: null })).toBe("#17 job j7 ended: not known (the daemon was not running when it ended)");
+    expect(line(18, { type: "job_ended", job: 8, ended: "exited", exit_code: 0, ms: 31_000, owed: ["w1", "w2"] })).toBe("#18 job j8 ended: exit 0 after 31.0s -> @w1 @w2");
+    expect(line(19, { type: "job_delivered", job: 8, member: "w1" })).toBe("#19 @w1 asked for the end of job j8 and was given it");
   });
 });

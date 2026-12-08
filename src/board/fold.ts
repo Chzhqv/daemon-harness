@@ -8,10 +8,12 @@ import {
   GENERAL_THREAD,
   HUMAN,
   MAIN_THREAD,
+  SYSTEM,
   type BoardEnvelope,
   type BoardId,
   type BoardSeq,
   type Handle,
+  type JobEndedEvent,
   type Participants,
   type Permission,
   type PostView,
@@ -58,7 +60,8 @@ export interface FoldJob {
   stop: { by: Handle; reason: string; timeout: boolean } | null;
 }
 
-export type Deliverable = { kind: "notified"; seq: BoardSeq; from: Handle; thread: number };
+/** What wakes a member: a post, or (`job` set) the end of a job it is owed. */
+export type Deliverable = { kind: "notified"; seq: BoardSeq; from: Handle; thread: number; job?: number };
 
 export class BoardFold {
   readonly id: BoardId;
@@ -74,6 +77,10 @@ export class BoardFold {
   readonly posts: PostView[] = [];
   /** The jobs that are running: spawned and not ended. */
   readonly jobs = new Map<number, FoldJob>();
+  /** How each job that has ended did so: its `job_ended` event, by job number. */
+  readonly endedJobs = new Map<number, { seq: BoardSeq; at_ms: number; event: JobEndedEvent }>();
+  /** The members that were given a job's end by asking for it, after it had ended. */
+  readonly #jobGiven = new Map<number, Set<Handle>>();
   /** The highest job number given out; the next job is one more. */
   lastJob = 0;
 
@@ -187,7 +194,14 @@ export class BoardFold {
       }
       case "job_ended":
         this.jobs.delete(event.job);
+        this.endedJobs.set(event.job, { seq: env.seq, at_ms: env.at_ms, event });
         break;
+      case "job_delivered": {
+        const given = this.#jobGiven.get(event.job) ?? new Set<Handle>();
+        given.add(event.member);
+        this.#jobGiven.set(event.job, given);
+        break;
+      }
       case "posted": {
         this.posts.push({
           seq: env.seq,
@@ -252,6 +266,11 @@ export class BoardFold {
     return [...this.members.values()].filter((m) => m.retired === null);
   }
 
+  /** True when `handle` has been given the end of job `job`: its wait was answered with it, or it asked afterwards. */
+  jobEndGiven(job: number, handle: Handle): boolean {
+    return this.endedJobs.get(job)?.event.delivered_to.includes(handle) === true || this.#jobGiven.get(job)?.has(handle) === true;
+  }
+
   /** The member's owner chain, nearest first. */
   ownerChain(handle: Handle): Handle[] {
     const out: Handle[] = [];
@@ -282,6 +301,11 @@ export class BoardFold {
 /** What `env` must tell `handle`, if anything. */
 export function deliverable(handle: Handle, env: BoardEnvelope, fold: BoardFold): Deliverable | null {
   const event = env.event;
+  // A job's end is owed to its starter and to those that joined, unless they have been given it.
+  if (event.type === "job_ended") {
+    if (!event.owed.includes(handle) || fold.jobEndGiven(event.job, handle)) return null;
+    return { kind: "notified", seq: env.seq, from: SYSTEM, thread: GENERAL_THREAD, job: event.job };
+  }
   if (event.type !== "posted") return null;
   if (event.author === handle) return null;
   const direct = event.wake.includes(handle);

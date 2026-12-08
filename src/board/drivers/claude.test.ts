@@ -192,7 +192,8 @@ describe("a Claude Code member", () => {
     // Its environment: no session markers of whatever started the daemon, and a temporary folder outside the home.
     expect(r!.env).not.toEqual(expect.arrayContaining(["CLAUDECODE"]));
     expect(r!.env.filter((k) => /^(VITEST|npm_|DAEMON_URL$|DAEMON_TOKEN$)/.test(k))).toEqual([]);
-    expect(r!.tmp).toMatch(/daemon-harness-\d+\/b1-w1$/);
+    expect(r!.tmp).toMatch(/daemon-harness-\d+\/[0-9a-f]{8}\/b1-w1$/);
+    expect(r!.tmp).toBe(b.tmpOf("w1"));
     expect(r!.tmp!.startsWith(paths.home)).toBe(false);
     expect(r!.input).toMatch(/please say hello/);
     expect(r!.input).toMatch(/\[environment\]/);
@@ -651,7 +652,8 @@ describe("the spawn tool of a Claude Code member", () => {
     expect(s.properties["model"]!.description).toBe("Default haiku. Only a cheaper model tier than your own.");
     expect(Object.keys(s.properties)).not.toContain("desktop"); // only a lead gives the desktop
     // Nothing is cheaper than haiku: no spawn tool, no retire tool, and the prompt does not mention them.
-    expect(boardToolSchemas(b, "low").map((t) => t.name)).toEqual(["board_post", "board_read", "board_sql", "skill"]);
+    // A Claude Code member waits with job_wait and stops with its own TaskStop: it is offered no job_stop.
+    expect(boardToolSchemas(b, "low").map((t) => t.name)).toEqual(["board_post", "board_read", "board_sql", "job_wait", "skill"]);
     expect(memberPrompt(b.fold, "low", b.spawnOffer("low") !== null)).not.toMatch(/member_spawn/);
     expect(memberPrompt(b.fold, "mid", b.spawnOffer("mid") !== null)).toMatch(/member_spawn/);
     await expect(boardTool(b, "low", "member_spawn", { brief: "x" }, new AbortController().signal)).rejects.toThrow(/no cheaper model tier/);

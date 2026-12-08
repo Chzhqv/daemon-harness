@@ -3,7 +3,7 @@
  * end of each job that was running; a retired member's and an archived board's jobs are stopped.
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -16,6 +16,7 @@ import { Jobs, STOP_GRACE_MS } from "../jobs/jobs.js";
 import { statePaths, type StatePaths } from "../paths.js";
 import { BoardEventSchema, type BoardEvent } from "../proto/board.js";
 import type { BoardRuntime } from "./board.js";
+import { deliverable } from "./fold.js";
 import { BoardHub } from "./hub.js";
 import { BoardStore } from "./store.js";
 
@@ -86,7 +87,7 @@ function background(b: BoardRuntime, owner: string, command: string) {
 }
 
 describe("jobs on a board", () => {
-  it("writes a job's facts as board events through the store, numbered per board, and wakes nobody with them", async () => {
+  it("writes a job's facts as board events through the store, numbered per board", async () => {
     const { hub, store } = openHub();
     const b = hub.create({ cwd: work, lead: false });
     const other = hub.create({ cwd: work, lead: false });
@@ -346,8 +347,150 @@ describe("a member's shell tool on a board", () => {
     expect(end.exitCode).toBe(0);
     expect(jobEvents(store, b.id).at(-1)).toMatchObject({ type: "job_ended", job: 1, ended: "exited", exit_code: 0, delivered_to: [], tail: "working\nbuilt\n", log });
     expect(readFileSync(log, "utf8")).toBe("working\nbuilt\n");
-    // In this part a job's end wakes nobody: the member did not run again.
-    expect(store.traceEnvelopes(b.id, "lead").filter((t) => t.event.type === "run_started").length).toBe(1);
+    // 7. Nobody was given its end, so its starter is: the end is owed to it, and starts a run of
+    // its own with one message for the job, before the posts.
+    expect(jobEvents(store, b.id).at(-1)).toMatchObject({ owed: ["lead"] });
+    fake.enqueueFor("You are @lead", { text: "it is built" });
+    await until(() => store.traceEnvelopes(b.id, "lead").filter((t) => t.event.type === "run_settled").length === 2 && b.working === 0, "the run the end starts");
+    const told = `Job j1 has ended: \`${command}\`, which you started.\nexit 0, ${(end.ms / 1000).toFixed(1)}s, cwd ${work}\n[its last lines, at most 20; all of its output is in ${log}]\nworking\nbuilt`;
+    const second = store.traceEnvelopes(b.id, "lead").map((t) => t.event);
+    const from = second.findLastIndex((e) => e.type === "run_started");
+    expect(second[from]).toMatchObject({ trigger: { kind: "notified", from: "system" } });
+    expect(second.slice(from + 1).flatMap((e) => (e.type === "context" ? [[e.kind, e.text]] : []))).toEqual([
+      ["job_end", told],
+      ["wake", `No new posts on b${b.id} since you last ran.`],
+    ]);
+    const asked = fake.requests.at(-1)!.body.messages as { role: string; content: unknown }[];
+    expect(JSON.stringify(asked.at(-2))).toContain(JSON.stringify(told).slice(1, -1));
+    // Told once: its cursor is past the end.
+    expect(store.cursor(b.id, "lead")).toBe(store.board(b.id)!.head_seq);
+  });
+
+  it("7. a job that ends while its starter is in a run reaches that run as a message of its own, and starts no second run", async () => {
+    const { hub, store } = fakeHub(200);
+    const go = join(root, "go");
+    const command = `echo working; while [ ! -e '${go}' ]; do sleep 0.01; done; echo built`;
+    let release = (): void => {};
+    const hold = new Promise<void>((resolve) => (release = resolve));
+    // The model is still answering when the job ends.
+    fake.enqueueFor("You are @lead", { toolCalls: [call("long", { command })] }, { text: "it is building", hold }, { text: "and now it is built" });
+    const b = hub.create({ cwd: work, text: "build it" });
+    await fake.waitForRequests(2);
+    const job = hub.jobs.get(`b${b.id}`, 1)!;
+    mkdirSync(go);
+    const end = await job.ended();
+    release();
+    await until(() => settled(store, b.id, "lead") && b.working === 0, "the run to settle");
+
+    const trace = store.traceEnvelopes(b.id, "lead").map((t) => t.event);
+    expect(trace.filter((e) => e.type === "run_started")).toHaveLength(1);
+    const inbox = trace.flatMap((e) => (e.type === "inbox" ? [e.text] : []));
+    expect(inbox).toEqual([`Job j1 has ended: \`${command}\`, which you started.\nexit 0, ${(end.ms / 1000).toFixed(1)}s, cwd ${work}\n[its last lines, at most 20; all of its output is in ${job.logPath}]\nworking\nbuilt`]);
+    expect(fake.requests).toHaveLength(3);
+    expect(JSON.stringify((fake.requests[2]!.body.messages as unknown[]).at(-1))).toContain("Job j1 has ended");
+    // The run took it with it: the cursor is past the end, and nothing is left to tell.
+    expect(store.cursor(b.id, "lead")).toBe(store.board(b.id)!.head_seq);
+    expect(b.working).toBe(0);
+  });
+
+  it("7c. a daemon that dies in the run a job's end started: the end is delivered again, because the cursor never moved", async () => {
+    const first = fakeHub(200);
+    const go = join(root, "go");
+    const command = `echo working; while [ ! -e '${go}' ]; do sleep 0.01; done; echo built`;
+    let release = (): void => {};
+    const hold = new Promise<void>((resolve) => (release = resolve));
+    fake.enqueueFor("You are @lead", { toolCalls: [call("long", { command })] }, { text: "it is building" }, { text: "never finished", hold });
+    const b = first.hub.create({ cwd: work, text: "build it" });
+    await until(() => settled(first.store, b.id, "lead") && b.working === 0, "the first run");
+    mkdirSync(go);
+    // The end starts the second run, and the daemon dies while the model answers it.
+    await fake.waitForRequests(3);
+    const store = first.store;
+    const ends = (): string[] => store.traceEnvelopes(b.id, "lead").flatMap((t) => (t.event.type === "context" && t.event.kind === "job_end" ? [t.event.text] : []));
+    expect(ends()).toHaveLength(1);
+    const cursor = store.cursor(b.id, "lead");
+    const endSeq = store.boardEnvelopes(b.id).find((e) => e.event.type === "job_ended")!.seq;
+    expect(cursor).toBeLessThan(endSeq);
+
+    const next = fakeHub(200);
+    expect(next.hub.loadAll()).toEqual({ boards: 1, interrupted: 1, jobs: 0 });
+    expect(next.store.cursor(b.id, "lead")).toBe(cursor); // the interrupted run moved nothing
+    fake.enqueueFor("You are @lead", { text: "read it this time" });
+    next.hub.startAll();
+    const again = next.hub.get(b.id);
+    await until(() => store.traceEnvelopes(b.id, "lead").filter((t) => t.event.type === "run_settled").length === 3 && again.working === 0, "the run that picks it up");
+    // The same message a second time, in the run that was picked up; then it is past it.
+    expect(ends()).toHaveLength(2);
+    expect(ends()[1]).toBe(ends()[0]);
+    expect(ends()[1]).toMatch(/^Job j1 has ended: /);
+    const runs = store.traceEnvelopes(b.id, "lead").flatMap((t) => (t.event.type === "run_started" ? [t.event.trigger.kind] : []));
+    expect(runs).toEqual(["notified", "notified", "resumed"]);
+    expect(JSON.stringify(fake.requests.at(-1)!.body.messages)).toContain("Your previous run was interrupted");
+    expect(next.store.cursor(b.id, "lead")).toBe(next.store.board(b.id)!.head_seq);
+    release();
+    await first.hub.interruptAll();
+  });
+
+  it("5. job_wait and job_stop for the daemon driver: a member waits for its job and stops it; a member that did not start it, and is not up its starter's chain, is refused", async () => {
+    const { hub, store } = fakeHub(200);
+    const tool = (id: string, name: string, args: unknown): { id: string; name: string; arguments: unknown } => ({ id, name, arguments: args });
+    const b = hub.create({ cwd: work });
+    b.addMember({ handle: "w1", permission: "worker", owner: "lead" });
+    b.addMember({ handle: "w2", permission: "worker", owner: "lead" });
+    fake.enqueueFor(
+      "You are @w1",
+      { toolCalls: [call("long", { command: "echo working; sleep 300" })] },
+      { toolCalls: [tool("wait", "job_wait", { jobs: ["j1"], timeout: 100 })] },
+      { text: "left it running" },
+    );
+    b.post({ author: "lead", thread: "general", body: "start it", wake: ["w1"] });
+    await until(() => settled(store, b.id, "w1") && b.working === 0, "w1's run");
+    const log = join(paths.jobsDir, `b${b.id}`, "j1.log");
+    expect(results(store, b.id, "w1")[1]).toMatchObject({
+      is_error: false,
+      text: expect.stringMatching(new RegExp(`^job j1 \\(\`echo working; sleep 300\`, started by @w1\\):\nexit none \\(still running\\), \\d+\\.\\ds, cwd ${work}\n\\[it is still running; its output so far follows, and all of it is written to ${log}\\]\nworking\n$`)),
+    });
+    const pid = (jobEvents(store, b.id)[0] as { pid: number }).pid;
+
+    // w2 is offered job_stop as well, and is refused this one: it is @w1's.
+    fake.enqueueFor("You are @w2", { toolCalls: [tool("no", "job_stop", { job: "j1" })] }, { text: "refused" });
+    b.post({ author: "lead", thread: "general", body: "stop it", wake: ["w2"] });
+    await until(() => settled(store, b.id, "w2") && b.working === 0, "w2's run");
+    expect(results(store, b.id, "w2")[0]).toMatchObject({
+      is_error: true,
+      text: "EPERM: @w2 may not stop job j1: @w1 started it. A job is stopped by the member that started it, by a member that started that member (up to the lead), or by the human. Ask @w1.",
+    });
+    expect([alive(pid), jobEvents(store, b.id).some((e) => e.type === "job_stop")]).toEqual([true, false]);
+
+    // Its starter stops it, with a reason, and is given its end there: it is not told again.
+    fake.enqueueFor("You are @w1", { toolCalls: [tool("stop", "job_stop", { job: "j1", reason: "not needed" })] }, { text: "stopped" });
+    b.post({ author: "lead", thread: "general", body: "now you", wake: ["w1"] });
+    await until(() => store.traceEnvelopes(b.id, "w1").filter((t) => t.event.type === "run_settled").length === 2 && b.working === 0, "w1's second run");
+    expect(results(store, b.id, "w1")[2]).toMatchObject({
+      is_error: false,
+      text: expect.stringMatching(new RegExp(`^stopped job j1\\.\njob j1 \\(\`echo working; sleep 300\`, started by @w1\\):\nexit none \\(stopped by @w1: not needed\\), \\d+\\.\\ds, cwd ${work}\nworking\n$`)),
+    });
+    expect(jobEvents(store, b.id).at(-1)).toMatchObject({ type: "job_ended", ended: "stopped", stopped_by: "w1", reason: "not needed", delivered_to: ["w1"], owed: [] });
+    expect(alive(pid)).toBe(false);
+    // Nothing after its cursor is for it: the end it was given in the stop's own result is not sent to it.
+    expect(store.boardEnvelopes(b.id).filter((e) => e.seq > store.cursor(b.id, "w1")).map((e) => [e.event.type, deliverable("w1", e, b.fold)])).toEqual([
+      ["job_stop", null],
+      ["job_ended", null],
+    ]);
+  });
+
+  it("8. a daemon-driver member's commands have its own temp folder as TMPDIR, and its environment text names the folder", async () => {
+    const { hub, store } = fakeHub();
+    fake.enqueueFor("You are @lead", { toolCalls: [call("tmp", { command: 'echo "$TMPDIR"; mktemp' })] }, { text: "done" });
+    const b = hub.create({ cwd: work, text: "where is your temp folder" });
+    b.addMember({ handle: "w1", permission: "worker", owner: "lead" });
+    await until(() => settled(store, b.id, "lead") && b.working === 0, "the run");
+    const folder = b.tmpOf("lead");
+    expect(results(store, b.id, "lead")[0]!.text).toMatch(new RegExp(`^exit 0, \\d+\\.\\ds, cwd ${work}\n${folder}\n${folder}/[^/\n]+\n$`));
+    expect(statSync(folder).mode & 0o777).toBe(0o700);
+    expect(b.tmpOf("w1")).not.toBe(folder);
+    const environment = store.traceEnvelopes(b.id, "lead").flatMap((t) => (t.event.type === "context" && t.event.kind === "environment" ? [t.event.text] : []))[0]!;
+    expect(environment).toContain(`\n- temp folder: ${folder} (yours alone, and TMPDIR in every command you run: put scratch files there, not in /tmp)\n`);
   });
 
   it("the daemon stopping while a waited job and a background job both ignore SIGTERM: the two are stopped side by side, and it all ends inside the daemon's cap", async () => {

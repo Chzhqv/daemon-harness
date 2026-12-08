@@ -65,8 +65,13 @@ export function renderBoardEvent(raw: Raw, slugs: Map<number, string>): string {
       return `${at} @${String(e["member"])} joined job j${String(e["job"])}`;
     case "job_stop":
       return `${at} job j${String(e["job"])} is being stopped by @${String(e["by"])}: ${String(e["reason"])}`;
-    case "job_ended":
-      return `${at} job j${String(e["job"])} ended: ${jobEnd(e)}${e["ms"] === null || e["ms"] === undefined ? "" : ` after ${seconds(Number(e["ms"]))}`}`;
+    case "job_ended": {
+      // Like a post's wake list: the members this end is sent to as a message.
+      const owed = ((e["owed"] as string[] | undefined) ?? []).map((h) => `@${h}`);
+      return `${at} job j${String(e["job"])} ended: ${jobEnd(e)}${e["ms"] === null || e["ms"] === undefined ? "" : ` after ${seconds(Number(e["ms"]))}`}${owed.length > 0 ? ` -> ${owed.join(" ")}` : ""}`;
+    }
+    case "job_delivered":
+      return `${at} @${String(e["member"])} asked for the end of job j${String(e["job"])} and was given it`;
     default:
       return `${at} ${String(e["type"])}`;
   }
