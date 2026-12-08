@@ -35,7 +35,7 @@ const SHELL_DOC =
   "The result starts with `exit N, <time>, cwd <folder>`; the output follows, stdout and stderr together in the order they were written. " +
   "Anything but exit 0 is a failed call: a non-zero exit, a command that could not run (126/127), a signal, a stop, a timeout. A pipeline fails when any command in it fails, so `cmd | tail` reports the failure of `cmd`. " +
   `A wait is cut after ${FOREGROUND_WAIT_MS / 1000} s: the command then goes on in the background as job \`j<n>\`, and the result says so and names the file its output is written to. ` +
-  "The same command in the same folder, while it runs, joins that job and waits for it again; it is never started twice unless `fresh` is true. " +
+  "The same command in the same folder, while that job runs in the background, joins it and waits for it again; it is not started a second time unless `fresh` is true. A command whose own call still waits for it is never joined. " +
   `Output over ${OUTPUT_BYTES} bytes keeps its first and last halves, with a line between them that counts what was left out and names the file holding all of it; filter the output in the command (head, tail, grep) rather than printing it all.`;
 
 export const TOOL_SCHEMAS: ToolSchema[] = [

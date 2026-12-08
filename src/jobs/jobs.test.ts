@@ -374,14 +374,16 @@ describe("the job engine", () => {
     expect(ended(small.job.id).log).toBeNull();
   });
 
-  it("7. join: an identical command in the same cwd joins the running job; fresh forces a new one", async () => {
+  it("7. join: an identical command in the same cwd joins a job that runs in the background; fresh forces a new one", async () => {
     const jobs = engine();
     const runs = join(root, "runs");
     const go = join(root, "go");
     const command = `echo run >> '${runs}'; while [ ! -e '${go}' ]; do sleep 0.01; done; echo built`;
 
     const first = jobs.start(spec(command, { owner: "w1" }));
-    const w1 = first.job.wait({ member: "w1", starter: true, capMs: 60_000 });
+    // Its starter's wait is cut: from here it runs in the background, and can be joined.
+    expect(await first.job.wait({ member: "w1", starter: true, capMs: 20 })).toMatchObject({ state: "running", moved: "wait_cut" });
+    const w1 = first.job.wait({ member: "w1", capMs: 60_000 });
     // The same command, the same folder (through a link to it), another member: it joins.
     const link = join(root, "link");
     symlinkSync(cwd, link);
@@ -415,6 +417,52 @@ describe("the job engine", () => {
     expect(again.joined).toBe(false);
     await again.job.ended();
     expect(readFileSync(runs, "utf8")).toBe("run\nrun\nrun\nrun\n");
+  });
+
+  it("7b. join only a job that has moved to the background: the same command while the first is still waited for starts its own job; after the first has moved it joins, and its starter's run stopping does not take the command away", async () => {
+    const jobs = engine();
+    const runs = join(root, "runs");
+    const go = join(root, "go");
+    const command = `echo run >> '${runs}'; while [ ! -e '${go}' ]; do sleep 0.01; done; echo built`;
+
+    // The first is in the foreground: the call that started it still waits for it.
+    const run1 = new AbortController();
+    const first = jobs.start(spec(command, { owner: "w1" }));
+    const w1 = first.job.wait({ member: "w1", starter: true, capMs: 60_000, stop: run1.signal });
+    expect([first.job.foreground, first.job.joinable]).toEqual([true, false]);
+
+    // The same command from another member is a job of its own, not a join.
+    const run2 = new AbortController();
+    const second = jobs.start(spec(command, { owner: "w2" }));
+    expect(second.joined).toBe(false);
+    expect(second.job).not.toBe(first.job);
+    expect(events.filter((e) => e.type === "job_joined")).toEqual([]);
+    await until(() => existsSync(runs) && readFileSync(runs, "utf8") === "run\nrun\n", "both commands to run");
+
+    // So the first starter's run stopping takes only its own command with it.
+    run1.abort();
+    const stopped = await w1;
+    expect(stopped.state === "ended" && [stopped.end.ended, stopped.end.stoppedBy, stopped.end.reason]).toEqual(["stopped", "w1", "its run was stopped"]);
+    expect(second.job.running).toBe(true);
+
+    // The second moves to the background when its starter's wait is cut. From then on it is joined.
+    expect(await second.job.wait({ member: "w2", starter: true, capMs: 20, stop: run2.signal })).toMatchObject({ state: "running", moved: "wait_cut" });
+    expect([second.job.foreground, second.job.joinable]).toEqual([false, true]);
+    const third = jobs.start(spec(command, { owner: "w3" }));
+    expect(third.joined).toBe(true);
+    expect(third.job).toBe(second.job);
+    expect(events.filter((e) => e.type === "job_joined")).toEqual([{ type: "job_joined", job: second.job.id, member: "w3" }]);
+    const w3 = third.job.wait({ member: "w3", capMs: 60_000 });
+
+    // The starter's run stops: the job is no longer that run's, so the member that joined keeps it.
+    run2.abort();
+    expect(events.filter((e) => e.type === "job_stop" && e.job === second.job.id)).toEqual([]);
+    expect(second.job.running).toBe(true);
+    mkdirSync(go);
+    const end = await w3;
+    expect(end.state === "ended" && [end.end.ended, end.end.exitCode, end.end.output.text, end.end.deliveredTo]).toEqual(["exited", 0, "built\n", ["w3"]]);
+    expect(types(second.job.id)).toEqual(["job_spawned", "job_moved", "job_joined", "job_ended"]);
+    expect(readFileSync(runs, "utf8")).toBe("run\nrun\n"); // started twice, never a third time
   });
 
   it("8. end: a job's end is an event of its own, readable by itself: exit code, time, cwd, the last 20 lines, and who was already given the result", async () => {

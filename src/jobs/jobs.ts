@@ -19,7 +19,9 @@
  *   a limit the caller asked for still holds.
  * - **Stop.** One sequence (`stopTree`): who stops it and why is recorded before the first signal,
  *   then SIGTERM, a grace, SIGKILL, and a wait until the tree is gone.
- * - **Join.** The same command in the same folder joins the job that is running, unless `fresh`.
+ * - **Join.** The same command in the same folder joins a job that runs in the background, unless
+ *   `fresh`. A job its starter still waits for is never joined: it is that caller's own, and is
+ *   stopped with its run.
  *
  * What must outlive the daemon is written through a `JobBook` (a board writes board events) and to
  * the record file. The engine itself keeps only handles: the child, its timers, its waiters.
@@ -362,9 +364,13 @@ export class Job {
     return this.#end;
   }
 
-  /** True while the same command may join it: it runs, and nobody is stopping it. */
+  /**
+   * True while the same command may join it: it runs in the background, and nobody is stopping it.
+   * A job its starter still waits for is that call's own: it is stopped when the starter's run
+   * stops, which would take the command away from a member that had joined it.
+   */
   get joinable(): boolean {
-    return this.#exited === null && this.#stopping === null;
+    return !this.#foreground && this.#exited === null && this.#stopping === null;
   }
 
   /** The members that joined it. */
@@ -637,8 +643,8 @@ export class Jobs {
   readonly #shell = findShell();
   /** The jobs that have not ended, by `<scope>/<id>`. */
   readonly #running = new Map<string, Job>();
-  /** The same, by what a second caller would have to match to join. */
-  readonly #byCommand = new Map<string, Job>();
+  /** The same, oldest first, by what a second caller would have to match to join. */
+  readonly #byCommand = new Map<string, Job[]>();
   #closed = false;
 
   constructor(options: JobsOptions) {
@@ -682,7 +688,8 @@ export class Jobs {
   /**
    * The one way to start a command. It is synchronous on purpose: the job is listed before this
    * returns, so a stop that comes right after (the run ending, the daemon closing) finds it.
-   * An identical command in the same folder joins the running job unless `fresh`.
+   * An identical command in the same folder joins a job that runs in the background, unless
+   * `fresh`; one whose starter still waits for it is never joined, so the command starts again.
    */
   start(spec: StartSpec): { job: Job; joined: boolean } {
     if (this.#closed) throw new JobError("ECLOSED", "the daemon is stopping, so no command is started");
@@ -694,8 +701,8 @@ export class Jobs {
     }
     const key = `${spec.scope}\0${cwd}\0${spec.command}`;
     if (spec.fresh !== true) {
-      const same = this.#byCommand.get(key);
-      if (same !== undefined && same.joinable) {
+      const same = this.#byCommand.get(key)?.find((j) => j.joinable);
+      if (same !== undefined) {
         same.join(spec.owner);
         return { job: same, joined: true };
       }
@@ -749,7 +756,9 @@ export class Jobs {
         logPath: this.logPath(spec.scope, id),
         gone: (j) => {
           this.#running.delete(`${j.scope}/${j.id}`);
-          if (this.#byCommand.get(key) === j) this.#byCommand.delete(key);
+          const left = (this.#byCommand.get(key) ?? []).filter((x) => x !== j);
+          if (left.length > 0) this.#byCommand.set(key, left);
+          else this.#byCommand.delete(key);
         },
       });
     } catch (err) {
@@ -757,7 +766,7 @@ export class Jobs {
       throw new JobError("ERECORD", `cannot record the command, so it was not started: ${describe(err)}`);
     }
     this.#running.set(`${spec.scope}/${job.id}`, job);
-    this.#byCommand.set(key, job);
+    this.#byCommand.set(key, [...(this.#byCommand.get(key) ?? []), job]);
     job.open();
     return { job, joined: false };
   }

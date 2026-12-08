@@ -114,7 +114,7 @@ transaction so they can never disagree with the logs.
 | ------------- | ---------------------------------------------------------------------------------------------------------- |
 | `job_spawned` | A command was started as job `j<n>` (numbered per board): owner, command (cut at 1,000 characters), cwd, leader pid and start time, log file, whether its caller waits for it, the time limit asked for |
 | `job_moved`   | A waited job went to the background: `wait_cut` (its caller's wait ran out) or `caller_gone`; from here it has no default time limit |
-| `job_joined`  | Another member ran the same command in the same folder and waits for this job too |
+| `job_joined`  | Another member ran the same command in the same folder while this job ran in the background, and waits for it too |
 | `job_stop`    | Someone is stopping the job: who, why, and whether it is a timeout. Written before the first signal |
 | `job_ended`   | The job is over and its tree is gone. Readable by itself: owner, command, cwd, how it ended (`exited`, `signalled`, `stopped`, `timed_out`, `lost`), exit code, signal, who stopped it and why, its time, the last 20 lines of its output (at most 4 KiB), the log file if it was kept, the members whose wait was given the result (`delivered_to`; empty: nobody), and any process that could not be stopped |
 
@@ -289,10 +289,12 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     one `stopTree` on the whole tree: SIGTERM, 2 s, SIGKILL, wait until gone. A second stop joins
     the first. A member's jobs are stopped when it is retired, a board's when it is archived, and
     all of them when the daemon stops.
-  - **Join.** The same command in the same folder joins the running job of its board
-    (`job_joined`); `fresh: true` starts another. This is also how a daemon-driver member waits
-    again for a job that moved to the background: a tool to wait for or stop a job by its id is
-    not built yet.
+  - **Join.** The same command in the same folder joins a job of its board that runs in the
+    background (`job_joined`); `fresh: true` starts another. A job whose starter still waits for
+    it is never joined, and the same command then starts a job of its own: a waited job is
+    stopped with its starter's run, which took the command away from a member that had joined
+    it. This is also how a daemon-driver member waits again for a job that moved to the
+    background: a tool to wait for or stop a job by its id is not built yet.
   - **Log.** Output (stdout and stderr together, in the order written) goes to
     `jobs/<scope>/j<n>.log`. Past 8 MiB the file gets a note where it was cut and, when the job
     ends, its last 64 KiB. A result carries at most 38,000 bytes of output, so the whole result
