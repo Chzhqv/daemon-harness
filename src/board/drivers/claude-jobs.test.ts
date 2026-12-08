@@ -30,8 +30,14 @@ import { BoardHub } from "../hub.js";
 import { BoardStore } from "../store.js";
 
 const FAKE = fileURLToPath(new URL("../../../test/helpers/fake-claude.mjs", import.meta.url));
-/** How long a command's own call is waited for in these tests, where a test does not set another. */
+/** How long a command's own call is waited for in the tests that are about that cut. */
 const WAIT_MS = 400;
+/**
+ * And in every other test: as in the daemon, far longer than any command of a test takes. With the
+ * short cut a result depended on which of two timers came first: under load a command that was
+ * being stopped at its 200 ms limit, or one that was only slow, was moved to the background instead.
+ */
+const LONG_WAIT_MS = 20_000;
 
 let root: string;
 let work: string;
@@ -57,7 +63,7 @@ async function until(cond: () => boolean, what: string, ms = 15_000): Promise<vo
   }
 }
 
-function openHub(waitMs = WAIT_MS): BoardHub {
+function openHub(waitMs = LONG_WAIT_MS): BoardHub {
   const h = new BoardHub({
     store,
     paths,
@@ -247,6 +253,7 @@ describe("a Claude Code member's Bash is a job of the daemon", () => {
   });
 
   it("3. Bash keeps its own arguments and has neither cwd nor fresh: a call with either is refused whole, the text a member is given names no argument Bash refuses, and a joined result is enough to judge by", async () => {
+    hub = openHub(WAIT_MS); // a call that joined a job waits no longer than this
     const b = hub.create({ cwd: work, leadDriver: "claude", leadModel: "sonnet" });
     const again = "echo x; sleep 30";
     await script({
@@ -329,6 +336,7 @@ describe("a Claude Code member's Bash is a job of the daemon", () => {
   });
 
   it("4. a foreground command is cut at the wait and moves to the background: the result says the daemon moved it and gives the job id; a background start returns the job line at once", async () => {
+    hub = openHub(WAIT_MS);
     const b = hub.create({ cwd: work, lead: false });
     await script({
       w1: [
@@ -379,6 +387,7 @@ describe("a Claude Code member's Bash is a job of the daemon", () => {
   });
 
   it("5. job_wait waits for jobs by id, for any or for all, at most its timeout and never longer than a command's own wait; a stop by a member that may not is refused, and one up the starter's chain is not", async () => {
+    hub = openHub(WAIT_MS);
     const b = hub.create({ cwd: work, leadDriver: "claude", leadModel: "sonnet" });
     const gate = join(root, "gate");
     await script({
@@ -438,8 +447,7 @@ describe("a Claude Code member's Bash is a job of the daemon", () => {
   });
 
   it("6. a hook call that is cut, or a member whose connection drops, moves the job, and a stopped run stops it: no command is left running behind a failed tool call", async () => {
-    // A long wait, so that the command is still its call's when the caller goes away.
-    hub = openHub(20_000);
+    // The long wait, so that the command is still its call's when the caller goes away.
     const b = hub.create({ cwd: work, lead: false });
     const other = hub.create({ cwd: work, lead: false });
     await script({
@@ -496,6 +504,7 @@ describe("a Claude Code member's Bash is a job of the daemon", () => {
   });
 
   it("7. a job that ends in the background wakes its starter and each member that joined and was not given the result, with a message of its own; one whose end a waiter received wakes nobody", async () => {
+    hub = openHub(WAIT_MS); // a call that joined a job waits no longer than this
     const b = hub.create({ cwd: work, lead: false });
     const quiet = hub.create({ cwd: work, lead: false });
     const gate = join(root, "gate");
@@ -665,6 +674,7 @@ describe("a Claude Code member's Bash is a job of the daemon", () => {
 
 describe("what a Claude Code member's job can do", () => {
   it("the stuck-run case: a command that never ends leaves its run free to end, stays a tracked job, and stopping it leaves no process", async () => {
+    hub = openHub(WAIT_MS);
     const b = hub.create({ cwd: work, lead: false });
     const childFile = join(root, "child.pid");
     await script({
