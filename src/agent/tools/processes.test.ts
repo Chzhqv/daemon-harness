@@ -3,8 +3,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { descendants, parsePs, parsePsEnv, parseRecord, processStartTime, processTable, RUN_TAG_VAR, recordTag, recordText, stopTree, taggedProcesses, type TableSource } from "./processes.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { descendants, groupExists, parsePs, parsePsEnv, parseRecord, processStartTime, processTable, RUN_TAG_VAR, recordTag, recordText, stopTree, taggedProcesses, treeBelow, type TableSource } from "./processes.js";
 
 const hasSetsid = spawnSync("sh", ["-c", "command -v setsid"]).status === 0;
 const hasPs = spawnSync("sh", ["-c", "command -v ps"]).status === 0;
@@ -209,10 +209,59 @@ describe.each(sources)("the process table from %s", (source) => {
     expect(processStartTime(2, source)).toBe(start);
   });
 
+  it.runIf(hasSetsid)("never signals a group it has seen empty: a leader that has exited, and a group that empties during the grace", async () => {
+    const kill = vi.spyOn(process, "kill");
+    try {
+      // A leader that has exited, with nothing left in its group: its id is not signalled at all.
+      const done = spawn("true", [], { detached: true, stdio: "ignore" });
+      await new Promise((r) => done.once("exit", r));
+      expect(await stopTree(done.pid, [], 100, source)).toEqual({ signalled: false, forced: false, remained: [] });
+      expect(kill.mock.calls.filter(([target]) => target === -(done.pid as number))).toEqual([]);
+
+      // The root's own group ends at SIGTERM while a setsid child ignores it: after the grace only
+      // the child's group gets the SIGKILL.
+      const { root, pids: [own] } = await tree(`setsid sh -c 'trap "" TERM; echo $$; while :; do sleep 0.1; done' & wait`, 1);
+      await until(() => descendants(root.pid as number, processTable(source)).length >= 1, "the tree");
+      kill.mockClear();
+      expect(await stopTree(root.pid, [], 300, source)).toEqual({ signalled: true, forced: true, remained: [] });
+      const sent = kill.mock.calls.map(([target, signal]) => `${String(signal)} ${String(target)}`);
+      expect(sent).toContain(`SIGTERM ${-(root.pid as number)}`);
+      expect(sent).toContain(`SIGKILL ${-(own as number)}`);
+      expect(sent).not.toContain(`SIGKILL ${-(root.pid as number)}`);
+    } finally {
+      kill.mockRestore();
+    }
+  });
+
   it("never signals its own group or pid 1", async () => {
     const r = await stopTree(1, [{ pid: process.pid, pgid: process.pid, start: processStartTime(process.pid, source) as string }], 100, source);
     expect(r.signalled).toBe(false);
   });
+});
+
+it.runIf(process.platform === "linux" && hasSetsid)("the tree read from the kernel's child lists is the tree read from the whole table", async () => {
+  const { root } = await tree(`sleep 30 & echo $!; setsid sleep 30 & echo $!; (sleep 30 & echo $!; wait) & wait`, 3);
+  const shape = (members: { pid: number; pgid: number; start: string }[]) => members.map((d) => `${d.pid}:${d.pgid}:${d.start}`).sort();
+  await until(() => treeBelow(root.pid as number).length >= 4, "the tree");
+  expect(shape(treeBelow(root.pid as number))).toEqual(shape(descendants(root.pid as number, processTable("proc"))));
+  expect(treeBelow(root.pid as number, "ps").length).toBe(4); // any other source reads the table
+});
+
+it.runIf(process.platform === "linux")("finds a tagged process without a table, and says whether a group has a member", async () => {
+  const tag = `t${process.pid}${Date.now().toString(16)}`;
+  const c = spawn("sleep", ["30"], { detached: true, stdio: "ignore", env: { ...process.env, [RUN_TAG_VAR]: tag } });
+  spawned.push(c);
+  const pid = c.pid as number;
+  await until(() => taggedProcesses(tag).length === 1, "the tagged process");
+  expect(taggedProcesses(tag)).toEqual([{ pid, pgid: pid, start: processStartTime(pid) }]);
+  expect(taggedProcesses(tag)).toEqual(taggedProcesses(tag, "proc", processTable("proc")));
+  expect(taggedProcesses(`${tag}0`)).toEqual([]); // the whole tag, not a prefix
+  expect(groupExists(pid)).toBe(true);
+  process.kill(-pid, "SIGKILL");
+  await new Promise((r) => c.once("exit", r));
+  expect(groupExists(pid)).toBe(false);
+  expect(groupExists(0)).toBe(false);
+  expect(groupExists(1)).toBe(false);
 });
 
 it.runIf(process.platform === "linux" && hasPs && hasSetsid)("ps and /proc agree on a tree's shape", async () => {

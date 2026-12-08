@@ -9,7 +9,7 @@
  *   inherits: one that left its tree (`setsid nohup ... &`) before anyone saw it is still found.
  */
 import { execFileSync } from "node:child_process";
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 
 export interface ProcessInfo {
   pid: number;
@@ -136,8 +136,31 @@ export function parsePsEnv(text: string, needle: string): number[] {
 }
 
 /** The live processes whose environment holds RUN_TAG_VAR=`tag` (only the user's own are readable). */
-export function taggedProcesses(tag: string, source: TableSource = DEFAULT_SOURCE, table: ProcessInfo[] = processTable(source)): TreeMember[] {
+export function taggedProcesses(tag: string, source: TableSource = DEFAULT_SOURCE, table?: ProcessInfo[]): TreeMember[] {
   const needle = `${RUN_TAG_VAR}=${tag}`;
+  if (source === "proc" && table === undefined) {
+    // No table at hand: read each environment, and the state of the few that carry the tag. This
+    // is what a job's end costs, so it must not read every process's state as a table does.
+    const out: TreeMember[] = [];
+    let names: string[];
+    try {
+      names = readdirSync("/proc");
+    } catch {
+      return out;
+    }
+    for (const name of names) {
+      if (!/^\d+$/.test(name)) continue;
+      try {
+        if (!readFileSync(`/proc/${name}/environ`, "latin1").split("\0").includes(needle)) continue;
+      } catch {
+        continue; // gone, or not ours
+      }
+      const e = procEntry(Number(name));
+      if (e !== null && !e.zombie) out.push({ pid: e.pid, pgid: e.pgid, start: e.start });
+    }
+    return out;
+  }
+  table ??= processTable(source);
   const byPid = new Map(table.filter((p) => !p.zombie).map((p) => [p.pid, p]));
   let pids: number[];
   if (source === "proc") {
@@ -186,6 +209,69 @@ export function descendants(root: number, table: ProcessInfo[] = processTable())
   return out;
 }
 
+/** Whether the kernel lists a process's children (Linux, built with CONFIG_PROC_CHILDREN). */
+const CHILD_LISTS = process.platform === "linux" && existsSync(`/proc/${process.pid}/task/${process.pid}/children`);
+
+/** The pids of `pid`'s children, from the kernel's own list: each thread's `children` file. */
+function childPids(pid: number): number[] {
+  const out: number[] = [];
+  let tids: string[];
+  try {
+    tids = readdirSync(`/proc/${pid}/task`);
+  } catch {
+    return out; // gone
+  }
+  for (const tid of tids) {
+    try {
+      for (const word of readFileSync(`/proc/${pid}/task/${tid}/children`, "latin1").split(" ")) {
+        if (/^\d+$/.test(word)) out.push(Number(word));
+      }
+    } catch {
+      // that thread has ended
+    }
+  }
+  return out;
+}
+
+/**
+ * The live processes below `root`, like `descendants`, but read from the tree itself where the
+ * kernel lists children: the cost follows the size of the tree, not of the machine. A whole table
+ * takes about 10 ms on a desktop with 450 processes, too much for a look every tenth of a second.
+ */
+export function treeBelow(root: number, source: TableSource = DEFAULT_SOURCE): TreeMember[] {
+  if (source !== "proc" || !CHILD_LISTS) return descendants(root, processTable(source));
+  const out: TreeMember[] = [];
+  const seen = new Set([root]);
+  const queue = [root];
+  while (queue.length > 0) {
+    const parent = queue.pop() as number;
+    for (const pid of childPids(parent)) {
+      if (seen.has(pid)) continue;
+      seen.add(pid);
+      const e = procEntry(pid);
+      if (e === null || e.zombie) continue; // a zombie has no children left: they were handed on
+      out.push({ pid, pgid: e.pgid, start: e.start });
+      queue.push(pid);
+    }
+  }
+  return out;
+}
+
+/**
+ * Whether process group `pgid` has a member, zombies included. One system call, no table. A group
+ * that has none is gone for good: its id is free for an unrelated group, so a caller that has seen
+ * this say false must never signal that group again.
+ */
+export function groupExists(pgid: number): boolean {
+  if (!Number.isSafeInteger(pgid) || pgid <= 1) return false;
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM"; // it is there, and not ours to signal
+  }
+}
+
 function send(target: number, signal: NodeJS.Signals): void {
   try {
     process.kill(target, signal);
@@ -209,10 +295,12 @@ export interface StopResult {
 }
 
 /**
- * Stops `root`'s process group and everything below `root`, plus the `known` processes that still
- * run with their recorded start time (ones that left the tree since) and those tagged with `tag`. SIGTERM first, SIGKILL for
- * whatever is left after `graceMs`. Read the tree while `root` is alive: once it has exited, its
- * children belong to someone else and only `known` still names them.
+ * The one stop sequence, for a job, a Claude Code run and the start-up sweep. It stops `root`'s
+ * process group and everything below `root`, plus the `known` processes that still run with their
+ * recorded start time (ones that left the tree since) and those tagged with `tag`. SIGTERM first,
+ * SIGKILL for whatever is left after `graceMs`. Read the tree while `root` is alive: once it has
+ * exited, its children belong to someone else and only `known` still names them. `root` may be a
+ * leader that has exited: its group is then signalled only if it still has a live member.
  *
  * It resolves only when what it signalled is gone (a zombie counts as gone: it runs nothing), so a
  * caller may say "nothing is left" the moment it has the answer. The kernel takes a moment to act on
@@ -248,8 +336,17 @@ export async function stopTree(
     pids.set(k.pid, k.start);
     if (now.pgid === k.pid) groups.add(k.pid); // its own group: safe to signal as a whole
   }
-  for (const g of [...groups]) if (!safe(g)) groups.delete(g);
   for (const p of [...pids.keys()]) if (!safe(p)) pids.delete(p);
+  /**
+   * A group is signalled only while the table read last shows a live member in it. One seen empty
+   * is dropped for good: its id may be an unrelated group's by the next signal.
+   */
+  const dropEmptyGroups = (): void => {
+    const peopled = new Set<number>();
+    for (const p of byPid.values()) peopled.add(p.pgid);
+    for (const g of [...groups]) if (!safe(g) || !peopled.has(g)) groups.delete(g);
+  };
+  dropEmptyGroups();
   if (groups.size === 0 && pids.size === 0) return { signalled: false, forced: false, remained: [] };
 
   /** What is still running of what was signalled, in the table read last. */
@@ -272,6 +369,7 @@ export async function stopTree(
     if (Date.now() >= deadline) break;
     await sleep(Math.max(1, Math.min(POLL_MS, deadline - Date.now())));
   }
+  dropEmptyGroups();
   for (const g of groups) send(-g, "SIGKILL");
   for (const [pid, start] of pids) if (byPid.get(pid)?.start === start) send(pid, "SIGKILL");
   // A SIGKILL cannot be refused by the process, but it is not dead the moment kill() returns.
