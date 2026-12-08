@@ -289,6 +289,19 @@ export class BoardFold {
     return this.wasParticipant(threadId, handle, this.head);
   }
 
+  /** The post at `seq`; undefined when that event is not a post. */
+  postAt(seq: BoardSeq): PostView | undefined {
+    let lo = 0;
+    let hi = this.posts.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (this.posts[mid]!.seq < seq) lo = mid + 1;
+      else hi = mid;
+    }
+    const p = this.posts[lo];
+    return p !== undefined && p.seq === seq ? p : undefined;
+  }
+
   activeMembers(): FoldMember[] {
     return [...this.members.values()].filter((m) => m.retired === null);
   }
@@ -340,10 +353,16 @@ export function deliverable(handle: Handle, env: BoardEnvelope, fold: BoardFold)
     return { kind: "notified", seq: env.seq, from: SYSTEM, thread: GENERAL_THREAD, job: event.job };
   }
   if (event.type !== "posted") return null;
-  if (event.author === handle) return null;
-  const direct = event.wake.includes(handle);
-  const broadcast = handle !== HUMAN && event.wake.includes(ALL) && fold.wasParticipant(event.thread, handle, env.seq);
-  return direct || broadcast ? { kind: "notified", seq: env.seq, from: event.author, thread: event.thread } : null;
+  return postWakes(fold, handle, { ...event, seq: env.seq }) ? { kind: "notified", seq: env.seq, from: event.author, thread: event.thread } : null;
+}
+
+/**
+ * True when the post wakes `handle`: it names `handle` in its `wake` list, or names `all` and
+ * `handle` (not the human) was in its thread when it was posted. A post never wakes its author.
+ */
+export function postWakes(fold: BoardFold, handle: Handle, post: { seq: BoardSeq; author: Handle; thread: number; wake: readonly Handle[] }): boolean {
+  if (post.author === handle) return false;
+  return post.wake.includes(handle) || (handle !== HUMAN && post.wake.includes(ALL) && fold.wasParticipant(post.thread, handle, post.seq));
 }
 
 /**

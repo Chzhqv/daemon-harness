@@ -62,7 +62,7 @@ import {
 import { BoardError } from "./errors.js";
 import { BoardFold, deliverable, heldBy, immediate, type Deliverable, type FoldMember, type FoldThread, type FoldWait } from "./fold.js";
 import { boardLedger, type LedgerJob } from "./ledger.js";
-import { boardToolSchemas, CLAUDE_SHELL_TOOLS, JOB_END_KIND, memberIdentity, memberPrompt, memberTools, renderJobEnd, renderPost, type SpawnOffer } from "./member.js";
+import { boardToolSchemas, CLAUDE_SHELL_TOOLS, fitWakePosts, JOB_END_KIND, memberIdentity, memberPrompt, memberTools, renderJobEnd, WAKE_BUDGET, WAKE_POSTS_FLOOR, wakeTier, type SpawnOffer, type WakeTier } from "./member.js";
 import { claudeBriefing, ENV_MEMBER_SOCKET, ENV_MEMBER_TOKEN, ENV_STRICT_TOOLS, memberBaseEnv, writeMemberPlugin } from "./drivers/claude-plugin.js";
 import { boardSql, type SqlOutcome } from "./sql.js";
 import { cleanupWorktree, createWorktree, worktreeOf, WorktreeError, type WorktreeInfo } from "./worktree.js";
@@ -143,9 +143,6 @@ export const WAKE_GUARD_STREAK = 10;
 export const AGENT_WAKE_DELAY_MS = 2_000;
 /** And never longer than this after the first of them, however many keep coming. */
 export const AGENT_WAKE_DELAY_MAX_MS = 8_000;
-/** Most posts rendered into one wake prompt; older ones are summarised by count. */
-const WAKE_POSTS_MAX = 50;
-
 /** One named section of what a run is given, and its size in bytes. */
 type WakeSection = { name: string; bytes: number };
 /** One named part of the wake prompt, and its text. */
@@ -1283,7 +1280,8 @@ export class BoardRuntime {
         this.#store.appendTrace(this.id, handle, { type: "context", kind: JOB_END_KIND, text: end.text });
         sections.push({ name: `job j${end.job}`, bytes: byteSize(end.text) });
       }
-      const wake = this.#wakeText(m, from, to, resumed);
+      // They count against the wake's budget before its posts do.
+      const wake = this.#wakeText(m, from, to, resumed, sections.reduce((n, x) => n + x.bytes, 0));
       this.#store.appendTrace(this.id, handle, { type: "context", kind: "wake", text: wake.text });
       // What the wake held, section by section, so a board's wake bytes add up without a model.
       this.#store.appendTrace(this.id, handle, wakeSections(run, "start", [...sections, ...wake.sections], wake.posts));
@@ -1472,25 +1470,23 @@ export class BoardRuntime {
 
   /**
    * The wake prompt of a run over (from, to], in sections: the note of an interrupted run, the end
-   * of a wait, the posts, and the files a human attached with `@`.
+   * of a wait, the posts, and the files a human attached with `@`. `fixed` is the size of what the
+   * run is given besides this text (the ends of its jobs): it counts against the budget.
    */
-  #wakeText(m: FoldMember, from: BoardSeq, to: BoardSeq, resumed: boolean): WakeText {
-    const parts: WakePart[] = [];
+  #wakeText(m: FoldMember, from: BoardSeq, to: BoardSeq, resumed: boolean, fixed: number): WakeText {
+    const notes: WakePart[] = [];
     if (resumed) {
-      parts.push({
+      notes.push({
         name: "interrupted",
         text: "Your previous run was interrupted (the daemon stopped or crashed). Calls it was running lost their results. Check the current state before redoing work. The posts below are delivered again.",
       });
     }
     // The end of a wait comes first: it says why this run started.
-    const notes = this.#waitNotes(m, from, to);
-    if (notes.length > 0) parts.push({ name: "wait", text: notes.join("\n") });
-    const posts = this.#postLines(m, from, to);
+    const wait = this.#waitNotes(m, from, to);
+    if (wait.length > 0) notes.push({ name: "wait", text: wait.join("\n") });
     // A run started by a job's end alone has no post to read.
-    const header = posts.lines.length > 0 ? `New posts on ${formatBoardId(this.id)} since you last ran:` : `No new posts on ${formatBoardId(this.id)} since you last ran.`;
-    parts.push({ name: "posts", text: [header, ...posts.lines].join("\n") });
-    if (posts.files !== "") parts.push({ name: "files", text: posts.files });
-    return { ...joinParts(parts), posts: posts.counts };
+    const b = formatBoardId(this.id);
+    return this.#givePosts(m, from, to, notes, { some: `New posts on ${b} since you last ran:`, none: `No new posts on ${b} since you last ran.` }, fixed);
   }
 
   /** What `m` is told of the end of its waits in (from, to]: that all it waited for stopped, or that the time limit passed first. */
@@ -1511,18 +1507,36 @@ export class BoardRuntime {
     return out;
   }
 
-  /** The posts in (from, to] that `m` should read, rendered, plus the files a human attached with `@`. */
-  #postLines(m: FoldMember, from: BoardSeq, to: BoardSeq): { lines: string[]; files: string; counts: WakePostCounts } {
+  /**
+   * `notes`, then the posts in (from, to] as `m` is given them (`wakeTier`: with their body, as a
+   * headline, or not at all) under `headers.some`, then the files a human attached with `@` to the
+   * posts given whole. With no post to give, the posts part is `headers.none`, or left out when that
+   * is null. The posts get the budget that the rest leaves (`fixed`: the size of the other messages
+   * of this delivery, then these notes and files), never less than the floor; when they do not fit,
+   * `fitWakePosts` says which become headlines and which are only counted.
+   */
+  #givePosts(m: FoldMember, from: BoardSeq, to: BoardSeq, notes: readonly WakePart[], headers: { some: string; none: string | null }, fixed: number): WakeText {
     const others = this.fold.posts.filter((p) => p.seq > from && p.seq <= to && p.author !== m.handle);
-    const visible = others.filter((p) => p.wake.includes(m.handle) || this.fold.wasParticipant(p.thread, m.handle, p.seq));
-    const shown = visible.slice(Math.max(0, visible.length - WAKE_POSTS_MAX));
-    const lines: string[] = [];
-    if (shown.length < visible.length) lines.push(`(${visible.length - shown.length} older posts left out; use board_read to see them)`);
-    for (const p of shown) lines.push("", renderPost(p, this.fold));
-    // A human's `@path` brings the file's text along, read now and kept in the trace.
-    const files = refsText(shown.filter((p) => p.author === HUMAN).map((p) => p.body), this.place(m));
-    const counts = { bodies: shown.length, headlines: 0, noted: visible.length - shown.length, other_threads: others.length - visible.length };
-    return { lines, files, counts };
+    const picked: { post: PostView; tier: WakeTier }[] = [];
+    for (const post of others) {
+      const tier = wakeTier(this.fold, m.handle, post);
+      if (tier !== null) picked.push({ post, tier });
+    }
+    const counts = { bodies: 0, headlines: 0, noted: 0, other_threads: others.length - picked.length };
+    const header = picked.length > 0 ? headers.some : headers.none;
+    if (header === null) return { ...joinParts(notes), posts: counts };
+    // A human's `@path` brings the file's text along, read now and kept in the trace: for the posts
+    // given whole by rule, whether or not they become headlines to fit.
+    const whole = picked.filter((x) => x.tier === "body" && x.post.author === HUMAN).map((x) => x.post.body);
+    const files = whole.length > 0 ? refsText(whole, this.place(m)) : "";
+    const after: WakePart[] = files !== "" ? [{ name: "files", text: files }] : [];
+    const rest = [...notes, ...after];
+    const restBytes = fixed + rest.reduce((n, x) => n + byteSize(x.text), 0) + rest.length * byteSize(PART_GAP);
+    const fit = fitWakePosts(this.fold, header, picked, Math.max(WAKE_BUDGET - restBytes, WAKE_POSTS_FLOOR));
+    return {
+      ...joinParts([...notes, { name: "posts", text: fit.text }, ...after]),
+      posts: { ...counts, bodies: fit.bodies, headlines: fit.headlines, noted: fit.noted },
+    };
   }
 
   /**
@@ -1538,19 +1552,17 @@ export class BoardRuntime {
     const ends = this.#jobEnds(m, from, to);
     const texts = ends.map((e) => e.text);
     const sections: WakeSection[] = ends.map((e) => ({ name: `job j${e.job}`, bytes: byteSize(e.text) }));
-    const parts: WakePart[] = [];
-    const notes = this.#waitNotes(m, from, to);
-    if (notes.length > 0) parts.push({ name: "wait", text: notes.join("\n") });
-    const posts = this.#postLines(m, from, to);
-    if (posts.lines.length > 0) parts.push({ name: "posts", text: [`New posts arrived on ${formatBoardId(this.id)} while you were working:`, ...posts.lines].join("\n") });
-    if (posts.lines.length > 0 && posts.files !== "") parts.push({ name: "files", text: posts.files });
-    if (parts.length > 0) {
-      const said = joinParts(parts);
+    const wait = this.#waitNotes(m, from, to);
+    const notes: WakePart[] = wait.length > 0 ? [{ name: "wait", text: wait.join("\n") }] : [];
+    // The posts are given as at the start of a run, by the same rules and under the same budget.
+    const header = `New posts arrived on ${formatBoardId(this.id)} while you were working:`;
+    const said = this.#givePosts(m, from, to, notes, { some: header, none: null }, sections.reduce((n, x) => n + x.bytes, 0));
+    if (said.text !== "") {
       texts.push(said.text);
       sections.push(...said.sections);
     }
     for (const text of texts) this.#store.appendTrace(this.id, m.handle, { type: "inbox", run: working.run, from_board_seq: from, to_board_seq: to, text });
-    if (texts.length > 0) this.#store.appendTrace(this.id, m.handle, wakeSections(working.run, "inbox", sections, posts.counts));
+    if (texts.length > 0) this.#store.appendTrace(this.id, m.handle, wakeSections(working.run, "inbox", sections, said.posts));
     working.to = to;
     // The run goes on only for something it was given to read.
     return texts.length > 0;

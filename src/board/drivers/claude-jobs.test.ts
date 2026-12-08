@@ -533,8 +533,9 @@ describe("a Claude Code member's Bash is a job of the daemon", () => {
     const last20 = Array.from({ length: 20 }, (_, i) => String(i + 11)).join("\n");
     const message = (whose: string, then: string): RegExp =>
       new RegExp(`^Job j1 has ended: \`${escape(command)}\`, ${whose}\\.\\n${first("4")}\\[its last lines, at most 20; all of its output is in ${escape(end.log!)}\\]\\n${last20}\\n\\n${then}`);
-    // The starter also reads the post that woke the other, which came after its last run; the other has nothing new.
-    expect(runs("w1")[1]!.input).toMatch(message("which you started", `New posts on b${b.id} since you last ran:\\n\\n#general · post \\d+ · @human -> wakes @w2\\ngo$`));
+    // The starter also reads the post that woke the other, which came after its last run, as one
+    // line: it is of a thread the starter is in, and not for it. The other has nothing new.
+    expect(runs("w1")[1]!.input).toMatch(message("which you started", `New posts on b${b.id} since you last ran:\\n\\n#general · post \\d+ · @human: go \\(2 B\\)$`));
     expect(runs("w2")[1]!.input).toMatch(message("which @w1 started and you joined", `No new posts on b${b.id} since you last ran\\.$`));
     // In the trace it is a message of its own, before the wake prompt.
     const kinds = store.traceEnvelopes(b.id, "w1").flatMap((t) => (t.event.type === "context" ? [t.event.kind] : []));

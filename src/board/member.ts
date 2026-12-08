@@ -19,15 +19,98 @@ import type { BoardRuntime, JobReport } from "./board.js";
 import { BoardError } from "./errors.js";
 import { SQL_MAX_ROWS, SQL_VIEWS } from "./sql.js";
 import { DESKTOP_SCHEMAS, isDesktopTool } from "../desktop/desktop.js";
-import type { BoardFold } from "./fold.js";
+import { postWakes, type BoardFold } from "./fold.js";
+
+/** Where a post is and who wrote it: the start of its first line, whole or as a headline. */
+function postHead(p: PostView, fold: BoardFold): string {
+  const slug = fold.threads.get(p.thread)?.slug ?? `t${p.thread}`;
+  const kind = p.kind === "chat" ? "" : ` (${p.kind})`;
+  return `#${slug} · post ${p.seq} · @${p.author}${kind}`;
+}
 
 /** One post as a member reads it. */
 export function renderPost(p: PostView, fold: BoardFold): string {
-  const slug = fold.threads.get(p.thread)?.slug ?? `t${p.thread}`;
-  const kind = p.kind === "chat" ? "" : ` (${p.kind})`;
   const wake = p.wake.length > 0 ? ` -> wakes ${p.wake.map((h) => `@${h}`).join(" ")}` : "";
   const reply = p.reply_to !== null ? ` (reply to #${p.reply_to})` : "";
-  return `#${slug} · post ${p.seq} · @${p.author}${kind}${reply}${wake}\n${p.body}`;
+  return `${postHead(p, fold)}${reply}${wake}\n${p.body}`;
+}
+
+/** The most bytes one wake gives a member: its posts and everything else it is told at the start of a run. */
+export const WAKE_BUDGET = 12 * 1024;
+/** The least the posts of a wake are given, however much the rest takes. */
+export const WAKE_POSTS_FLOOR = 2 * 1024;
+/** The most characters of a post's first line that its headline holds. */
+const HEADLINE_CHARS = 140;
+/** Between two posts of a wake, and before its closing note. */
+const POST_GAP = "\n\n";
+
+/** How a post since the cursor is given to a member: with its body, or as a one-line headline. */
+export type WakeTier = "body" | "headline";
+
+/**
+ * How `p` is given to `me` in a wake. With its body when it wakes `me` or replies to a post of
+ * `me`'s; as a headline when it is another post of a thread `me` is in; not at all (null) when `me`
+ * wrote it or is not in its thread (board_read reaches it).
+ */
+export function wakeTier(fold: BoardFold, me: Handle, p: PostView): WakeTier | null {
+  if (p.author === me) return null;
+  if (postWakes(fold, me, p)) return "body";
+  if (p.reply_to !== null && fold.postAt(p.reply_to)?.author === me) return "body";
+  return fold.wasParticipant(p.thread, me, p.seq) ? "headline" : null;
+}
+
+/** A post as one line: where it is, who wrote it, its first line (at most 140 characters) and the size of its body. */
+export function renderHeadline(p: PostView, fold: BoardFold): string {
+  const first = p.body.split("\n").find((l) => l.trim() !== "")?.trim() ?? "";
+  const chars = Array.from(first);
+  const line = chars.length > HEADLINE_CHARS ? `${chars.slice(0, HEADLINE_CHARS).join("")}…` : first;
+  return `${postHead(p, fold)}: ${line} (${Buffer.byteLength(p.body)} B)`;
+}
+
+/** The note that ends a wake whose `n` oldest posts did not fit. */
+export function closingNote(n: number): string {
+  return n === 1
+    ? "(1 older post of this wake is not shown; read it with board_read)"
+    : `(${n} older posts of this wake are not shown; read them with board_read)`;
+}
+
+/** The posts part of a wake: its text and how its posts were given. */
+export interface FittedPosts {
+  text: string;
+  bodies: number;
+  headlines: number;
+  /** The oldest posts that did not fit, counted in the closing note. */
+  noted: number;
+}
+
+/**
+ * The posts of a wake under `budget` bytes: `header`, then each post, oldest first, with a blank
+ * line before each. When they do not fit, the oldest bodies become headlines first, and the newest
+ * keep theirs. When the headlines still do not fit, the oldest are left out, and a closing note says
+ * how many and names board_read. Nothing is left out without that note.
+ */
+export function fitWakePosts(fold: BoardFold, header: string, picked: readonly { post: PostView; tier: WakeTier }[], budget: number): FittedPosts {
+  const bytes = (text: string): number => Buffer.byteLength(text);
+  const gap = bytes(POST_GAP);
+  const items = picked.map((x) => ({ post: x.post, tier: x.tier, text: x.tier === "body" ? renderPost(x.post, fold) : renderHeadline(x.post, fold) }));
+  let size = bytes(header) + items.reduce((n, i) => n + gap + bytes(i.text), 0);
+  for (const i of items) {
+    if (size <= budget) break;
+    if (i.tier !== "body") continue;
+    const line = renderHeadline(i.post, fold);
+    size += bytes(line) - bytes(i.text);
+    i.tier = "headline";
+    i.text = line;
+  }
+  let noted = 0;
+  const withNote = (): number => size + (noted > 0 ? gap + bytes(closingNote(noted)) : 0);
+  while (items.length > 0 && withNote() > budget) {
+    size -= gap + bytes(items.shift()!.text);
+    noted += 1;
+  }
+  const bodies = items.filter((i) => i.tier === "body").length;
+  const text = [header, ...items.map((i) => i.text), ...(noted > 0 ? [closingNote(noted)] : [])].join(POST_GAP);
+  return { text, bodies, headlines: items.length - bodies, noted };
 }
 
 /** The kind of the trace's `context` row that tells a member of a job's end: a message of its own. */
@@ -114,6 +197,7 @@ export function memberPrompt(fold: BoardFold, handle: Handle, canSpawn = true, d
     "How the board works:",
     "- #main is the private room of the human and the lead. #general is the shared room every member is in.",
     "- You are woken when a post wakes you. The new posts arrive as a message. Each run ends when you reply without calling a tool.",
+    "- In that message a post that wakes you or replies to one of yours is whole. Other new posts of your threads are one line each: board_read shows them whole.",
     lead ? "- Never sleep or poll: replies, finished jobs and the end of a wait wake you." : "- Never sleep or poll: replies and finished jobs wake you.",
     "- Nothing you write reaches the board unless you call board_post. Your final reply text stays private, so post what others need to see.",
     '- A post wakes exactly the handles in its `wake` list; [] wakes nobody. Writing @name in the body only mentions; it never wakes. Waking someone in a thread adds them to it.',
