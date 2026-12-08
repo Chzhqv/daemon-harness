@@ -479,6 +479,43 @@ describe("a member's shell tool on a board", () => {
     ]);
   });
 
+  it("F. a text for a member names a job's log only while the file is there: after an archive and a restore, the end of the job the archive stopped is sent without it, and so is a job_wait for that job", async () => {
+    const { hub, store } = fakeHub(200);
+    const tool = (id: string, name: string, args: unknown): { id: string; name: string; arguments: unknown } => ({ id, name, arguments: args });
+    const command = "echo working; sleep 300";
+    fake.enqueueFor("You are @lead", { toolCalls: [call("long", { command })] }, { text: "it is still building" });
+    const b = hub.create({ cwd: work, text: "build it" });
+    await until(() => settled(store, b.id, "lead") && b.working === 0, "the run to settle");
+    const log = join(paths.jobsDir, `b${b.id}`, "j1.log");
+    // While the job runs its file is there, and the result names it.
+    expect(existsSync(log)).toBe(true);
+    expect(results(store, b.id, "lead")[0]!.text).toContain(`Its output is written to ${log}. When it ends you are sent a message`);
+
+    // The archive stops the job and then removes the board's logs: the end still names the file.
+    await b.archive("human");
+    expect(jobEvents(store, b.id).at(-1)).toMatchObject({ type: "job_ended", job: 1, ended: "stopped", stopped_by: "human", owed: ["lead"], tail: "working\n", log });
+    expect(existsSync(log)).toBe(false);
+    expect(b.working).toBe(0); // an archived board starts no run for it
+
+    // Restored, the lead is sent the end: its last lines, and no file that is gone.
+    fake.enqueueFor("You are @lead", { toolCalls: [tool("ask", "job_wait", { jobs: ["j1"] })] }, { text: "noted" });
+    b.restore("human");
+    await until(() => store.traceEnvelopes(b.id, "lead").filter((t) => t.event.type === "run_settled").length === 2 && b.working === 0, "the run the end starts");
+    const ms = (jobEvents(store, b.id).find((e) => e.type === "job_ended") as { ms: number }).ms;
+    const first = `exit none (stopped by @human: the board was archived), ${(ms / 1000).toFixed(1)}s, cwd ${work}\n`;
+    expect(store.traceEnvelopes(b.id, "lead").flatMap((t) => (t.event.type === "context" && t.event.kind === "job_end" ? [t.event.text] : []))).toEqual([
+      `Job j1 has ended: \`${command}\`, which you started.\n${first}[its last lines, at most 20]\nworking`,
+    ]);
+    // Asked for by its id, it is reported from its event the same way. It was stopped, so the call reads as failed.
+    expect(results(store, b.id, "lead")[1]).toEqual({ call_id: "ask", is_error: true, text: `job j1 (\`${command}\`, started by @lead):\n${first}[its last lines, at most 20]\nworking\n` });
+    // That it asked is on record, so the end is not sent to it again.
+    expect(jobEvents(store, b.id).at(-1)).toMatchObject({ type: "job_delivered", job: 1, member: "lead" });
+    // Nothing the member was given after the archive names the file.
+    const after = store.traceEnvelopes(b.id, "lead").map((t) => t.event);
+    const given = after.slice(after.findLastIndex((e) => e.type === "run_started")).map((e) => JSON.stringify(e));
+    expect(given.filter((text) => text.includes("j1.log"))).toEqual([]);
+  });
+
   it("8. a daemon-driver member's commands have its own temp folder as TMPDIR, and its environment text names the folder", async () => {
     const { hub, store } = fakeHub();
     fake.enqueueFor("You are @lead", { toolCalls: [call("tmp", { command: 'echo "$TMPDIR"; mktemp' })] }, { text: "done" });

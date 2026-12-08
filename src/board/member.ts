@@ -13,7 +13,7 @@ import { capResult } from "../agent/tools/common.js";
 import { runTool, SHELL_TIMEOUT_DOC, shellDoc, TOOL_SCHEMAS, type ToolOutcome } from "../agent/tools/registry.js";
 import { exitText, firstLine, type ShellContext } from "../agent/tools/shell.js";
 import { FOREGROUND_WAIT_MS, OUTPUT_BYTES } from "../jobs/jobs.js";
-import { END_LINES } from "../jobs/log.js";
+import { END_LINES, logIfThere } from "../jobs/log.js";
 import { formatBoardId, isMemberHandle, type Handle, type JobEndedEvent, type PostView } from "../proto/board.js";
 import type { BoardRuntime, JobReport } from "./board.js";
 import { BoardError } from "./errors.js";
@@ -40,10 +40,14 @@ function endLine(e: JobEndedEvent): string {
   return firstLine(exitText({ ended: e.ended, exitCode: e.exit_code, signal: e.signal, stoppedBy: e.stopped_by, reason: e.reason }), e.ms, e.cwd);
 }
 
-/** What is known of a job's output from its event alone: its last lines, and where all of it is. */
+/**
+ * What is known of a job's output from its event alone: its last lines, and where all of it is,
+ * when that file is still there.
+ */
 function endTail(e: JobEndedEvent): string {
   const left = e.remained.length > 0 ? `[pid ${e.remained.join(", ")} of this command could not be stopped and may still be running]\n` : "";
-  const where = e.log !== null ? `; all of its output is in ${e.log}` : "";
+  const log = logIfThere(e.log);
+  const where = log !== null ? `; all of its output is in ${log}` : "";
   return `${left}[its last lines, at most ${END_LINES}${where}]\n${e.tail.length > 0 ? e.tail : "(no output)\n"}`;
 }
 
@@ -64,7 +68,8 @@ function renderJobReport(r: JobReport, budget: number): string {
     const so = r.job.excerpt(budget).text;
     const head = `job j${r.id} (\`${cut(r.job.command, 200)}\`, started by @${r.job.owner}):\n${firstLine("none (still running)", r.ms, r.job.cwd)}`;
     const state = r.job.stopping ? "it is being stopped" : "it is still running";
-    return `${head}[${state}; its output so far follows, and all of it is written to ${r.job.logPath}]\n${so.length > 0 ? so : "(no output yet)\n"}`;
+    const log = logIfThere(r.job.logPath);
+    return `${head}[${state}; its output so far follows${log !== null ? `, and all of it is written to ${log}` : ""}]\n${so.length > 0 ? so : "(no output yet)\n"}`;
   }
   const e = r.event;
   const head = `job j${r.id} (\`${cut(e.command, 200)}\`, started by @${e.owner}):\n${endLine(e)}`;

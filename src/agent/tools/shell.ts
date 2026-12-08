@@ -6,6 +6,7 @@
  */
 import { z } from "zod";
 import { JobError, OUTPUT_BYTES, type Job, type JobEnded, type JobScope } from "../../jobs/jobs.js";
+import { logIfThere } from "../../jobs/log.js";
 import type { JobEnd } from "../../proto/board.js";
 import { capResult, resolvePath, ToolError, type ToolContext } from "./common.js";
 
@@ -147,7 +148,8 @@ async function runShell(ctx: ShellContext, call: ShellCall): Promise<ShellOutcom
   const note = joined ? joinedNote(ctx, job, how) : "";
   const limit = job.timeoutMs === null ? "it has no time limit" : `it is stopped when it has run ${job.timeoutMs} ms`;
   // What a member does about a job that runs on: nothing (its end comes as a message), wait, or stop it.
-  const then = `Its output is written to ${job.logPath}. When it ends you are sent a message, which starts a run if you are in none: so do not poll it. To wait for it inside this run: ${how.wait}. To stop it: ${how.stop}.`;
+  const log = logIfThere(job.logPath);
+  const then = `${log !== null ? `Its output is written to ${log}. ` : ""}When it ends you are sent a message, which starts a run if you are in none: so do not poll it. To wait for it inside this run: ${how.wait}. To stop it: ${how.stop}.`;
   const running = (ms: number, where: string): ShellOutcome => {
     const so = job.excerpt(OUTPUT_BYTES).text;
     return { text: capResult(firstLine("none (still running)", ms, job.cwd) + note + `[${where}, and ${limit}. ${then}]\n` + (so.length > 0 ? so : "(no output yet)")), isError: false };

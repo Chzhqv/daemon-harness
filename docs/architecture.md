@@ -354,7 +354,10 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     member the job concerns, the one that started it and each that joined, was waiting then and
     was given all of the output; with anyone else still to be told, it is kept. Archiving a
     board removes all of its job logs (`Jobs.removeLogs`): the last lines of each are in its
-    `job_ended`, which may still name a file that is gone.
+    `job_ended`, which may still name a file that is gone, and a restore does not bring the
+    files back. So a text for a member (a job's end, a `job_wait` or stop result, the line of a
+    job that runs on) names a log only while the file is there (`logIfThere`): after a restore
+    a member is sent the end of a job the archive stopped with its last lines and no file.
   - **The `shell` result** starts with `exit <code>, <time>, cwd <folder>`. Without a code:
     `exit none (killed by SIGKILL)`, `exit none (timed out: ...)`, `exit none (stopped by @x: ...)`,
     `exit none (still running)`. Status comes from the exit code: anything but exit 0 is a failed
@@ -876,3 +879,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-07 | A job's end is a message: `job_ended` names the members it is owed to (its starter and those that joined, less those a wait had given it), each is sent it in a message of its own with exit code, time, folder, last 20 lines and log file, at its next wake or inside its run, and after a restart a member is told which of its jobs died. `job_wait` (both drivers) waits for jobs by id, for any or all, at most 25 s; `job_stop` (daemon driver) stops one, for its starter, a member up the starter's owner chain, or the human; `job_delivered` records an end given by asking. Each member has a temp folder of its own, `TMPDIR` of its commands and named in its environment text. The member API has a shell route that runs a Claude Code member's Bash arguments as a job |
 | 2026-12-07 | The ledger takes a shell command's time from its job, so "ran over 60 s" counts a command that went on in the background and each slow command of a Code Mode script. A baseline prints the share of shell commands that start with `cd` and the board's job counts: started, moved to the background, `job_joined` events, calls that joined, ends sent as a message |
 | 2026-12-07 | A Claude Code member's Bash runs on the job engine: the member plugin answers every Bash call from the daemon (`tool.run`), with Bash's own arguments and the engine's result, and TaskStop with a job id (`tool.call`); no command of a member reaches Claude Code's own shell, and no result holds a task id of Claude Code's. The plugin's requests have a 35 s limit of their own, and a cut or dropped request moves the job to the background. The briefing describes Bash and TaskStop from the tool catalog, and the line that said a run's leftovers are stopped is gone. `GetTask` is off the strict list. The escape probes run for a member's Bash too: H2, S1 and S1b are closed there; a child that left the command without its tag, and tmux, are not |
+| 2026-12-07 | A text for a member names a job's log only while the file exists: after an archive, which removes a board's logs, and a restore, the end of a job is sent with its last lines and no file that is gone |

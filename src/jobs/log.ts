@@ -6,7 +6,7 @@
  * the cut, the newest bytes are kept in memory, and the end of the output is added when the command
  * ends: the start and the end of a long output are what one reads.
  */
-import { closeSync, fstatSync, mkdirSync, openSync, readSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readSync, writeSync } from "node:fs";
 import { dirname } from "node:path";
 
 /** The most a job's log file may hold. */
@@ -187,6 +187,15 @@ export function readExcerpt(path: string, budget: number): LogExcerpt {
   } finally {
     closeSync(fd);
   }
+}
+
+/**
+ * A job's log file as a text for a member may name it: the path while the file is there, else
+ * null. A `job_ended` keeps the path it was written with, and the file can go after it: a board's
+ * logs are removed when it is archived, and are not brought back by a restore.
+ */
+export function logIfThere(path: string | null): string | null {
+  return path !== null && existsSync(path) ? path : null;
 }
 
 /** The last lines of a log: at most `lines`, and at most `bytes`. Empty when it cannot be read. */
