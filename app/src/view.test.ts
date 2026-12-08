@@ -9,6 +9,9 @@ describe("traceLines", () => {
     expect(traceLines({ type: "run_settled", run: 2, reason: "done" })[0]).toMatchObject({ kind: "run", text: "Run 2 finished" });
     expect(traceLines({ type: "run_settled", run: 2, reason: "error", error: "boom" })[0]).toMatchObject({ kind: "error", text: "Run 2 error: boom" });
     expect(traceLines({ type: "run_settled", run: 4, reason: "error", error: "You've hit your limit", held_through: 30 })[0]).toMatchObject({ kind: "error", text: "Run 4 stopped at a usage limit; on hold until someone wakes it", full: "You've hit your limit" });
+    expect(traceLines({ type: "claude_compacted", run: 5, trigger: "auto", tokens_before: 167000 })).toEqual([
+      { kind: "note", text: "Claude Code compacted its session (~167000 tokens); its next run is given everything again", run: 5 },
+    ]);
   });
 
   it("shows tool calls by name, results, and keeps the whole text for a click", () => {

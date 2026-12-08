@@ -2,7 +2,8 @@
  * A Claude Code session that does not hold what the member was told is given all of it again:
  * `[you]`, every standing context of the project (environment, instructions, skills, memory), the
  * board's threads and its members. A session is in that state when it is new, also after a run that
- * recorded the sections but never got as far as Claude Code's first line.
+ * recorded the sections but never got as far as Claude Code's first line, and when Claude Code has
+ * compacted it.
  *
  * The fake `claude` (test/helpers/fake-claude.mjs) logs each run's arguments and first message: a
  * test reads there what each session was given. The project has every kind of standing context.
@@ -13,6 +14,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { STANDING_KINDS } from "../../agent/project.js";
+import { renderTraceEvent } from "../../cli/board.js";
 import type { ClaudeDriverConfig, ResolvedModel } from "../../config.js";
 import { openMemberApi, type MemberApi } from "../../daemon/member-api.js";
 import { MemberTokens } from "../../daemon/tokens.js";
@@ -104,6 +107,8 @@ function ofRun(b: BoardRuntime, n: number, handle = "w1"): TraceEvent[] {
   const next = all.findIndex((e, i) => i > at && e.type === "run_started");
   return all.slice(at, next < 0 ? undefined : next);
 }
+/** True for the record of a compaction by Claude Code (compared by its name, so this file also runs against older sources). */
+const isCompaction = (e: TraceEvent): boolean => (e.type as string) === "claude_compacted";
 /** The kinds of run `n`'s context rows, in order. */
 const rowsOf = (b: BoardRuntime, n: number): string[] => ofRun(b, n).flatMap((e) => (e.type === "context" ? [e.kind] : []));
 
@@ -214,5 +219,90 @@ describe("J. a run that recorded the sections and started no session is followed
     const two = runs()[1]!;
     expectEverythingAgain(now, two);
     expect(two.input).toContain("first task"); // the posts of the run that was cut off, given again
+  });
+});
+
+describe("K. a session Claude Code compacted", () => {
+  const compaction = { compact: { trigger: "auto", pre_tokens: 167_000 } };
+  /** The session run 1 started, as the trace names it. */
+  const sessionOf = (b: BoardRuntime): string | undefined => trace(b).flatMap((e) => (e.type === "context" && e.kind === "claude_session" ? [e.text] : []))[0];
+
+  it("is given [you] and every section at the next run, which resumes it, and only what changed at the run after", async () => {
+    await script({ w1: [[{ text: "working" }, compaction, { text: "one" }], [{ text: "two" }], [{ text: "three" }]] });
+    const b = board();
+    for (const [n, task] of ["first task", "second task", "third task"].entries()) {
+      wake(b, task);
+      await until(() => settles(b).length === n + 1, `run ${n + 1}`);
+    }
+    expect(settles(b)).toEqual(["done", "done", "done"]);
+    const [one, two, three] = runs();
+    expect(heads(one!.input)).toEqual(EVERY);
+    // The next run resumes the same session and tells it everything again, once.
+    expect(resumedSession(two!)).toBe(sessionOf(b));
+    expect(heads(two!.input)).toEqual(EVERY);
+    expect(two!.input).toContain("second task");
+    expect(resumedSession(three!)).toBe(sessionOf(b));
+    expect(heads(three!.input)).toEqual([]);
+    expect(three!.input).toContain("third task");
+    // The trace: the compaction in run 1, after the message before it; run 2's own rows of what it gave.
+    const row = ofRun(b, 1).find(isCompaction);
+    expect(row).toEqual({ type: "claude_compacted", run: 1, trigger: "auto", tokens_before: 167_000 });
+    expect(ofRun(b, 1).map((e) => e.type).slice(-4)).toEqual(["assistant_message", "claude_compacted", "assistant_message", "run_settled"]);
+    expect(rowsOf(b, 2)).toEqual(["environment", "instructions", "skills", "memory", "threads", "roster", "wake"]);
+    expect(rowsOf(b, 3)).toEqual(["wake"]);
+    expect(renderTraceEvent({ event: row })).toBe("  == Claude Code compacted its session (auto, ~167000 tokens before); the next run is given everything again");
+  });
+
+  it("the same when the daemon is killed between the frame and the next run", async () => {
+    await script({ w1: [[{ text: "working" }, compaction, { sleep: 60_000 }, { text: "never said" }], [{ text: "two" }], [{ text: "three" }]] });
+    const b = board();
+    wake(b, "first task");
+    await until(() => trace(b).some(isCompaction), "the compaction");
+    restart();
+    expect(hub.loadAll()).toMatchObject({ boards: 1, interrupted: 1 });
+    hub.startAll();
+    const now = hub.get(b.id);
+    await until(() => settles(now).length === 2, "the run that picks it up");
+    wake(now, "third task");
+    await until(() => settles(now).length === 3, "the run after it");
+    expect(settles(now)).toEqual(["interrupted", "done", "done"]);
+    const [, two, three] = runs();
+    expect(resumedSession(two!)).toBe(sessionOf(now));
+    expect(heads(two!.input)).toEqual(EVERY);
+    expect(two!.input).toContain("first task"); // the posts of the run that was cut off, given again
+    expect(resumedSession(three!)).toBe(sessionOf(now));
+    expect(heads(three!.input)).toEqual([]);
+  });
+});
+
+describe("M. the wake_sections record of a run that gives everything again", () => {
+  /** Test H's rule for run `n`: the record lists the threads and the roster, and its sizes add up to the rows its start gave. */
+  function expectSectionsAddUp(b: BoardRuntime, n: number): void {
+    const events = ofRun(b, n);
+    const start = events.find((e) => e.type === "wake_sections" && e.at === "start");
+    if (start?.type !== "wake_sections") throw new Error(`run ${n} has no start record`);
+    expect(start.sections.slice(0, 2).map((x) => x.name)).toEqual(["threads", "roster"]);
+    // What the start gave: the run's context rows before the record, but the project's own.
+    const given = events.slice(0, events.indexOf(start)).flatMap((e) => (e.type === "context" && !(STANDING_KINDS as readonly string[]).includes(e.kind) ? [e.text] : []));
+    expect(start.bytes).toBe(given.reduce((sum, t) => sum + Buffer.byteLength(t), 0));
+    expect(start.sections.reduce((sum, x) => sum + x.bytes, 0)).toBe(start.bytes);
+  }
+
+  it("lists the threads and the roster, and its sizes add up to what the run was given: J's new session and K's compacted one", async () => {
+    await script({ w1: [[{ text: "working" }, { compact: { trigger: "auto", pre_tokens: 167_000 } }, { text: "two" }], [{ text: "three" }]] });
+    const b = board();
+    claudeConfig.command = join(root, "no-such-claude");
+    wake(b, "first task");
+    await until(() => settles(b).length === 1, "the run that cannot start Claude Code");
+    claudeConfig.command = FAKE;
+    for (const [n, task] of ["second task", "third task"].entries()) {
+      wake(b, task);
+      await until(() => settles(b).length === n + 2, `run ${n + 2}`);
+    }
+    // Run 2 starts a new session after a run that started none; Claude Code compacts it, and run 3 resumes it.
+    expect(resumedSession(runs()[0]!)).toBeNull();
+    expect(resumedSession(runs()[1]!)).not.toBeNull();
+    expectSectionsAddUp(b, 2);
+    expectSectionsAddUp(b, 3);
   });
 });

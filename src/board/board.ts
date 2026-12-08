@@ -174,17 +174,27 @@ function wakeSections(run: number, at: "start" | "inbox", sections: readonly Wak
 
 /**
  * Whether a Claude Code member's run `run` is given `[you]` and every standing section, whatever its
- * trace recorded before, read from the trace up to that run's start: "new" when the run starts a
- * session, because the trace names none to resume (also after a run that recorded its sections but
- * never got as far as Claude Code's first line). Null: it resumes a session that has been told them.
+ * trace recorded before, read from the trace up to that run's start, so a restarted daemon knows it
+ * too. "new": the run starts a session, because the trace names none to resume (also after a run
+ * that recorded its sections but never got as far as Claude Code's first line). "compacted": Claude
+ * Code compacted the session in the run before, so the session holds only a summary of what it was
+ * told; this run resumes it and tells it again, once. Null: it resumes a session that holds them.
  */
-export function claudeSessionFresh(trace: readonly TraceEnvelope[], run: number): "new" | null {
+export function claudeSessionFresh(trace: readonly TraceEnvelope[], run: number): "new" | "compacted" | null {
+  let fresh: "new" | "compacted" | null = "new";
   for (const t of trace) {
     const e = t.event;
-    if (e.type === "run_started" && e.run >= run) break;
-    if (e.type === "context" && e.kind === CLAUDE_SESSION_KIND) return null;
+    if (e.type === "run_started") {
+      if (e.run >= run) break;
+      // A run started after the compaction: that run told the session again.
+      if (fresh === "compacted") fresh = null;
+    } else if (e.type === "context" && e.kind === CLAUDE_SESSION_KIND) {
+      if (fresh === "new") fresh = null;
+    } else if (e.type === "claude_compacted") {
+      fresh = "compacted";
+    }
   }
-  return "new";
+  return fresh;
 }
 
 interface Working {
@@ -751,11 +761,13 @@ export class BoardRuntime {
     // Its Bash runs as a job of the daemon, with what Claude Code's own shell would have had.
     working.env = env;
     // Who it is goes in its first message, not in the briefing: members with the same tools then
-    // share one system prompt, word for word.
+    // share one system prompt, word for word. A session Claude Code compacted is told again.
     const identity = `[you]\n${memberIdentity(this.fold, handle)}`;
+    const compacted = claudeSessionFresh(trace, run) === "compacted";
     const append = (event: Parameters<BoardStore["appendTrace"]>[2]): void => {
       this.#store.appendTrace(this.id, handle, event);
     };
+    /** One Claude Code process; `input` is its first message whole. */
     const once = (resume: string | undefined, input: string): Promise<ClaudeRunResult> =>
       runClaude({
         command: cfg.command ?? "claude",
@@ -773,12 +785,19 @@ export class BoardRuntime {
         ...(typeof m.options["effort"] === "string" ? { effort: m.options["effort"] } : {}),
         ...(resume !== undefined ? { sessionId: resume, sessionCostMicros: sessionCost } : {}),
         systemPrompt: `${memberPrompt(this.fold, handle, toolNames.includes("member_spawn"), "claude")}\n\n${claudeBriefing(tools, { codeMode, checked, shell: CLAUDE_SHELL_TOOLS })}`,
-        input: resume === undefined ? `${identity}\n\n${input}` : input,
+        input,
         processGroupsDir: this.#deps.paths.processGroupsDir,
         ...(cfg.resultGraceMs !== undefined ? { resultGraceMs: cfg.resultGraceMs } : {}),
         signal,
         sink: {
           session: (id) => append({ type: "context", kind: CLAUDE_SESSION_KIND, text: id }),
+          compacted: (c) =>
+            append({
+              type: "claude_compacted",
+              run,
+              ...(c.trigger !== undefined ? { trigger: c.trigger } : {}),
+              ...(c.tokensBefore !== undefined ? { tokens_before: c.tokensBefore } : {}),
+            }),
           assistant: (msg) =>
             append({ type: "assistant_message", run, model: msg.model, content: msg.content, usage: msg.usage, stop: msg.stop, ...(msg.id !== undefined ? { message_id: msg.id } : {}) }),
           toolResult: (r) =>
@@ -793,12 +812,13 @@ export class BoardRuntime {
         },
       });
     try {
-      let r = await once(sessionId, thisRun.join("\n\n"));
+      const given = thisRun.join("\n\n");
+      let r = await once(sessionId, sessionId === undefined || compacted ? `${identity}\n\n${given}` : given);
       if (r.resumeFailed === true) {
         // Its session is gone: start a new one with the whole standing context, not only the changes.
         const wake = thisRun.filter((t) => !t.startsWith("["));
         const standing = [...latest].filter(([k]) => SESSION_KINDS.includes(k)).map(([k, t]) => `[${k}]\n${t}`);
-        r = await once(undefined, [...standing, ...wake].join("\n\n"));
+        r = await once(undefined, [identity, ...standing, ...wake].join("\n\n"));
       }
       return { reason: r.reason, ...(r.error !== undefined ? { error: r.error } : {}), ...(r.limited === true ? { hold: true } : {}) };
     } finally {

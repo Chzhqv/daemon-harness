@@ -20,6 +20,9 @@
  *   {"own": "<command>"}          a command this process runs itself: a process of Claude Code's own
  *   {"sleep": <ms>}               waits
  *   {"quiet": <ms>}               as a run's first step: waits before its first line, the `init`
+ *   {"compact": {...}}            Claude Code compacts the session: a `system` frame of subtype
+ *                                 `compact_boundary` with this as its `compact_metadata`
+ *                                 (`trigger`, `pre_tokens`); null: a frame without it
  *   {"error": "..."}              ends with an error result
  *   {"exit": <code>}              exits without a result
  *   {"total": <usd>}              the session's total cost the final result reports (default 0.0123)
@@ -234,6 +237,8 @@ for (const step of steps) {
     out({ type: "assistant", message: { id: `msg_${id}`, model: "claude-fake-1", content: [{ type: "tool_use", id: callId, name: step.tool.name, input: step.tool.arguments }], stop_reason: "tool_use", usage } });
     const r = await toolCall(step.tool.name, step.tool.arguments ?? {});
     out({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: callId, content: `${r.text}\n[tools: ${r.names.join(",")}]${step.tool.schema === true ? `\n[schema: ${JSON.stringify(r.schema)}]` : ""}`, is_error: r.isError }] } });
+  } else if (step.compact !== undefined) {
+    out({ type: "system", subtype: "compact_boundary", uuid: `compact-${id}`, ...(step.compact !== null ? { compact_metadata: step.compact } : {}) });
   } else if (step.sleep !== undefined) {
     await new Promise((r) => setTimeout(r, step.sleep));
   } else if (step.error !== undefined) {

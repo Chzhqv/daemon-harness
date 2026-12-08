@@ -91,6 +91,8 @@ export function traceLines(event: Raw): TraceLine[] {
     }
     case "compacted":
       return [at({ kind: "note", text: `Summarised its history (~${String(event["tokens_before"])} tokens)`, full: String(event["summary"]) })];
+    case "claude_compacted":
+      return [at({ kind: "note", text: `Claude Code compacted its session${event["tokens_before"] !== undefined ? ` (~${String(event["tokens_before"])} tokens)` : ""}; its next run is given everything again` })];
     case "model_switched":
       return [at({ kind: "note", text: `${String(event["from"])} failed; switched to ${String(event["to"])}`, full: String(event["error"]) })];
     case "run_settled": {

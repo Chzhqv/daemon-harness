@@ -53,6 +53,12 @@ export interface ClaudeTraceSink {
   /** `id`: Claude Code's id of the model call this row is part of; none for a row that only carries a cost. */
   assistant(message: { id?: string; model: string; content: Content[]; usage: Usage; stop: Stop }): void;
   toolResult(result: { callId: string; text: string; isError: boolean; ms: number }): void;
+  /**
+   * Claude Code compacted the session (its `system` frame of subtype `compact_boundary`): what the
+   * session was told before is a summary now. `trigger` and `tokensBefore` are the frame's
+   * `compact_metadata.trigger` and `.pre_tokens`, when it has them.
+   */
+  compacted?(compaction: { trigger?: string; tokensBefore?: number }): void;
 }
 
 export interface ClaudeRunOptions {
@@ -414,6 +420,17 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
           result = { isError: m["is_error"] === true, text: typeof m["result"] === "string" ? m["result"] : String(m["subtype"] ?? ""), costMicros };
           clearTimeout(resultTimer);
           resultTimer = setTimeout(() => void endTree(), o.resultGraceMs ?? RESULT_GRACE_MS);
+          return;
+        }
+        case "system": {
+          if (m["subtype"] !== "compact_boundary") return;
+          flush(); // the messages before the compaction come before it in the trace
+          const meta = isRecord(m["compact_metadata"]) ? m["compact_metadata"] : {};
+          const before = meta["pre_tokens"];
+          o.sink.compacted?.({
+            ...(typeof meta["trigger"] === "string" ? { trigger: meta["trigger"] } : {}),
+            ...(typeof before === "number" && Number.isInteger(before) && before >= 0 ? { tokensBefore: before } : {}),
+          });
           return;
         }
         default:

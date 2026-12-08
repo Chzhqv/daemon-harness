@@ -147,6 +147,10 @@ export function renderTraceEvent(raw: Raw): string {
     }
     case "compacted":
       return `  == compacted ~${String(e["tokens_before"])} tokens into a ${String(e["summary"]).length}-char summary: ${oneLine(String(e["summary"]), 100)}`;
+    case "claude_compacted": {
+      const how = [e["trigger"] !== undefined ? String(e["trigger"]) : null, e["tokens_before"] !== undefined ? `~${String(e["tokens_before"])} tokens before` : null].filter((x) => x !== null).join(", ");
+      return `  == Claude Code compacted its session${how !== "" ? ` (${how})` : ""}; the next run is given everything again`;
+    }
     case "model_switched":
       return `  !! ${String(e["from"])} failed; the rest of run ${String(e["run"])} uses ${String(e["to"])} (${oneLine(String(e["error"]), 100)})`;
     case "run_settled":

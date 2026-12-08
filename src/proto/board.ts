@@ -397,6 +397,19 @@ const TraceWakeSectionsSchema = z.looseObject({
 });
 export type WakeSectionsEvent = z.infer<typeof TraceWakeSectionsSchema>;
 
+/**
+ * Claude Code compacted a Claude Code member's session during this run (its `system` frame of
+ * subtype `compact_boundary`). The session no longer holds what it was told before, so its next run
+ * that reaches the model is given `[you]` and every standing section again, as a new session is.
+ * `trigger` and `tokens_before` are what the frame's `compact_metadata` said, when it said them.
+ */
+const TraceClaudeCompactedSchema = z.looseObject({
+  type: z.literal("claude_compacted"),
+  run: z.number().int().positive(),
+  trigger: z.string().optional(),
+  tokens_before: Whole.optional(),
+});
+
 const TraceRunSettledSchema = z.looseObject({
   type: z.literal("run_settled"),
   run: z.number().int().positive(),
@@ -411,6 +424,7 @@ export const TraceEventSchema = z.discriminatedUnion("type", [
   TraceContextSchema,
   TraceModelSwitchedSchema,
   TraceCompactedSchema,
+  TraceClaudeCompactedSchema,
   TraceInboxSchema,
   TraceWakeSectionsSchema,
   TraceAssistantSchema,
