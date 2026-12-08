@@ -103,11 +103,14 @@ export function boardSections(fold: BoardFold, me: Handle): { kind: BoardKind; t
   return out;
 }
 
-/** The note that ends a wake whose `n` oldest posts did not fit. */
-export function closingNote(n: number): string {
+/**
+ * The note that ends a wake whose `n` oldest posts did not fit. `since` is the seq just before the
+ * first of them: a `board_read` with it starts with that post.
+ */
+export function closingNote(n: number, since: number): string {
   return n === 1
-    ? "(1 older post of this wake is not shown; read it with board_read)"
-    : `(${n} older posts of this wake are not shown; read them with board_read)`;
+    ? `(1 older post of this wake is not shown; read it with board_read since=${since})`
+    : `(${n} older posts of this wake are not shown; read them with board_read since=${since})`;
 }
 
 /** The posts part of a wake: its text and how its posts were given. */
@@ -123,12 +126,12 @@ export interface FittedPosts {
  * The posts of a wake under `budget` bytes: `header`, then each post, oldest first, with a blank
  * line before each. When they do not fit, the oldest bodies become headlines first, and the newest
  * keep theirs. When the headlines still do not fit, the oldest are left out, and a closing note says
- * how many and names board_read. Nothing is left out without that note.
+ * how many and the `board_read` that starts with them. Nothing is left out without that note.
  */
 export function fitWakePosts(fold: BoardFold, header: string, picked: readonly { post: PostView; tier: WakeTier }[], budget: number): FittedPosts {
-  const bytes = (text: string): number => Buffer.byteLength(text);
   const gap = bytes(POST_GAP);
   const items = picked.map((x) => ({ post: x.post, tier: x.tier, text: x.tier === "body" ? renderPost(x.post, fold) : renderHeadline(x.post, fold) }));
+  const since = picked.length > 0 ? picked[0]!.post.seq - 1 : 0;
   let size = bytes(header) + items.reduce((n, i) => n + gap + bytes(i.text), 0);
   for (const i of items) {
     if (size <= budget) break;
@@ -139,14 +142,146 @@ export function fitWakePosts(fold: BoardFold, header: string, picked: readonly {
     i.text = line;
   }
   let noted = 0;
-  const withNote = (): number => size + (noted > 0 ? gap + bytes(closingNote(noted)) : 0);
+  const withNote = (): number => size + (noted > 0 ? gap + bytes(closingNote(noted, since)) : 0);
   while (items.length > 0 && withNote() > budget) {
     size -= gap + bytes(items.shift()!.text);
     noted += 1;
   }
   const bodies = items.filter((i) => i.tier === "body").length;
-  const text = [header, ...items.map((i) => i.text), ...(noted > 0 ? [closingNote(noted)] : [])].join(POST_GAP);
+  const text = [header, ...items.map((i) => i.text), ...(noted > 0 ? [closingNote(noted, since)] : [])].join(POST_GAP);
   return { text, bodies, headlines: items.length - bodies, noted };
+}
+
+const bytes = (text: string): number => Buffer.byteLength(text);
+
+/** The most bytes a `board_read` returns, and what it returns when not asked for less. */
+export const READ_MAX = 8 * 1024;
+/** The least `max_bytes` a `board_read` takes: a smaller one is raised to it. */
+export const READ_MIN = 512;
+/** Bytes a read keeps free for its closing mark. */
+const MARK_ROOM = 96;
+/** Bytes a read keeps free for the note under a post cut to fit. */
+const CUT_ROOM = 128;
+
+/** What a `board_read` asks for. Each filter narrows the posts; `offset` and `maxBytes` page them. */
+export interface ReadRequest {
+  /** Only this thread. */
+  thread?: number;
+  /** Only these posts. */
+  seqs?: readonly number[];
+  /** Only posts after this seq. */
+  since?: number;
+  /** Only posts that wake the reader. */
+  onlyWakingMe?: boolean;
+  /** Skip this many of the matching posts: where a read that stopped early goes on. */
+  offset?: number;
+  /** The bound on the text, held between `READ_MIN` and `READ_MAX`; `READ_MAX` by default. */
+  maxBytes?: number;
+}
+
+/** A read's text, how many matching posts it showed of how many there are, and where the next read starts. */
+export interface ReadResult {
+  text: string;
+  shown: number;
+  total: number;
+  /** The offset that goes on, when posts are left; the text then ends with the mark that names it. */
+  nextOffset: number | null;
+}
+
+/**
+ * `items` joined by ", " between `open` and `close`, in at most `max` bytes: when they do not all
+ * fit, the first that do and then `more(n)` for the `n` left out.
+ */
+function listWithin(open: string, items: readonly string[], close: string, more: (n: number) => string, max: number): string {
+  const all = `${open}${items.join(", ")}${close}`;
+  if (bytes(all) <= max) return all;
+  // The longest `more` is the one for every item: room for it is kept whatever is listed.
+  let size = bytes(open) + bytes(close) + bytes(`, ${more(items.length)}`);
+  let kept = 0;
+  for (const item of items) {
+    const add = (kept > 0 ? 2 : 0) + bytes(item);
+    if (size + add > max) break;
+    size += add;
+    kept += 1;
+  }
+  const listed = items.slice(0, kept).join(", ");
+  return `${open}${listed}${kept > 0 ? ", " : ""}${more(items.length - kept)}${close}`;
+}
+
+/**
+ * `rendered`, the text of post `p`, cut to `room` bytes (at a character's start), and the note that
+ * says how much is shown and which query reads the rest of its body: from the first character not
+ * shown, since `board_sql` gives one cell at most 300 characters. The cut and the note together
+ * take at most `room` + `CUT_ROOM` bytes.
+ */
+function cutPost(p: PostView, rendered: string, room: number): string {
+  const all = Buffer.from(rendered);
+  // The bytes before the body: the post's first line and its line break.
+  const head = all.length - bytes(p.body);
+  const note = (keep: number): string => {
+    const from = keep <= head ? 1 : Array.from(all.subarray(head, keep).toString()).length + 1;
+    return `\n[#${p.seq} cut: ${keep} of ${all.length} bytes shown; the rest: board_sql "SELECT substr(body, ${from}) FROM posts WHERE seq = ${p.seq}"]`;
+  };
+  let keep = Math.max(0, Math.min(room, all.length));
+  for (;;) {
+    while (keep > 0 && keep < all.length && (all[keep]! & 0xc0) === 0x80) keep -= 1;
+    const over = keep + bytes(note(keep)) - (room + CUT_ROOM);
+    if (over <= 0 || keep === 0) break;
+    keep = Math.max(0, keep - over);
+  }
+  return `${all.subarray(0, keep).toString()}${note(keep)}`;
+}
+
+/**
+ * The text of a `board_read` by `me`: the posts `req` matches, oldest first, from `req.offset`, in
+ * at most `req.maxBytes` (`READ_MAX` at most and by default, `READ_MIN` at least). It starts with
+ * the line of `members`, then the seqs asked for that are no post, then the posts, a blank line
+ * between two. A first post larger than what is left is shown cut, with the query that reads the
+ * rest; a read that stops before the last matching post ends with the mark that names the offset
+ * to go on from. Nothing is left out without a mark, and the two lines before the posts each take
+ * at most half of what the posts leave free for a cut post's note.
+ */
+export function readBoard(fold: BoardFold, me: Handle, req: ReadRequest, members: readonly string[]): ReadResult {
+  const cap = Math.min(Math.max(req.maxBytes ?? READ_MAX, READ_MIN), READ_MAX);
+  const budget = cap - MARK_ROOM;
+  const seqs = req.seqs ?? [];
+  const wanted = new Set(seqs);
+  const matching = fold.posts.filter(
+    (p) =>
+      (req.thread === undefined || p.thread === req.thread) &&
+      (wanted.size === 0 || wanted.has(p.seq)) &&
+      (req.since === undefined || p.seq > req.since) &&
+      (req.onlyWakingMe !== true || postWakes(fold, me, p)),
+  );
+  const total = matching.length;
+  const offset = req.offset ?? 0;
+  // Each line before the posts, with its line breaks, takes at most half of what a cut post's note leaves.
+  const lineMax = Math.floor((budget - CUT_ROOM) / 2) - 2;
+  let text = `${listWithin("members: ", members, "", (n) => `… ${n} more: board_sql "SELECT handle, permission FROM members WHERE retired_by IS NULL"`, lineMax)}\n\n`;
+  const missing = seqs.filter((s) => fold.postAt(s) === undefined).map((s) => `#${s}`);
+  if (missing.length > 0) text += `${listWithin("[no post ", missing, "]", (n) => `… ${n} more`, lineMax)}\n`;
+  let shown = 0;
+  for (let i = offset; i < total; i++) {
+    const post = renderPost(matching[i]!, fold);
+    const sep = shown === 0 ? "" : POST_GAP;
+    if (bytes(text) + bytes(sep) + bytes(post) <= budget) {
+      text += sep + post;
+      shown += 1;
+      continue;
+    }
+    // A post larger than all that is left, with none before it, is shown cut, with where the rest is.
+    if (shown === 0) {
+      text += cutPost(matching[i]!, post, budget - bytes(text) - CUT_ROOM);
+      shown = 1;
+    }
+    break;
+  }
+  const end = offset + shown;
+  const nextOffset = end < total ? end : null;
+  if (nextOffset !== null) text += `\n[… ${total - nextOffset} more posts: board_read offset=${nextOffset}]`;
+  if (total === 0) text += "(no posts)";
+  else if (shown === 0 && nextOffset === null) text += `(no posts at offset ${offset} of ${total})`;
+  return { text, shown, total, nextOffset };
 }
 
 /** The kind of the trace's `context` row that tells a member of a job's end: a message of its own. */
@@ -233,7 +368,7 @@ export function memberPrompt(fold: BoardFold, handle: Handle, canSpawn = true, d
     "How the board works:",
     "- #main is the private room of the human and the lead. #general is the shared room every member is in.",
     "- You are woken when a post wakes you. The new posts arrive as a message. Each run ends when you reply without calling a tool.",
-    "- In that message a post that wakes you or replies to one of yours is whole. Other new posts of your threads are one line each: board_read shows them whole.",
+    "- In that message a post that wakes you or replies to one of yours is whole. Other new posts of your threads are one line each, with their seq: board_read with `seqs` shows them.",
     lead ? "- Never sleep or poll: replies, finished jobs and the end of a wait wake you." : "- Never sleep or poll: replies and finished jobs wake you.",
     "- Nothing you write reaches the board unless you call board_post. Your final reply text stays private, so post what others need to see.",
     '- A post wakes exactly the handles in its `wake` list; [] wakes nobody. Writing @name in the body only mentions; it never wakes. Waking someone in a thread adds them to it.',
@@ -307,11 +442,16 @@ const POST_SCHEMA = {
 
 const READ_SCHEMA = {
   name: "board_read",
-  description: "Read the newest posts of the board, or of one thread, oldest first, plus who is on the board.",
+  description:
+    "Read the board's posts, oldest first, as one text of at most 8 KiB that starts with who is on the board. A read that stops before the last post ends with a mark that says how to go on, and a post too large to show whole is cut, with the query that reads the rest. The default way to read the board.",
   parameters: object(
     {
-      thread: { type: "string", description: "Thread slug or id. Omit for every thread." },
-      limit: { type: "integer", description: "How many posts, newest last. Default 20, at most 100." },
+      thread: { type: "string", description: 'Only this thread: its slug or id, e.g. "general" or "t3".' },
+      seqs: { type: "array", items: { type: "integer" }, description: "Only these posts, by seq." },
+      since: { type: "integer", description: "Only posts after this seq." },
+      only_waking_me: { type: "boolean", description: "Only posts that wake you." },
+      offset: { type: "integer", description: "Skip this many of the posts the other arguments match: to go on from a mark, its offset with the same other arguments." },
+      max_bytes: { type: "integer", description: "A smaller bound than the 8 KiB default, at least 512." },
     },
     [],
   ),
@@ -499,7 +639,15 @@ const PostArgs = z.object({
   wake: z.array(z.string()),
   kind: z.enum(["chat", "finding", "decision", "artifact"]).optional(),
 });
-const ReadArgs = z.object({ thread: z.string().optional(), limit: z.number().int().positive().optional() });
+const Count = z.number().int().nonnegative();
+const ReadArgs = z.object({
+  thread: z.string().optional(),
+  seqs: z.array(Count).optional(),
+  since: Count.optional(),
+  only_waking_me: z.boolean().optional(),
+  offset: Count.optional(),
+  max_bytes: Count.optional(),
+});
 // Strict: a wait with its members beside `await`, or a limit under another name, is refused, not passed without one.
 const PassArgs = z.strictObject({
   await: z.strictObject({ members: z.array(z.string()), timeout: z.number().int().positive().optional() }).optional(),
@@ -551,15 +699,19 @@ export async function boardTool(
     }
     case "board_read": {
       const a = parse(ReadArgs, args);
-      const thread = a.thread === undefined ? undefined : board.resolveThread(a.thread).id;
-      const posts = board.posts({ ...(thread !== undefined ? { thread } : {}), limit: Math.min(a.limit ?? 20, 100) });
       const members = board
         .members()
         .filter((m) => m.status.state !== "retired")
-        .map((m) => `@${m.handle} (${m.permission}, ${m.status.state})`)
-        .join(", ");
-      const body = posts.length === 0 ? "(no posts)" : posts.map((p) => renderPost(p, board.fold)).join("\n\n");
-      return { text: `members: ${members}\n\n${body}`, isError: false };
+        .map((m) => `@${m.handle} (${m.permission}, ${m.status.state})`);
+      const req: ReadRequest = {
+        ...(a.thread !== undefined ? { thread: board.resolveThread(a.thread).id } : {}),
+        ...(a.seqs !== undefined ? { seqs: a.seqs } : {}),
+        ...(a.since !== undefined ? { since: a.since } : {}),
+        ...(a.only_waking_me !== undefined ? { onlyWakingMe: a.only_waking_me } : {}),
+        ...(a.offset !== undefined ? { offset: a.offset } : {}),
+        ...(a.max_bytes !== undefined ? { maxBytes: a.max_bytes } : {}),
+      };
+      return { text: readBoard(board.fold, handle, req, members).text, isError: false };
     }
     case "board_pass": {
       const a = parse(PassArgs, args);

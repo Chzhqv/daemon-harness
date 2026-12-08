@@ -84,7 +84,7 @@ function given(wake: string): { bodies: number[]; headlines: number[]; noted: nu
       (block.includes("\n") ? out.bodies : out.headlines).push(Number(post[1]));
       continue;
     }
-    const note = /^\((\d+) older posts? of this wake (?:is|are) not shown; read (?:it|them) with board_read\)$/.exec(block);
+    const note = /^\((\d+) older posts? of this wake (?:is|are) not shown; read (?:it|them) with board_read since=\d+\)$/.exec(block);
     if (note !== null) out.noted = Number(note[1]);
   }
   return out;
@@ -221,7 +221,8 @@ describe("what a member is given when a run starts", () => {
     expect(h.bodies).toEqual([]);
     expect(h.noted).toBeGreaterThan(0);
     expect(h.headlines).toEqual(many.slice(h.noted));
-    expect(second.endsWith(`\n\n${closingNote(h.noted)}`)).toBe(true);
+    // The note names the read that starts with the oldest post left out.
+    expect(second.endsWith(`\n\n${closingNote(h.noted, many[0]! - 1)}`)).toBe(true);
     expect(sectionsOf(b, "lead")[1]!.bytes).toBeLessThanOrEqual(WAKE_BUDGET);
     expect(WAKE_BUDGET).toBe(12 * 1024);
   });
