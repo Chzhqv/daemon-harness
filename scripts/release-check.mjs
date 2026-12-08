@@ -7,7 +7,8 @@
  * Always: the typecheck, `npm test`, the acceptance test and the escape tests.
  * `--real` adds the suite against the real `claude` CLI, and `--baselines` the fixed boards on a
  * scratch daemon on port 7711 (trivial, real and accuracy-easy must pass; accuracy is printed as
- * MEASURED, since Haiku is meant to fail it about one run in three); both cost a few cents. A
+ * MEASURED and does not gate the check, since it is the board built to be failed where the harness
+ * or the model falls short); both cost a few cents. A
  * stage that is switched off is printed as NOT RUN, never as passed.
  *
  * A stage fails when its command fails or when it leaves a process behind: an orphaned process of
@@ -78,7 +79,7 @@ async function stage(name, command, argv, env = {}, gate = true) {
   if (!ok) failed += 1;
   if (!gate && ok) {
     const check = /^task check: (.*)$/m.exec(output)?.[1] ?? "no result";
-    line(name, "MEASURED", `${seconds}, ${check.slice(0, 160)} (not a gate: Haiku passes this task about two runs in three)`);
+    line(name, "MEASURED", `${seconds}, ${check.slice(0, 160)} (measured, not a gate)`);
     return ok;
   }
   line(name, ok ? "PASS" : "FAIL", r.status !== 0 ? `${seconds}, exit ${r.status ?? r.signal ?? "none"}` : left.length > 0 ? `${seconds}, left ${left.length} process(es) running` : seconds);
@@ -101,8 +102,9 @@ await stage("escape tests", "npm", ["run", "test:escape"]);
 if (args.has("--real")) await stage("real Claude", "npx", ["vitest", "run", "--config", "vitest.real.config.ts"], { DAEMON_REAL_CLAUDE: "1" });
 else off("real Claude", "switched off: these tests did not run and are not counted as passed (add --real)");
 if (args.has("--baselines")) {
-  // `accuracy-easy` passes every time on a sound harness, so it is a gate; `accuracy` is tuned to
-  // fail about one run in three on Haiku, so here it is only measured.
+  // `accuracy-easy` passes every time on a sound harness, so it is a gate; `accuracy` is the board
+  // built to be failed where the harness or the model falls short (Haiku failed two runs of five
+  // before its last sentence was reworded and none of five since), so here it is only measured.
   for (const task of ["trivial", "real", "accuracy-easy", "accuracy"]) {
     const home = mkdtempSync(join(tmpdir(), "daemon-release-"));
     await stage(`baseline ${task}`, process.execPath, ["scripts/baseline.mjs", task, "--home", home, "--out", join(home, "ledger.json")], {}, task !== "accuracy");

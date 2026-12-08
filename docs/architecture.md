@@ -568,7 +568,8 @@ daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     
 - `npm run release-check [-- --real] [-- --baselines] [-- --verbose]` (`scripts/release-check.mjs`):
   the typecheck, `npm test`, acceptance and the escape tests, then with `--real` the real-Claude
   suite and with `--baselines` the fixed boards (`trivial`, `real` and `accuracy-easy` must pass;
-  `accuracy` is printed as `MEASURED`, since Haiku is meant to fail it about one run in three). One line per stage (`PASS`, `FAIL` or `NOT
+  `accuracy` is printed as `MEASURED` and does not gate the check, since it is the board built to be
+  failed where the harness or the model falls short). One line per stage (`PASS`, `FAIL` or `NOT
   RUN`) and a last line `release check: PASS` or `FAIL`; a stage that is switched off is printed
   as not run and the last line counts it. A stage also fails when it leaves an orphaned process
   (the same oracle). The check moves itself into a cgroup of its own (`systemd-run --user
@@ -600,7 +601,12 @@ daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     
   changed, and a report from the lead in `#main` that names the three features and says what
   the brief got wrong. A failed run is given its causes: `lost_change`, `wrong_brief`,
   `combined_fault`, `report`, `other`; what each looks like in a trace is written at the top of
-  the script. `accuracy-easy` is the earlier task (three planted bugs, two workers), which every
+  the script. Haiku passed three runs of five while the task ended with "Do nothing else.": in
+  both failures the lead had found the combined fault and left it, giving that sentence as the
+  reason. The task now ends with "Start no work beyond these three features.", and Haiku passed
+  five of five (in two of them the fault reached the lead, which fixed it; in three the shipping
+  worker had already allowed for the coupon). Sonnet passed five of five on the earlier wording
+  and was not rerun. `accuracy-easy` is the earlier task (three planted bugs, two workers), which every
   model passes: it shows a harness that got worse, and does not tell models apart.
   `src/board/ledger.test.ts` reads a recorded baseline
   (`test/fixtures/baseline-claude-trace.json`) and checks the sums worked out by hand.
@@ -650,3 +656,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-07 | Claude Code members run with the member plugin: board tools written into a per-member plugin and sent to the member socket, team tools removed, subagents denied, Code Mode, a scrubbed environment, identity in the first message; `strict_tools`, `lean_session` per role and `code_mode`; unseen model calls counted from the result. Removed: the member MCP server (`daemon member-mcp`, `daemon-mcp`), the per-run MCP config, `member.tools`, the `daemon-board` wrapper |
 | 2026-12-07 | Claude Code members: the same strict tool list and lean session for the lead and workers by default; the daemon sends them the `AGENTS.md` files Claude Code does not read itself; a prompt line against waiting inside a run (a lead slept in a script until its workers reported); `node scripts/baseline.mjs accuracy`, a 48-file library with three planted bugs checked by hidden tests |
 | 2026-12-07 | The ledger splits failed tool calls into exited non-zero, killed or not run, and refused, and counts shell commands that only read, start with `cd`, ran over 60 s or repeat; the `accuracy` baseline is rebuilt to test the harness (worktrees, a wrong brief, a combined fault, causes of failure) and the old one is `accuracy-easy`; `npm run release-check`; the stray check on every suite; `npm run test:escape` with the known holes |
+| 2026-12-07 | The `accuracy` task ends with "Start no work beyond these three features." in place of "Do nothing else.", which two Haiku leads had given as the reason for leaving a fault they had found; Haiku then passed five runs of five |
