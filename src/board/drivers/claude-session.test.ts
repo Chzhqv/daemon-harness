@@ -3,7 +3,8 @@
  * `[you]`, every standing context of the project (environment, instructions, skills, memory), the
  * board's threads and its members. A session is in that state when it is new, also after a run that
  * recorded the sections but never got as far as Claude Code's first line, and when Claude Code has
- * compacted it.
+ * compacted it. A resumed session Claude Code says it does not have is replaced, within the run, by
+ * a new one given all of it.
  *
  * The fake `claude` (test/helpers/fake-claude.mjs) logs each run's arguments and first message: a
  * test reads there what each session was given. The project has every kind of standing context.
@@ -304,5 +305,66 @@ describe("M. the wake_sections record of a run that gives everything again", () 
     expect(resumedSession(runs()[1]!)).not.toBeNull();
     expectSectionsAddUp(b, 2);
     expectSectionsAddUp(b, 3);
+  });
+});
+
+describe("L. a lost session", () => {
+  /** A failure for each of the seven ways a resumed run says its session is gone (the last one has two). */
+  const LOST: [string, unknown][] = [
+    ["no conversation found", { error: "No conversation found with session ID: s-1" }],
+    ["session not found", { error: "Session not found: s-1" }],
+    ["invalid session", { error: "Error: Invalid session ID" }],
+    ["could not find session", { error: "Could not find session s-1" }],
+    ["unknown session", { error: "Unknown session: s-1" }],
+    ["session, expired", { error: "This session has expired" }],
+    ["resume, not found", { error: "Cannot resume s-1: not found" }],
+    ["resume, invalid", { error: "--resume: the id is invalid" }],
+    // Said on stderr: by a run with no result, and by an error result with no text of its own.
+    ["stderr, no result", { exit: 1, stderr: "Error: Unknown session s-1" }],
+    ["stderr, an error result without text", { error: "", stderr: "Session expired" }],
+  ];
+  const systemPosts = (b: BoardRuntime): string[] => b.posts({}).filter((p) => p.author === "system").map((p) => p.body);
+
+  /** Run 1 starts the session; run 2 resumes it and gets `second`, then whatever Claude Code does next. */
+  async function twoRuns(second: unknown[], next: unknown[] = [{ text: "never run" }]): Promise<BoardRuntime> {
+    await script({ w1: [[{ text: "one" }], second, next] });
+    const b = board();
+    wake(b, "first task");
+    await until(() => settles(b).length === 1, "run 1");
+    wake(b, "second task");
+    await until(() => settles(b).length === 2, "run 2");
+    return b;
+  }
+
+  it.each(LOST)("said as %s in a resumed run's failure, starts a new session in that run, given [you], every section and the posts; the run settles once, as done, and no [health] post is written", async (_, failure) => {
+    const b = await twoRuns([failure], [{ text: "fresh start" }]);
+    const [, lost, fresh] = runs();
+    expect(resumedSession(lost!)).not.toBeNull();
+    expect(settles(b)).toEqual(["done", "done"]);
+    expect(runs()).toHaveLength(3);
+    expect(resumedSession(fresh!)).toBeNull();
+    expect(heads(fresh!.input)).toEqual(EVERY);
+    expect(fresh!.input).toContain("second task");
+    expect(systemPosts(b)).toEqual([]);
+    // The trace: the start's rows, then what the new session was given again as rows of this run, then its session.
+    expect(rowsOf(b, 2)).toEqual(["wake", "environment", "instructions", "skills", "memory", "threads", "roster", "claude_session"]);
+    expect(ofRun(b, 2).filter((e) => e.type === "run_settled")).toHaveLength(1);
+  });
+
+  it("is not read in a run that ended well: a resumed run whose final text has such a phrase is not run again", async () => {
+    const b = await twoRuns([{ text: "The log says: No conversation found with session ID: s-9, an invalid session that expired." }]);
+    expect(settles(b)).toEqual(["done", "done"]);
+    expect(runs()).toHaveLength(2);
+    expect(resumedSession(runs()[1]!)).not.toBeNull();
+  });
+
+  it.each([
+    ["a rate limit", "rate limit exceeded", /^\[health\] @w1 run 2 stopped at a usage limit: claude: rate limit exceeded/],
+    ["another error", "Credit balance is too low", /^\[health\] @w1 run 2 failed: claude: Credit balance is too low$/],
+  ])("is not read into another error: a resumed run that fails with %s settles as an error, as before, in its own session", async (_, said, notice) => {
+    const b = await twoRuns([{ error: said }]);
+    expect(settles(b)).toEqual(["done", `error: claude: ${said}`]);
+    expect(runs()).toHaveLength(2);
+    expect(systemPosts(b)).toEqual([expect.stringMatching(notice)]);
   });
 });

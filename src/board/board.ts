@@ -816,9 +816,14 @@ export class BoardRuntime {
       let r = await once(sessionId, sessionId === undefined || compacted ? `${identity}\n\n${given}` : given);
       if (r.resumeFailed === true) {
         // Its session is gone: start a new one with the whole standing context, not only the changes.
+        // What it is given again goes in the trace as rows of this run, after the start's record.
         const wake = thisRun.filter((t) => !t.startsWith("["));
-        const standing = [...latest].filter(([k]) => SESSION_KINDS.includes(k)).map(([k, t]) => `[${k}]\n${t}`);
-        r = await once(undefined, [identity, ...standing, ...wake].join("\n\n"));
+        const standing = SESSION_KINDS.flatMap((kind) => {
+          const text = latest.get(kind);
+          return text === undefined ? [] : [{ kind, text }];
+        });
+        for (const c of standing) append({ type: "context", kind: c.kind, text: c.text });
+        r = await once(undefined, [identity, ...standing.map((c) => `[${c.kind}]\n${c.text}`), ...wake].join("\n\n"));
       }
       return { reason: r.reason, ...(r.error !== undefined ? { error: r.error } : {}), ...(r.limited === true ? { hold: true } : {}) };
     } finally {

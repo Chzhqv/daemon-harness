@@ -113,6 +113,25 @@ export function isUsageLimit(text: string): boolean {
   return LIMIT_TEXT.test(text);
 }
 
+/**
+ * True when what a run that resumed a session said of its failure means Claude Code does not have
+ * that session (any more): it found no conversation, does not know the session, finds it invalid or
+ * expired, or cannot resume it. Case is ignored. Read only the failure of a run that resumed a
+ * session, never a run that ended well: a member's own reply may say any of these words.
+ */
+export function isLostSession(text: string): boolean {
+  const t = text.toLowerCase();
+  return (
+    t.includes("no conversation found") ||
+    t.includes("session not found") ||
+    t.includes("invalid session") ||
+    t.includes("could not find session") ||
+    t.includes("unknown session") ||
+    (t.includes("session") && t.includes("expired")) ||
+    (t.includes("resume") && (t.includes("not found") || t.includes("invalid")))
+  );
+}
+
 export function claudeArgs(
   o: Pick<ClaudeRunOptions, "permissionMode" | "allowedTools" | "deniedTools" | "model" | "effort" | "sessionId" | "systemPrompt" | "pluginDir" | "codeMode" | "leanSession">,
 ): string[] {
@@ -205,7 +224,8 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
 
     let sessionId = o.sessionId;
     let finished = false;
-    let result: { isError: boolean; text: string; costMicros: number } | null = null;
+    // `said`: the result's own text, empty when it has none; `text` falls back to its subtype.
+    let result: { isError: boolean; text: string; said: string; subtype: string; costMicros: number } | null = null;
     let stderr = "";
     let resultTimer: NodeJS.Timeout | undefined;
     let closeTimer: NodeJS.Timeout | undefined;
@@ -417,7 +437,9 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
           }
           reported = emptyUsage();
           track(); // Claude Code may exit soon: see what it leaves while it is still the parent
-          result = { isError: m["is_error"] === true, text: typeof m["result"] === "string" ? m["result"] : String(m["subtype"] ?? ""), costMicros };
+          const said = typeof m["result"] === "string" ? m["result"] : "";
+          const subtype = String(m["subtype"] ?? "");
+          result = { isError: m["is_error"] === true, text: typeof m["result"] === "string" ? said : subtype, said, subtype, costMicros };
           clearTimeout(resultTimer);
           resultTimer = setTimeout(() => void endTree(), o.resultGraceMs ?? RESULT_GRACE_MS);
           return;
@@ -453,8 +475,11 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
         return;
       }
       const tail = stderr.trim();
-      const said = `${result?.text ?? ""}\n${tail}`;
-      if (o.sessionId !== undefined && /no conversation found/i.test(said)) {
+      // A run that resumed a session and failed may have failed because the session is gone. What
+      // it said of the failure tells: an error result's own text, or else what it wrote to stderr
+      // (also when it gave no result at all). A run that ended well is never judged by its text.
+      const failure = result === null ? tail : result.isError ? result.said.trim() || tail || `claude returned an error result (${result.subtype})` : null;
+      if (o.sessionId !== undefined && failure !== null && isLostSession(failure)) {
         finish({ reason: "error", error: `session ${o.sessionId} is gone`, resumeFailed: true });
         return;
       }

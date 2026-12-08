@@ -25,6 +25,7 @@
  *                                 (`trigger`, `pre_tokens`); null: a frame without it
  *   {"error": "..."}              ends with an error result
  *   {"exit": <code>}              exits without a result
+ *                                 With `"stderr": "..."` beside either, that is what it writes to stderr first
  *   {"total": <usd>}              the session's total cost the final result reports (default 0.0123)
  *   {"parallel": ["<cmd>", ...]}  one model call with several Bash calls, each answered as `bash`
  *                                 is: like Claude Code, one assistant line per call, all with the
@@ -242,10 +243,11 @@ for (const step of steps) {
   } else if (step.sleep !== undefined) {
     await new Promise((r) => setTimeout(r, step.sleep));
   } else if (step.error !== undefined) {
+    if (step.stderr !== undefined) process.stderr.write(`${step.stderr}\n`);
     out({ type: "result", subtype: "error_during_execution", is_error: true, result: step.error, total_cost_usd: 0.001 });
     process.exit(1);
   } else if (step.exit !== undefined) {
-    process.stderr.write("fake claude: exiting early\n");
+    process.stderr.write(`${step.stderr ?? "fake claude: exiting early"}\n`);
     process.exit(step.exit);
   }
 }
