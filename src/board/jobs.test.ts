@@ -11,7 +11,8 @@ import { startFakeModel, type FakeModel } from "../../test/helpers/fake-model.js
 import { processStartTime, recordText } from "../agent/tools/processes.js";
 import type { ResolvedModel } from "../config.js";
 import { sweepOrphans, type SweptJob } from "../daemon/orphans.js";
-import { Jobs } from "../jobs/jobs.js";
+import { INTERRUPT_CAP_MS } from "../daemon/main.js";
+import { Jobs, STOP_GRACE_MS } from "../jobs/jobs.js";
 import { statePaths, type StatePaths } from "../paths.js";
 import { BoardEventSchema, type BoardEvent } from "../proto/board.js";
 import type { BoardRuntime } from "./board.js";
@@ -347,6 +348,47 @@ describe("a member's shell tool on a board", () => {
     expect(readFileSync(log, "utf8")).toBe("working\nbuilt\n");
     // In this part a job's end wakes nobody: the member did not run again.
     expect(store.traceEnvelopes(b.id, "lead").filter((t) => t.event.type === "run_started").length).toBe(1);
+  });
+
+  it("the daemon stopping while a waited job and a background job both ignore SIGTERM: the two are stopped side by side, and it all ends inside the daemon's cap", async () => {
+    // The engine as the daemon makes it: the real grace before SIGKILL, which both jobs use up.
+    const store = BoardStore.open(paths.db);
+    const hub = new BoardHub({ store, paths, logMessage: (m) => logs.push(m), resolveModel: () => ({ ...model, provider: { id: "fake", url: fake.url } }) });
+    stores.push(store);
+    hubs.push(hub);
+    const stubborn = (file: string): string => `trap '' TERM; echo $$ > '${file}'; while :; do sleep 0.05; done`;
+    const pidOf = (file: string): number => Number(readFileSync(file, "utf8"));
+    const written = (file: string): boolean => existsSync(file) && readFileSync(file, "utf8").trim() !== "";
+    const [waitedFile, backgroundFile] = [join(root, "pid-waited"), join(root, "pid-background")];
+
+    fake.enqueueFor("You are @lead", { toolCalls: [call("c1", { command: stubborn(waitedFile) })] });
+    const b = hub.create({ cwd: work, text: "start" });
+    const behind = background(b, "w1", stubborn(backgroundFile));
+    await until(() => written(waitedFile) && written(backgroundFile), "both commands to run");
+    const waited = hub.jobs.get(`b${b.id}`, behind.id === 1 ? 2 : 1)!;
+    expect([waited.foreground, behind.foreground, alive(pidOf(waitedFile)), alive(pidOf(backgroundFile))]).toEqual([true, false, true, true]);
+
+    // What the daemon's shutdown does, in its order.
+    const t0 = Date.now();
+    await hub.interruptAll();
+    await hub.jobs.close();
+    const took = Date.now() - t0;
+
+    expect([alive(pidOf(waitedFile)), alive(pidOf(backgroundFile))]).toEqual([false, false]);
+    const mine = jobEvents(store, b.id);
+    const at = (type: string, job: number): number => mine.findIndex((e) => e.type === type && e["job"] === job);
+    // Each needed SIGKILL after the whole grace; who stopped it and why is on record for both.
+    expect(mine[at("job_stop", waited.id)]).toMatchObject({ by: "lead", reason: "its run was stopped" });
+    expect(mine[at("job_stop", behind.id)]).toMatchObject({ by: "system", reason: "the daemon is stopping" });
+    expect(mine[at("job_ended", waited.id)]).toMatchObject({ ended: "stopped", stopped_by: "lead" });
+    expect(mine[at("job_ended", behind.id)]).toMatchObject({ ended: "stopped", stopped_by: "system" });
+    expect(took).toBeGreaterThanOrEqual(STOP_GRACE_MS - 50);
+    // Side by side: both stops had begun before either job ended, so their graces ran together.
+    expect(Math.max(at("job_stop", waited.id), at("job_stop", behind.id)), `both stops before either end: ${mine.map((e) => `${e.type} ${String(e["job"])}`).join(", ")}`).toBeLessThan(Math.min(at("job_ended", waited.id), at("job_ended", behind.id)));
+    // Inside the cap the daemon puts on stopping runs and jobs, so nothing is left for the next start.
+    expect(took, `stopping took ${took} ms, the daemon's cap is ${INTERRUPT_CAP_MS} ms`).toBeLessThan(INTERRUPT_CAP_MS);
+    expect(store.traceEnvelopes(b.id, "lead").at(-1)?.event).toMatchObject({ type: "run_settled", reason: "interrupted" });
+    expect(readdirSync(paths.processGroupsDir)).toEqual([]);
   });
 
   it("5. a run that is stopped stops the command it waits for, and the job's end names the member and the reason", async () => {

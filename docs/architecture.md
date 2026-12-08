@@ -292,6 +292,13 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     one `stopTree` on the whole tree: SIGTERM, 2 s, SIGKILL, wait until gone. A second stop joins
     the first. A member's jobs are stopped when it is retired, a board's when it is archived, and
     all of them when the daemon stops.
+  - **The daemon stopping** (`BoardHub.interruptAll`, then `Jobs.close`). Every run is told to
+    stop, and in the same turn every job in the background: side by side, so that two commands
+    that ignore SIGTERM take one grace and not two (measured: 4.1 s one after the other, 2.1 s
+    side by side). A waited job's end names its member ("its run was stopped"), a background
+    job's the system ("the daemon is stopping"). The daemon waits `INTERRUPT_CAP_MS` for all of
+    it: the 2 s grace, the 2 s `stopTree` may wait after SIGKILL, and 1 s more, 5 s in all.
+    What still runs after that is stopped at the next start.
   - **Join.** The same command in the same folder joins a job of its board that runs in the
     background (`job_joined`); `fresh: true` starts another. A job whose starter still waits for
     it is never joined, and the same command then starts a job of its own: a waited job is
@@ -762,3 +769,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-07 | `stopTree` returns only when what it signalled is gone (at most 2 s after SIGKILL) and says what remained; it never signals a group it has seen empty. `LineDecoder` joins a frame's chunks once, when the line ends (one 16 MiB frame in 16 KiB chunks: 2,654 ms before, 23 ms after), and still refuses a line before more than the limit is held |
 | 2026-12-07 | The job engine (`src/jobs/`): every command of the daemon driver is a job, started behind a gate under `bash -o pipefail` in its own process group, recorded before it can start a child, with one wait (cut at 25 s, then the job moves to the background), one stop sequence, joining of identical commands, a size-limited log file per job, and its facts as board events (`job_spawned`, `job_moved`, `job_joined`, `job_stop`, `job_ended`); a restart records the end of each job that was running. The `shell` tool runs on it: `cwd` and `fresh` arguments, a result that starts with exit code, time and cwd, and every non-zero exit a failed call. Probe S1 is closed |
 | 2026-12-07 | The end of a job that ran under a second looks for its tag only among the pids given out since it began (a longer job's among every pid), and a stop looks at what it signalled directly and reads the whole process table at every fifth poll, not at every one: 50 commands through the engine under 32 busy loops took 3.5 s before and 1.5 s after (0.8 s for bare spawns), and 0.68 s and 0.32 s on the idle machine (0.13 s) |
+| 2026-12-07 | Four corrections to the job engine. Only a job that has moved to the background is joined; the same command while its starter still waits starts a job of its own. A job's log is removed only when every member that started or joined the job was given the whole output, and all of a board's logs when the board is archived. The search of the new pids for a short job's tag is tested against the search of every pid over 200 jobs, and what it assumes of the kernel was read in the source of Linux 6.12. A stopping daemon stops runs and background jobs side by side, and its cap on that is the grace plus the wait after SIGKILL plus one second |

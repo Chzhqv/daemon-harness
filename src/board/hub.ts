@@ -270,13 +270,22 @@ export class BoardHub {
   }
 
   /**
-   * Stops every run, then every job of a board: a run's stop ends the command it waits for, and
-   * the ones in the background are ended here. No run starts afterwards, so no job does either.
+   * Stops every run and every job of a board, side by side. A run's stop ends the command it
+   * waits for, and that end names the member; the jobs in the background are ended here, by the
+   * system. The runs are told first and the jobs in the same turn, without waiting for the runs:
+   * a job that ignores SIGTERM takes the whole grace before it is killed, and one stop after
+   * the other would add the two graces up, past what a stopping daemon waits. No run starts
+   * afterwards, so no job does either.
    */
   async interruptAll(): Promise<void> {
-    await Promise.all([...this.#boards.values()].map((b) => b.interruptAll()));
     const mine = new Set([...this.#boards.keys()].map(formatBoardId));
-    await this.jobs.stopWhere((job) => mine.has(job.scope), SYSTEM, "the daemon is stopping");
+    const stopJobs = (): Promise<void> => this.jobs.stopWhere((job) => mine.has(job.scope), SYSTEM, "the daemon is stopping");
+    // Each board's `interruptAll` aborts its runs before it first waits, so every waited job is
+    // already being stopped by its member when `stopJobs` looks, and that stop is joined.
+    const runs = Promise.all([...this.#boards.values()].map((b) => b.interruptAll()));
+    await Promise.all([runs, stopJobs()]);
+    // Whatever a run started while it was being stopped.
+    await stopJobs();
   }
 
   closeAll(): void {

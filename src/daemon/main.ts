@@ -21,7 +21,8 @@ import { acquireDaemonLock, type DaemonLock } from "./lock.js";
 import { sweepOrphans, type SweptJob } from "./orphans.js";
 import { ThreadRegistry } from "./registry.js";
 import { BoardHub } from "../board/hub.js";
-import { Jobs } from "../jobs/jobs.js";
+import { GONE_WAIT_MS } from "../agent/tools/processes.js";
+import { Jobs, STOP_GRACE_MS } from "../jobs/jobs.js";
 import { BoardStore } from "../board/store.js";
 
 export interface RunDaemonOptions {
@@ -29,8 +30,14 @@ export interface RunDaemonOptions {
   home?: string;
 }
 
-/** How long runs get to stop before shutdown carries on regardless. */
-const INTERRUPT_CAP_MS = 5000;
+/**
+ * How long runs and jobs get to stop before shutdown carries on regardless. Every run and every
+ * job is stopped side by side, and the slowest of them is a command that ignores SIGTERM: the
+ * grace before SIGKILL, then the wait for what was killed to be gone. The cap covers both, and a
+ * second on top for the runs to settle and the ends to be written. What is still running when
+ * it is over is stopped at the next start.
+ */
+export const INTERRUPT_CAP_MS = STOP_GRACE_MS + GONE_WAIT_MS + 1000;
 /** How long ended connections get to close before they are destroyed. */
 const END_CONNECTIONS_MS = 500;
 
@@ -159,7 +166,7 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
       if (activeRegistry !== null) {
         await new Promise<void>((resolve) => {
           const timer = setTimeout(() => {
-            log(`runs did not stop within ${INTERRUPT_CAP_MS} ms; carrying on`);
+            log(`runs and jobs did not stop within ${INTERRUPT_CAP_MS} ms; carrying on`);
             resolve();
           }, INTERRUPT_CAP_MS);
           Promise.resolve()
