@@ -61,6 +61,7 @@ import {
 } from "../proto/board.js";
 import { BoardError } from "./errors.js";
 import { BoardFold, deliverable, heldBy, immediate, type Deliverable, type FoldMember, type FoldThread, type FoldWait } from "./fold.js";
+import { retireNote } from "./retire.js";
 import { boardLedger, type LedgerJob } from "./ledger.js";
 import { BOARD_KINDS, boardSections, boardToolSchemas, CLAUDE_SHELL_TOOLS, fitWakePosts, JOB_END_KIND, memberIdentity, memberPrompt, memberTools, renderJobEnd, WAKE_BUDGET, WAKE_POSTS_FLOOR, wakeTier, type SpawnOffer, type WakeTier } from "./member.js";
 import { claudeBriefing, ENV_MEMBER_SOCKET, ENV_MEMBER_TOKEN, ENV_STRICT_TOOLS, memberBaseEnv, writeMemberPlugin } from "./drivers/claude-plugin.js";
@@ -88,8 +89,6 @@ export interface BoardDeps {
   resolveModel: (id?: string) => ResolvedModel;
   /** The tier of a model id (higher is stronger); null when no tier pattern matches. */
   modelTier: (id: string) => number | null;
-  /** For tests: how long a retire waits for a working run. Default RETIRE_GRACE_MS. */
-  retireGraceMs?: number;
   /** The daemon's network door, when it has one: each run gets a member token for it. */
   memberAccess?: () => MemberAccess | null;
   /** The member API's socket, when it is open: each Claude Code run gets a member token for it. */
@@ -253,9 +252,6 @@ export type JobReport =
   | { id: number; state: "running"; job: Job; ms: number }
   | { id: number; state: "unknown" };
 
-/** How long a retire waits for a working member's run to finish before stopping it. */
-export const RETIRE_GRACE_MS = 30_000;
-
 function describe(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
@@ -289,8 +285,6 @@ export class BoardRuntime {
    */
   readonly #held = new Map<Handle, number>();
   readonly #working = new Map<Handle, Working>();
-  /** Members being retired: never woken again, even while their stopped run settles. */
-  readonly #retiring = new Set<Handle>();
   readonly #offAppend: () => void;
   /** Where the job engine writes this board's job facts: board events, numbered from the fold. */
   readonly #jobBook: JobBook;
@@ -322,7 +316,8 @@ export class BoardRuntime {
     });
     this.#jobBook = {
       next: () => this.fold.lastJob + 1,
-      write: (event) => {
+      write: (written) => {
+        const event = written.type === "job_ended" ? this.#routeJobEnd(written) : written;
         this.#store.appendBoard(this.id, [event]);
         // An end that is owed to someone is a message to them: it starts their run when they are in
         // none. No other job event wakes anybody.
@@ -447,6 +442,11 @@ export class BoardRuntime {
       throw new BoardError("ENOTFOUND", `no thread ${String(ref)} on ${formatBoardId(this.id)}; threads: ${known}`);
     }
     return thread;
+  }
+
+  /** True when `handle` is retired, or no member: a run of it is told nothing more. */
+  #retired(handle: Handle): boolean {
+    return this.fold.members.get(handle)?.retired !== null;
   }
 
   #activeMember(handle: Handle): FoldMember {
@@ -1020,55 +1020,103 @@ export class BoardRuntime {
   }
 
   /**
-   * Retires `handle` and every worker below it, deepest first. A working member is stopped first.
-   * `by` must be the human or a member up the target's owner chain.
+   * Who may retire `target`: the human, the system and a client retire anyone; a lead or a worker
+   * only a worker it owns, its own workers and theirs.
+   */
+  #mayRetire(by: Handle, target: FoldMember): boolean {
+    if (by === HUMAN || by === SYSTEM) return true;
+    const m = this.fold.members.get(by);
+    if (m === undefined) return false;
+    if (m.permission === "client") return true;
+    return target.permission === "worker" && this.fold.ownerChain(target.handle).includes(by);
+  }
+
+  /**
+   * Retires `handle` as `by`, with every active member below it (`#retire`). A member in a run is
+   * stopped at once, and its retire says "killed". `by` must be the human, a client, or a member up
+   * the owner chain of a worker. Returns every handle retired, `handle` last; none when it was retired
+   * already.
    */
   async retire(handle: Handle, by: Handle): Promise<Handle[]> {
     const target = this.fold.members.get(handle);
     if (target === undefined) throw new BoardError("ENOTFOUND", `no member @${handle} on ${formatBoardId(this.id)}`);
-    if (target.retired !== null) return [];
-    if (by !== HUMAN && by !== SYSTEM && !this.fold.ownerChain(handle).includes(by)) {
-      throw new BoardError("EPERM", `@${by} does not own @${handle} and cannot retire it`);
-    }
-    const order = [...this.fold.subtree(handle), handle];
-    for (const h of order) this.#retiring.add(h);
-    // A working member gets the grace period to finish its run (its report may still be on the way);
-    // only one that runs past it is stopped, and that retire says "killed". Never wait for our own run.
-    const grace = this.#deps.retireGraceMs ?? RETIRE_GRACE_MS;
-    const reasons = new Map<Handle, RetireReason>();
-    try {
-      await Promise.all(
-        order.map(async (h) => {
-          const working = this.#working.get(h);
-          if (working === undefined || h === by) {
-            reasons.set(h, "done");
-            return;
-          }
-          let timer: NodeJS.Timeout | undefined;
-          const finished = await Promise.race([
-            working.settled.then(() => true),
-            new Promise<boolean>((resolve) => {
-              timer = setTimeout(() => resolve(false), grace);
-            }),
-          ]);
-          clearTimeout(timer);
-          if (!finished) {
-            working.controller.abort();
-            await working.settled; // its trace is complete before the retire is written
-          }
-          reasons.set(h, finished ? "done" : "killed");
-        }),
+    if (!this.#mayRetire(by, target)) {
+      throw new BoardError(
+        "EPERM",
+        target.permission === "worker" ? `@${by} does not own @${handle} and cannot retire it` : `@${by} cannot retire @${handle}: only the human retires ${target.permission === "orchestrator" ? "a lead" : "a client"}`,
       );
-      // A retired member's commands go with it, waited for or not: nothing of it is left running.
-      const scope = formatBoardId(this.id);
-      await this.#deps.jobs.stopWhere((j) => j.scope === scope && order.includes(j.owner), by, "its member was retired");
-      const events: BoardEvent[] = order.map((h) => ({ type: "member_retired", handle: h, by, reason: reasons.get(h) ?? "done" }));
-      this.#commit(events);
-      await this.#tidyAfterRetire(order, by);
-    } finally {
-      for (const h of order) this.#retiring.delete(h);
     }
+    if (target.retired !== null) return [];
+    return this.#retire(handle, by, this.#working.has(handle) ? "killed" : "done");
+  }
+
+  /**
+   * Retires `handle` with `reason`, and every active member below it, deepest first, each "killed"
+   * when it is in a run and "done" when not. The log first: their `member_retired` and one system
+   * note, which wakes nobody, in the thread of the newest post `handle` wrote or was woken by, in one
+   * transaction. Then nothing of them is left running: their runs are stopped and their jobs, waited
+   * for or not, side by side. Then their worktrees go when clean and merged. Returns every handle
+   * retired, `handle` last.
+   */
+  async #retire(handle: Handle, by: Handle, reason: RetireReason): Promise<Handle[]> {
+    const target = this.fold.members.get(handle);
+    if (target === undefined || target.retired !== null) return [];
+    const children = this.fold.subtree(handle);
+    const order = [...children, handle];
+    const events: BoardEvent[] = children.map((h) => ({ type: "member_retired", handle: h, by, reason: this.#working.has(h) ? "killed" : "done" }));
+    events.push({ type: "member_retired", handle, by, reason });
+    const note = retireNote(handle, by, reason, children.length);
+    events.push({ type: "posted", thread: this.#latestThread(handle), author: SYSTEM, kind: "system", body: note, wake: [], refs: parseMentions(note), reply_to: null, origin: "system" });
+    this.#commit(events);
+    const runs = order.flatMap((h) => {
+      const w = this.#working.get(h);
+      return w === undefined ? [] : [w];
+    });
+    for (const w of runs) w.controller.abort();
+    // The jobs are stopped while the runs stop: a job that ignores SIGTERM takes its whole grace,
+    // and one stop after the other would add the graces up. Then whatever a run started while it
+    // was being stopped.
+    const scope = formatBoardId(this.id);
+    const theirs = (j: Job): boolean => j.scope === scope && order.includes(j.owner);
+    await Promise.all([...runs.map((w) => w.settled), this.#deps.jobs.stopWhere(theirs, by, "its member was retired")]);
+    await this.#deps.jobs.stopWhere(theirs, by, "its member was retired");
+    await this.#tidyAfterRetire(order, by);
     return order;
+  }
+
+  /** The thread of the newest post `handle` wrote or that names it in `wake`, of those not archived; #general when there is none. */
+  #latestThread(handle: Handle): number {
+    for (let i = this.fold.posts.length - 1; i >= 0; i--) {
+      const p = this.fold.posts[i]!;
+      if (this.fold.threads.get(p.thread)?.archived === true) continue;
+      if (p.author === handle || p.wake.includes(handle)) return p.thread;
+    }
+    return GENERAL_THREAD;
+  }
+
+  /**
+   * A job's end whose owner is retired, when the job ended by itself or while the daemon was down: it
+   * is owed also to the first active member up the owner chain, past retired ones, since its owner
+   * will not read it. A job that was stopped (with its member, by someone, at its time limit) is told
+   * only to the members it names.
+   */
+  #routeJobEnd(e: JobEndedEvent): JobEndedEvent {
+    if (e.ended === "stopped" || e.ended === "timed_out") return e;
+    const owner = this.fold.members.get(e.owner);
+    if (owner === undefined || owner.retired === null) return e;
+    const boss = this.#activeOwnerOf(e.owner);
+    if (boss === null || e.owed.includes(boss)) return e;
+    return { ...e, owed: [...e.owed, boss] };
+  }
+
+  /** The first active member up `handle`'s owner chain, walking through retired ones; null when there is none, or it is a client that cannot be woken. */
+  #activeOwnerOf(handle: Handle): Handle | null {
+    for (const h of this.fold.ownerChain(handle)) {
+      const m = this.fold.members.get(h);
+      if (m === undefined) return null;
+      if (m.retired === null) return m.permission === "client" && m.driver === null ? null : h;
+    }
+    return null;
   }
 
   // ------------------------------------------------------------ recovery
@@ -1097,7 +1145,7 @@ export class BoardRuntime {
             ? "the daemon was restarted while it ran"
             : "the daemon was not running when it ended, so how it ended is not known";
       this.#store.appendBoard(this.id, [
-        {
+        this.#routeJobEnd({
           type: "job_ended",
           job: job.id,
           owner: job.owner,
@@ -1117,7 +1165,7 @@ export class BoardRuntime {
           // starter of a job that was still waited for as well (its run is picked up again).
           owed: [...new Set([job.owner, ...job.joined])],
           remained: found?.remained ?? [],
-        },
+        }),
       ]);
       jobs.push(job.id);
     }
@@ -1160,7 +1208,7 @@ export class BoardRuntime {
       if (this.#stopping || this.fold.archived) return;
       for (const h of [...this.#delays.keys()]) if (this.fold.members.get(h)?.retired !== null) this.#delays.delete(h);
       for (const m of this.fold.activeMembers()) {
-        if (m.permission === "client" || this.#working.has(m.handle) || this.#retiring.has(m.handle)) {
+        if (m.permission === "client" || this.#working.has(m.handle)) {
           this.#delays.delete(m.handle);
           continue;
         }
@@ -1235,13 +1283,13 @@ export class BoardRuntime {
 
   /**
    * True when `handle` has stopped, as a wait counts it: it is retired (or no member), or it is in
-   * no run and nothing is waiting to start one. A member that is being retired is never woken again.
+   * no run and nothing is waiting to start one.
    */
   #stopped(handle: Handle): boolean {
     const m = this.fold.members.get(handle);
     if (m === undefined || m.retired !== null) return true;
     if (this.#working.has(handle)) return false;
-    if (m.permission === "client" || this.#retiring.has(handle)) return true;
+    if (m.permission === "client") return true;
     return this.#pending(handle).length === 0;
   }
 
@@ -1556,7 +1604,9 @@ export class BoardRuntime {
       if (env.seq <= from) continue;
       if (env.seq > to) break;
       if (env.event.type !== "job_ended" || deliverable(m.handle, env, this.fold) === null) continue;
-      out.push({ job: env.event.job, text: renderJobEnd(env.event, m.handle) });
+      const job = env.event.job;
+      const joined = this.#log.some((x) => x.event.type === "job_joined" && x.event.job === job && x.event.member === m.handle);
+      out.push({ job, text: renderJobEnd(env.event, m.handle, joined) });
     }
     return out;
   }
@@ -1681,7 +1731,7 @@ export class BoardRuntime {
    * when the run settles, so a crash delivers it again.
    */
   #inbox(m: FoldMember, working: Working): boolean {
-    if (this.#stopping || this.#retiring.has(m.handle) || working.sent <= working.to) return false;
+    if (this.#stopping || this.#retired(m.handle) || working.sent <= working.to) return false;
     const from = working.to;
     const to = working.sent;
     const given = this.#midRun(m, from, to);
@@ -1713,7 +1763,7 @@ export class BoardRuntime {
    * it is written when a session takes input (`#catchUp`), or else it wakes the member after the run.
    */
   #pushRange(handle: Handle, working: Working, upto: BoardSeq): void {
-    if (this.#stopping || this.#retiring.has(handle)) return;
+    if (this.#stopping || this.#retired(handle)) return;
     const from = Math.max(working.sent, working.to);
     if (upto <= from) return;
     const m = this.fold.members.get(handle);
@@ -1771,7 +1821,7 @@ export class BoardRuntime {
     return {
       waiting: () => {
         const w = this.#working.get(handle);
-        return w !== undefined && !this.#stopping && !this.#retiring.has(handle) && w.sent > w.to;
+        return w !== undefined && !this.#stopping && !this.#retired(handle) && w.sent > w.to;
       },
       onChange: (listener) => {
         this.#listeners.add(listener);
@@ -1816,12 +1866,7 @@ export class BoardRuntime {
 
     if (result.hold === true && !this.#stopping && this.fold.members.get(handle)?.retired === null) {
       this.#holdNotice(m, run, result.error ?? "usage limit", first);
-    } else if (
-      result.reason === "error" &&
-      !this.#stopping &&
-      !this.#retiring.has(handle) &&
-      this.fold.members.get(handle)?.retired === null
-    ) {
+    } else if (result.reason === "error" && !this.#stopping && !this.#retired(handle)) {
       this.#health(m, run, result.error ?? "unknown error", first);
     }
     this.schedule();

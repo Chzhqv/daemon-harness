@@ -1,6 +1,6 @@
 /**
  * Phase C: posts that arrive while a member works reach it mid-run (`inbox` trace events), a crash
- * after such a delivery loses nothing, and a retire lets a working run finish before it stops it.
+ * after such a delivery loses nothing, and a retire stops a working run at once.
  * What reaches a run mid-run is what is for it at once (a human's post, a job's end it is owed);
  * a post by an agent waits for the settle.
  */
@@ -23,7 +23,6 @@ let paths: StatePaths;
 let fake: FakeModel;
 let store: BoardStore;
 let hub: BoardHub;
-let graceMs: number;
 
 /** `foregroundWaitMs`: how long a shell call waits before its job moves to the background; unset, the engine's own. */
 function openHub(foregroundWaitMs?: number): BoardHub {
@@ -33,7 +32,6 @@ function openHub(foregroundWaitMs?: number): BoardHub {
     store,
     paths,
     logMessage: () => {},
-    retireGraceMs: graceMs,
     resolveModel: (): ResolvedModel => ({ id: "fake/fake-model", provider: { id: "fake", url: fake.url }, upstream: "fake-model" }),
     ...(foregroundWaitMs !== undefined ? { jobs: new Jobs({ logsDir: paths.jobsDir, recordsDir: paths.processGroupsDir, foregroundWaitMs, graceMs: 300 }) } : {}),
   });
@@ -59,7 +57,6 @@ beforeEach(async () => {
   paths = statePaths(join(root, "home"));
   await mkdir(paths.stateDir, { recursive: true });
   fake = await startFakeModel();
-  graceMs = 5000;
   hub = openHub();
 });
 
@@ -237,31 +234,16 @@ describe("mid-run inbox", () => {
   });
 });
 
-describe("retire waits for a working run", () => {
-  it("lets the run finish and records done", async () => {
-    fake.enqueueFor("You are @w1", { toolCalls: [call("c1", "shell", { command: "sleep 0.4" })] }, { text: "finished" });
-    const b = hub.create({ cwd: work });
-    b.addMember({ handle: "w1", permission: "worker", owner: "lead" });
-    b.post({ author: "lead", thread: "general", body: "go", wake: ["w1"] });
-    await until(() => has(b, "w1", "assistant_message"), "w1's shell call");
-    await b.retire("w1", "lead");
-    const settled = store.traceEnvelopes(b.id, "w1").at(-1)!.event;
-    expect(settled).toMatchObject({ type: "run_settled", reason: "done" });
-    expect(b.members().find((m) => m.handle === "w1")!.status).toMatchObject({ state: "retired", reason: "done" });
-  });
-
-  it("stops a run that outlasts the grace period and records killed", async () => {
-    graceMs = 100;
-    await hub.interruptAll();
-    hub.closeAll();
-    store.close();
-    hub = openHub();
+describe("a retire stops a working run at once", () => {
+  it("stops the run, which settles interrupted before the retire returns, and records killed", async () => {
     fake.enqueueFor("You are @w1", { toolCalls: [call("c1", "shell", { command: "sleep 30" })] });
     const b = hub.create({ cwd: work });
     b.addMember({ handle: "w1", permission: "worker", owner: "lead" });
     b.post({ author: "lead", thread: "general", body: "go", wake: ["w1"] });
     await until(() => has(b, "w1", "assistant_message"), "w1's shell call");
+    const t0 = Date.now();
     await b.retire("w1", "lead");
+    expect(Date.now() - t0).toBeLessThan(5000);
     expect(store.traceEnvelopes(b.id, "w1").at(-1)!.event).toMatchObject({ type: "run_settled", reason: "interrupted" });
     expect(b.members().find((m) => m.handle === "w1")!.status).toMatchObject({ state: "retired", reason: "killed" });
   });

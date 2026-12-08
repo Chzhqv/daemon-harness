@@ -310,8 +310,12 @@ function endTail(e: JobEndedEvent): string {
  * whose, then the line every command result starts with (exit code, time, folder), then its last
  * lines and where its whole output is. It never starts with "[": that marks standing context.
  */
-export function renderJobEnd(e: JobEndedEvent, to: Handle): string {
-  const whose = e.owner === to ? "which you started" : `which @${e.owner} started and you joined`;
+/**
+ * A job's end as the message `to` is given. `joined`: `to` ran the same command while it ran. One that
+ * neither started nor joined it is given it because its starter is retired.
+ */
+export function renderJobEnd(e: JobEndedEvent, to: Handle, joined: boolean): string {
+  const whose = e.owner === to ? "which you started" : joined ? `which @${e.owner} started and you joined` : `which @${e.owner} started; @${e.owner} is retired, so its end comes to you`;
   return `Job j${e.job} has ended: \`${cut(e.command, 200)}\`, ${whose}.\n${endLine(e)}${endTail(e)}`.replace(/\n$/, "");
 }
 

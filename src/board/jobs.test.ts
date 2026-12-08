@@ -233,14 +233,15 @@ describe("jobs on a board", () => {
     const below = background(b, "w2", "sleep 301");
     const leads = background(b, "lead", "sleep 302");
 
-    // Retire: the member's jobs and those of the workers below it, before the retire is written.
+    // Retire: the retire is written first, then the member's jobs and those of the workers below it
+    // are stopped; the retire returns once they have ended.
     await b.retire("w1", "lead");
     expect([alive(mine.pid), alive(below.pid), alive(leads.pid)]).toEqual([false, false, true]);
     const order = events(store, b.id).map((e) => (e.type === "job_ended" ? `ended ${e.job} ${String(e.stopped_by)}: ${String(e.reason)}` : e.type === "member_retired" ? `retired ${e.handle}` : ""));
     const retired = order.indexOf("retired w2");
-    expect(order.indexOf(`ended ${mine.id} lead: its member was retired`)).toBeGreaterThan(0);
-    expect(order.indexOf(`ended ${mine.id} lead: its member was retired`)).toBeLessThan(retired);
-    expect(order.indexOf(`ended ${below.id} lead: its member was retired`)).toBeLessThan(retired);
+    expect(retired).toBeGreaterThan(0);
+    expect(order.indexOf(`ended ${mine.id} lead: its member was retired`)).toBeGreaterThan(retired);
+    expect(order.indexOf(`ended ${below.id} lead: its member was retired`)).toBeGreaterThan(retired);
 
     // Archive: whatever is left on the board.
     await b.archive("human");

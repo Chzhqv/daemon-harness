@@ -21,8 +21,6 @@ export interface BoardHubOptions {
   resolveModel?: (id?: string) => ResolvedModel;
   /** For tests: model tiers without reading the config file. */
   modelTier?: (id: string) => number | null;
-  /** For tests: how long a retire waits for a working run. */
-  retireGraceMs?: number;
   /** For tests: the job engine, instead of one on `paths.jobsDir` with the usual waits and limits. */
   jobs?: Jobs;
   /** For tests: the Claude Code driver settings, instead of `[drivers.claude]` in the config. */
@@ -47,7 +45,6 @@ export class BoardHub {
   readonly #logMessage: (message: string) => void;
   readonly #resolve: (id?: string) => ResolvedModel;
   readonly #tier: (id: string) => number | null;
-  readonly #retireGraceMs: number | undefined;
   /** How long a wake by agent posts alone waits after the last of them, and at most after the first. */
   readonly agentWakeDelay: { ms: number; maxMs: number };
   readonly #boards = new Map<BoardId, BoardRuntime>();
@@ -66,7 +63,6 @@ export class BoardHub {
     this.#resolveOption = options.resolveModel !== undefined;
     this.#resolve = options.resolveModel ?? ((id) => this.#resolveFromConfig(id));
     this.#tier = options.modelTier ?? ((id) => this.#tierFromConfig(id));
-    this.#retireGraceMs = options.retireGraceMs;
     this.agentWakeDelay = { ms: options.agentWakeDelayMs ?? AGENT_WAKE_DELAY_MS, maxMs: options.agentWakeDelayMaxMs ?? AGENT_WAKE_DELAY_MAX_MS };
     this.jobs = options.jobs ?? new Jobs({ logsDir: this.#paths.jobsDir, recordsDir: this.#paths.processGroupsDir, log: this.#logMessage });
     this.#claude = options.claude;
@@ -178,7 +174,6 @@ export class BoardHub {
       providerIds: () => this.#fromConfig((c) => [...c.providers.keys()]) ?? [],
       agentWakeDelayMs: this.agentWakeDelay.ms,
       agentWakeDelayMaxMs: this.agentWakeDelay.maxMs,
-      ...(this.#retireGraceMs !== undefined ? { retireGraceMs: this.#retireGraceMs } : {}),
     });
   }
 

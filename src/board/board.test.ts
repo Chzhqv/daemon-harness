@@ -140,7 +140,9 @@ describe("lead, worker and back", () => {
       "lead:2:w1", // the brief, in #general
       "w1:2:lead", // the report
       "lead:1:human", // the answer
+      "system:2:", // the retire's note, in the thread of w1's newest post, waking nobody
     ]);
+    expect(b.posts().at(-1)!.body).toBe("retired @w1 · by @lead");
     const w1 = b.members().find((m) => m.handle === "w1")!;
     expect(w1.owner).toBe("lead");
     expect(w1.status).toMatchObject({ state: "retired", by: "lead", reason: "done" });
