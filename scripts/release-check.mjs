@@ -2,13 +2,13 @@
 /**
  * The release check: every suite in one command, one line per stage and a final PASS or FAIL.
  *
- *   node scripts/release-check.mjs [--real] [--baselines] [--verbose]      (npm run release-check -- ...)
+ *   node scripts/release-check.mjs [--real] [--baselines [--accuracy]] [--verbose]      (npm run release-check -- ...)
  *
  * Always: the typecheck, `npm test`, the acceptance test and the escape tests.
  * `--real` adds the suite against the real `claude` CLI, and `--baselines` the fixed boards on a
- * scratch daemon on port 7711 (trivial, real and accuracy-easy must pass; accuracy is printed as
- * MEASURED and does not gate the check, since it is the board built to be failed where the harness
- * or the model falls short); both cost a few cents. A measured stage whose output has no
+ * scratch daemon on port 7711 (trivial, real and accuracy-easy must pass); both cost a few cents.
+ * `--accuracy`, with `--baselines`, adds the accuracy board, an optional benchmark: it is printed
+ * as MEASURED and does not gate the check. A measured stage whose output has no
  * `task check:` line has measured nothing (the baseline crashed, or exited before it ran a board):
  * it is printed as FAIL and fails the check. A stage that is switched off is printed as NOT RUN,
  * never as passed.
@@ -27,10 +27,14 @@ import { fileURLToPath } from "node:url";
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const args = new Set(process.argv.slice(2));
 for (const a of args) {
-  if (!["--real", "--baselines", "--verbose"].includes(a)) {
+  if (!["--real", "--baselines", "--accuracy", "--verbose"].includes(a)) {
     process.stderr.write(`release-check: unknown option ${a}\n`);
     process.exit(2);
   }
+}
+if (args.has("--accuracy") && !args.has("--baselines")) {
+  process.stderr.write("release-check: --accuracy needs --baselines\n");
+  process.exit(2);
 }
 if (Number(process.versions.node.split(".")[0]) < 26) {
   process.stderr.write("release-check: needs Node 26: put .tools/node/bin first on PATH\n");
@@ -107,14 +111,14 @@ await stage("escape tests", "npm", ["run", "test:escape"]);
 if (args.has("--real")) await stage("real Claude", "npx", ["vitest", "run", "--config", "vitest.real.config.ts"], { DAEMON_REAL_CLAUDE: "1" });
 else off("real Claude", "switched off: these tests did not run and are not counted as passed (add --real)");
 if (args.has("--baselines")) {
-  // `accuracy-easy` passes every time on a sound harness, so it is a gate; `accuracy` is the board
-  // built to be failed where the harness or the model falls short (Haiku failed two runs of five
-  // before its last sentence was reworded and none of five since), so here it is only measured.
-  for (const task of ["trivial", "real", "accuracy-easy", "accuracy"]) {
+  // The three smoke boards are gates. `accuracy` is an optional benchmark: it runs only with
+  // `--accuracy`, and is then measured, never a gate.
+  for (const task of ["trivial", "real", "accuracy-easy", ...(args.has("--accuracy") ? ["accuracy"] : [])]) {
     const home = mkdtempSync(join(tmpdir(), "daemon-release-"));
     await stage(`baseline ${task}`, process.execPath, ["scripts/baseline.mjs", task, "--home", home, "--out", join(home, "ledger.json")], {}, task !== "accuracy");
     rmSync(home, { recursive: true, force: true });
   }
+  if (!args.has("--accuracy")) off("baseline accuracy", "switched off: an optional benchmark (add --accuracy)");
 } else off("baselines", "switched off: no board ran (add --baselines)");
 
 process.stdout.write(failed > 0 ? `release check: FAIL (${failed} stage${failed === 1 ? "" : "s"} failed)\n` : notRun > 0 ? `release check: PASS (${notRun} stage${notRun === 1 ? "" : "s"} not run)\n` : "release check: PASS\n");

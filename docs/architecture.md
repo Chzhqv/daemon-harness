@@ -779,11 +779,11 @@ daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     
   it a session someone else added. H1 and H5 as first written (the command exits at once) are
   a race between the child's `exec` and the engine's sweep, so the member probes use the form
   that is not. A `nohup ... &` child, which stays in the group, is stopped by both drivers.
-- `npm run release-check [-- --real] [-- --baselines] [-- --verbose]` (`scripts/release-check.mjs`):
+- `npm run release-check [-- --real] [-- --baselines [--accuracy]] [-- --verbose]` (`scripts/release-check.mjs`):
   the typecheck, `npm test`, acceptance and the escape tests, then with `--real` the real-Claude
   suite and with `--baselines` the fixed boards (`trivial`, `real` and `accuracy-easy` must pass;
-  `accuracy` is printed as `MEASURED` and does not gate the check, since it is the board built to be
-  failed where the harness or the model falls short; a measured stage whose output has no
+  `accuracy`, an optional benchmark, runs only with `--accuracy` as well, is printed as `MEASURED`
+  and does not gate the check; a measured stage whose output has no
   `task check:` line, because the baseline crashed or exited before it ran a board, is printed as
   `FAIL` and fails the check). One line per stage (`PASS`, `FAIL`, `MEASURED` or `NOT
   RUN`) and a last line `release check: PASS` or `FAIL`; a stage that is switched off is printed
@@ -828,7 +828,12 @@ daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     
   reason. The task now ends with "Start no work beyond these three features.", and Haiku passed
   five of five (in two of them the fault reached the lead, which fixed it; in three the shipping
   worker had already allowed for the coupon). Sonnet passed five of five on the earlier wording
-  and was not rerun. `accuracy-easy` is the earlier task (three planted bugs, two workers), which every
+  and was not rerun. Those counts are history: the harness does not try to improve model output,
+  so `accuracy` is now an optional benchmark, run only on request, and no task is tuned or held
+  to a pass rate. `trivial`, `real` and `accuracy-easy` are the smoke checks that the harness did
+  not break a real board; a failed one is a bug only if its cause is in the harness (a lost or
+  wrong delivery, a broken tool call, the set-up), and a model's mistake is recorded and ignored.
+  `accuracy-easy` is the earlier task (three planted bugs, two workers), which every
   model passes: it shows a harness that got worse, and does not tell models apart.
   `src/board/ledger.test.ts` reads a recorded baseline
   (`test/fixtures/baseline-claude-trace.json`) and checks the sums worked out by hand.
@@ -889,3 +894,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-07 | A Claude Code member's Bash runs on the job engine: the member plugin answers every Bash call from the daemon (`tool.run`), with Bash's own arguments and the engine's result, and TaskStop with a job id (`tool.call`); no command of a member reaches Claude Code's own shell, and no result holds a task id of Claude Code's. The plugin's requests have a 35 s limit of their own, and a cut or dropped request moves the job to the background. The briefing describes Bash and TaskStop from the tool catalog, and the line that said a run's leftovers are stopped is gone. `GetTask` is off the strict list. The escape probes run for a member's Bash too: H2, S1 and S1b are closed there; a child that left the command without its tag, and tmux, are not |
 | 2026-12-07 | A text for a member names a job's log only while the file exists: after an archive, which removes a board's logs, and a restore, the end of a job is sent with its last lines and no file that is gone |
 | 2026-12-08 | A waited job whose wait is over while it is already being stopped moves to the background like any other, so its end is owed to its starter; it used to stay in the foreground and end with nobody told, while the result promised a message. Found by a loaded test run: a command at its 200 ms limit, still being stopped at the test's 400 ms cut |
+| 2026-12-08 | The harness does not try to improve model output: `trivial`, `real` and `accuracy-easy` are smoke checks that it did not break a real board, a failed one is a bug only when its cause is in the harness, `accuracy` is an optional benchmark run on request (`release-check -- --baselines --accuracy`; plain `--baselines` no longer runs it), and no task is tuned or held to a pass rate |

@@ -20,9 +20,9 @@ Always put the pinned Node first: `export PATH=$PWD/.tools/node/bin:$PATH` (Node
 | `npm run test:acceptance` | Builds, then checks that a real daemon survives `kill -9`, and that one killed while a job runs stops the job's tree at its next start and records its end |
 | `DAEMON_REAL_CLAUDE=1 npx vitest run --config vitest.real.config.ts` | The Claude Code driver against the real `claude` CLI (costs a few cents); run it after changing `src/board/drivers/claude.ts`, `src/board/drivers/claude-plugin.ts`, `src/agent/tools/processes.ts`, or what answers a Claude Code member's Bash (`src/agent/tools/shell.ts`, the shell route of `src/daemon/member-api.ts`) |
 | `npm run build` | Builds `dist/`; the `daemon` command runs `dist/cli/main.js` |
-| `node scripts/baseline.mjs trivial\|real\|accuracy\|accuracy-easy` | Runs one fixed board on a scratch daemon and prints its ledger (failed tool calls by kind, how the shell was used), the share of shell commands that start with `cd`, the board's job counts (started, moved to the background, `job_joined` events, calls that joined, ends sent as a message) and, per member, its runs, failed tool calls and test-suite runs (a few cents); run `trivial` and `real` three times before and after a change that should save tokens and compare medians and the fixed counts. `accuracy` has three workers in worktrees, a brief the code contradicts and a fault only the merged result shows, with an objective check and the cause of each failure: run it five times with `--model haiku` (it passed five of five on the current wording, and three of five before the task's last sentence was reworded) and five with `--model sonnet`; a change that lowers it is not kept, whatever it saves. `accuracy-easy` is the earlier three-bug task, which every model passes |
+| `node scripts/baseline.mjs trivial\|real\|accuracy\|accuracy-easy` | Runs one fixed board on a scratch daemon and prints its ledger (failed tool calls by kind, how the shell was used), the share of shell commands that start with `cd`, the board's job counts (started, moved to the background, `job_joined` events, calls that joined, ends sent as a message) and, per member, its runs, failed tool calls and test-suite runs (a few cents); run `trivial` and `real` three times before and after a change that should save tokens and compare medians and the fixed counts. `accuracy` has three workers in worktrees, a brief the code contradicts and a fault only the merged result shows, with an objective check and the cause of each failure; it is an optional benchmark, run only when the user asks, and no change is kept or dropped by its pass rate. `accuracy-easy` is the earlier three-bug task, which every model passes. `trivial`, `real` and `accuracy-easy` are smoke checks that the harness did not break a real board (rule 8) |
 | `npm run test:escape` | The stray oracle's test and the escape probes; a known hole is an `it.fails` |
-| `npm run release-check` | Typecheck, `npm test`, acceptance and the escape tests, one line per stage and a final PASS or FAIL; `-- --real` adds the real-Claude suite, `-- --baselines` the fixed boards (`accuracy` is measured, not a gate, and fails only when it printed no `task check:` line: the baseline crashed or ran no board); a stage that is off is printed as NOT RUN |
+| `npm run release-check` | Typecheck, `npm test`, acceptance and the escape tests, one line per stage and a final PASS or FAIL; `-- --real` adds the real-Claude suite, `-- --baselines` the three smoke boards (`trivial`, `real`, `accuracy-easy`), `-- --baselines --accuracy` the `accuracy` benchmark as well (measured, not a gate; it fails only when it printed no `task check:` line: the baseline crashed or ran no board); a stage that is off is printed as NOT RUN |
 | `cd app && npx tsc --noEmit` | Typechecks the desktop app (its tests run with `npm test`) |
 | `cd app/src-tauri && cargo test` | Tests the app's Rust side |
 | `cd app && npm run e2e` | The app's window tests itself against a running daemon (one model call) |
@@ -51,6 +51,15 @@ new code.
    - Author commits as `chzhqv <nikitachzhkv@gmail.com>`. A coding agent that wrote the change may add
      itself as co-author with a `Co-Authored-By:` trailer.
 7. **Dependencies.** Add one only when it removes real work, and pin its exact version.
+8. **The harness does not try to improve model output.** Its job is to deliver every message,
+   result, job end and file change to the model correctly and completely, and to start, wait for
+   and stop things reliably. Model quality is the model's.
+   - Prove a mechanism with deterministic tests (the fake model, the fake Claude, loaded runs),
+     never with a real model's pass rate.
+   - `trivial`, `real` and `accuracy-easy` are smoke checks. A failed one is a bug only if its
+     cause is in the harness: a lost or wrong delivery, a broken tool call, the set-up. A model's
+     mistake is recorded and ignored.
+   - No task is tuned: no wording change, no new variant, no pass-rate target.
 
 ## Layout
 
