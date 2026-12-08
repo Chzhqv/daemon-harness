@@ -180,9 +180,10 @@ describe.runIf(enabled && process.platform === "linux")("real Claude Code: the m
 
     // Each command was a job of the board, started by the member.
     const spawned = store.boardEnvelopes(b.id).flatMap((e) => (e.event.type === "job_spawned" ? [e.event] : []));
-    const job = spawned.find((j) => j.command.includes("who.sh"));
-    expect(job, "the job of who.sh").toBeDefined();
-    expect(job!.owner).toBe("w1");
+    // A model may run a command twice: the script's file is of its last run, so any of them counts.
+    const who2 = spawned.filter((j) => j.command.includes("who.sh"));
+    expect(who2.length, "the jobs of who.sh").toBeGreaterThanOrEqual(1);
+    expect(who2.map((j) => j.owner)).toEqual(who2.map(() => "w1"));
     expect(spawned.some((j) => j.command.includes("exit 3"))).toBe(true);
     // The script's ancestors: the job's leader is directly below the daemon, and nothing between
     // the script and the daemon is Claude Code.
@@ -192,7 +193,7 @@ describe.runIf(enabled && process.platform === "linux")("real Claude Code: the m
       .map((l) => ({ pid: Number(l.slice(0, l.indexOf(" "))), name: l.slice(l.indexOf(" ") + 1) }));
     const daemon = chain.findIndex((p) => p.pid === process.pid);
     expect(daemon, `the daemon (pid ${process.pid}) among the script's ancestors: ${JSON.stringify(chain)}`).toBeGreaterThanOrEqual(1);
-    expect(chain[daemon - 1]!.pid).toBe(job!.pid);
+    expect(who2.map((j) => j.pid)).toContain(chain[daemon - 1]!.pid);
     expect(chain.slice(0, daemon).map((p) => p.name)).not.toContain("claude");
   });
 
