@@ -225,7 +225,7 @@ export function jsSchema(inner: readonly ToolSchema[]): ToolSchema {
       type: "object",
       properties: {
         code: { type: "string", description: "The body of an async function: statements, with await and return." },
-        timeoutMs: { type: "integer", description: `Stop after this many ms. Default ${JS_DEFAULT_TIMEOUT_MS}, at most ${JS_MAX_TIMEOUT_MS}.` },
+        timeout: { type: "integer", description: `A time limit in ms: the script is stopped when it has run this long. Default ${JS_DEFAULT_TIMEOUT_MS}, at most ${JS_MAX_TIMEOUT_MS}.` },
       },
       required: ["code"],
       additionalProperties: false,
@@ -233,13 +233,13 @@ export function jsSchema(inner: readonly ToolSchema[]): ToolSchema {
   };
 }
 
-/** Parses the js tool's arguments; null when they are not usable. */
+/** Parses the js tool's arguments (`code`, and `timeout` in ms); null when they are not usable. */
 export function jsArgs(args: unknown): { code: string; timeoutMs?: number } | null {
   if (typeof args !== "object" || args === null) return null;
   const a = args as Record<string, unknown>;
   if (typeof a["code"] !== "string") return null;
   const out: { code: string; timeoutMs?: number } = { code: a["code"] };
-  if (typeof a["timeoutMs"] === "number" && Number.isFinite(a["timeoutMs"])) out.timeoutMs = a["timeoutMs"];
+  if (typeof a["timeout"] === "number" && Number.isFinite(a["timeout"])) out.timeoutMs = a["timeout"];
   return out;
 }
 

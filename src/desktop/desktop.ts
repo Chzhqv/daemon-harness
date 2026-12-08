@@ -115,7 +115,7 @@ export const DESKTOP_ARGS = {
   desktop_screenshot: z.object({
     window: WindowRef.optional(),
     monitor: z.number().int().nonnegative().optional(),
-    delay_ms: z.number().int().min(0).max(10_000).optional(),
+    delay: z.number().int().min(0).max(10_000).optional(),
   }),
   desktop_windows: z.object({}),
   desktop_focus: z.object({ window: WindowRef }),
@@ -152,7 +152,7 @@ export const DESKTOP_SCHEMAS: readonly { name: DesktopToolName; description: str
       {
         window: windowProp,
         monitor: { type: "integer", description: "A monitor's number (0, 1, ...), from the list this tool prints." },
-        delay_ms: { type: "integer", description: "Wait this long first (at most 10000), e.g. for a page to load." },
+        delay: { type: "integer", description: "Wait this many ms first (at most 10000), e.g. for a page to load." },
       },
       [],
     ),
@@ -334,7 +334,7 @@ export class Desktop {
   }
 
   async #screenshot(key: string, a: z.infer<(typeof DESKTOP_ARGS)["desktop_screenshot"]>): Promise<string> {
-    if (a.delay_ms !== undefined && a.delay_ms > 0) await this.#sleep(a.delay_ms);
+    if (a.delay !== undefined && a.delay > 0) await this.#sleep(a.delay);
     const monitors = parseMonitors(await this.#run("xrandr", ["--listmonitors"]));
     let origin: Rect;
     let what: string;
@@ -399,7 +399,7 @@ export class Desktop {
     if (/^(https?|file):\/\//i.test(target) || (isAbsolute(target) && existsSync(target))) {
       if (args.length > 0) throw new DesktopError("EINVALID", "args go with a program, not a web address or file");
       this.#runner.launch("xdg-open", [target], this.#env());
-      return `opened ${target}. Take a screenshot (delay_ms helps while it loads).`;
+      return `opened ${target}. Take a screenshot (delay, in ms, helps while it loads).`;
     }
     if (!/^[A-Za-z0-9._+-]+$/.test(target)) {
       throw new DesktopError("EINVALID", `"${target}" is not a web address (https://...), an existing absolute path, or a program name`);
@@ -407,6 +407,6 @@ export class Desktop {
     const found = await this.#runner.run("sh", ["-c", 'command -v -- "$1"', "sh", target], this.#env());
     if (found.code !== 0) throw new DesktopError("EINVALID", `no program "${target}" on this computer`);
     this.#runner.launch(target, args, this.#env());
-    return `started ${target}${args.length > 0 ? ` ${args.join(" ")}` : ""}. Take a screenshot (delay_ms helps while it starts).`;
+    return `started ${target}${args.length > 0 ? ` ${args.join(" ")}` : ""}. Take a screenshot (delay, in ms, helps while it starts).`;
   }
 }

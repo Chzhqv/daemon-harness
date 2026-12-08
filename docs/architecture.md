@@ -284,7 +284,7 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     (`FOREGROUND_WAIT_MS`). Then, or when the caller goes away, the job moves to the background
     (`job_moved`), and the result says that the daemon moved it and gives the job id and the log
     file. A job in the background has no default time limit: `DEFAULT_TIMEOUT_MS` (120 s) holds
-    only while the starter still waits, so with the 25 s cut it never fires. A `timeoutMs` the
+    only while the starter still waits, so with the 25 s cut it never fires. A `timeout` (ms) the
     caller asked for, counted from the start, stops the job in the background too. A run that is
     stopped stops the command it still waits for ("its run was stopped"); a job in the background
     is no longer the run's and goes on after it.
@@ -318,7 +318,9 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   - **The `shell` result** starts with `exit <code>, <time>, cwd <folder>`. Without a code:
     `exit none (killed by SIGKILL)`, `exit none (timed out: ...)`, `exit none (stopped by @x: ...)`,
     `exit none (still running)`. Status comes from the exit code: anything but exit 0 is a failed
-    call. Arguments: `command`, `cwd`, `timeoutMs`, `fresh`; an argument it does not know is refused.
+    call. Arguments: `command`, `cwd`, `timeout`, `fresh`; an argument it does not know is refused.
+    A time limit is `timeout`, in ms, in every tool that has one (`shell`, `js`, `job_wait`, and a
+    Claude Code member's `Bash`).
   - A milestone-1 thread's jobs have scope `t<id>`. A thread has no board, so their facts are not
     kept as events: only the record and the log file.
 - **`js`** (`agent/tools/js.ts`): the model writes one short async script that calls its other tools
@@ -330,7 +332,7 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     `console.log`. A tool error becomes a throw the script can catch.
   - `member_spawn` and `member_retire` are left out, so starting and stopping workers is always a
     visible step.
-  - Limits: 64 MiB memory, 1 MiB stack, 60 s by default (`timeoutMs`, at most 600 s). Stopping the
+  - Limits: 64 MiB memory, 1 MiB stack, 60 s by default (`timeout`, in ms, at most 600 s). Stopping the
     run stops the script and every tool call it started.
   - The trace gets one `tool_result`: the return value, the console output, and the list of inner
     calls.

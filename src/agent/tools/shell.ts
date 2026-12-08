@@ -26,7 +26,8 @@ export interface ShellOutcome {
 const ArgsSchema = z.strictObject({
   command: z.string(),
   cwd: z.string().optional(),
-  timeoutMs: z.number().int().positive().optional(),
+  /** A time limit in ms: the one word and unit of every tool's time limit. */
+  timeout: z.number().int().positive().optional(),
   fresh: z.boolean().optional(),
 });
 
@@ -41,7 +42,7 @@ export async function shellTool(ctx: ShellContext, args: unknown): Promise<Shell
   const parsed = ArgsSchema.safeParse(args);
   if (!parsed.success) throw new ToolError("EARGS", parsed.error.message);
   if (ctx.signal.aborted) throw new ToolError("EABORTED", "the run was stopped before the command started");
-  const { command, timeoutMs, fresh } = parsed.data;
+  const { command, timeout, fresh } = parsed.data;
   const cwd = parsed.data.cwd === undefined ? ctx.cwd : resolvePath(ctx, parsed.data.cwd);
   const { engine, scope, book, owner } = ctx.jobs;
 
@@ -55,7 +56,7 @@ export async function shellTool(ctx: ShellContext, args: unknown): Promise<Shell
       cwd,
       foreground: true,
       ...(ctx.env !== undefined ? { env: ctx.env } : {}),
-      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      ...(timeout !== undefined ? { timeoutMs: timeout } : {}),
       ...(fresh !== undefined ? { fresh } : {}),
     });
   } catch (err) {

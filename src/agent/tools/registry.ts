@@ -82,7 +82,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       {
         command: prop("Command line run with bash -o pipefail -c in the thread environment.", "string"),
         cwd: prop("The folder to run this command in, relative to the thread cwd or absolute. Use it instead of `cd`.", "string"),
-        timeoutMs: prop("Stop the command and everything it started when it has run this many milliseconds, in the background too. Without it, a command that moved to the background has no time limit.", "integer"),
+        timeout: prop("A time limit in ms: the command and everything it started are stopped when it has run this long, in the background too. Without it, a command that moved to the background has no time limit.", "integer"),
         fresh: prop("Start the command even when the same command is already running in the same folder. Default false: join the running one.", "boolean"),
       },
       ["command"],

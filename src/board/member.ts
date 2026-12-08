@@ -381,7 +381,7 @@ export function memberTools(board: BoardRuntime, handle: Handle): ToolSet {
     run: async (ctx, name, args) => {
       if (name !== "js") return runOne(ctx, name, args);
       const a = jsArgs(args);
-      if (a === null) return { text: "EARGS: js takes {code: string, timeoutMs?: number}", isError: true };
+      if (a === null) return { text: "EARGS: js takes {code: string, timeout?: number}", isError: true };
       return runJs({
         code: a.code,
         ...(a.timeoutMs !== undefined ? { timeoutMs: a.timeoutMs } : {}),

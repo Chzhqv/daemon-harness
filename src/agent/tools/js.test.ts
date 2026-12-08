@@ -111,11 +111,11 @@ describe("runJs", () => {
   });
 
   it("parses its arguments and describes the tools it offers", () => {
-    expect(jsArgs({ code: "return 1", timeoutMs: 5 })).toEqual({ code: "return 1", timeoutMs: 5 });
+    expect(jsArgs({ code: "return 1", timeout: 5 })).toEqual({ code: "return 1", timeoutMs: 5 });
     expect(jsArgs({ nope: 1 })).toBeNull();
     const schema = jsSchema(TOOL_SCHEMAS);
     expect(schema.description).toContain("tools.read({path, offset?, limit?})");
-    expect(schema.description).toContain("tools.shell({command, cwd?, timeoutMs?, fresh?})");
+    expect(schema.description).toContain("tools.shell({command, cwd?, timeout?, fresh?})");
   });
 
   it("drives the real native tools", async () => {

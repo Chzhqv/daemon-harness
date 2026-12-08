@@ -353,7 +353,7 @@ export function claudeBriefing(tools: readonly PluginTool[], o: { codeMode: bool
   if (desktop.length > 0) {
     lines.push(
       `Desktop tools: ${desktop.map(signature).join("; ")}.`,
-      "desktop_screenshot prints the PNG's path: open it with Read to see it. Coordinates are pixels of the last screenshot. Example: desktop_open {target: \"https://example.com\"}, then desktop_screenshot {delay_ms: 2000}, then Read the printed path.",
+      "desktop_screenshot prints the PNG's path: open it with Read to see it. Coordinates are pixels of the last screenshot. Example: desktop_open {target: \"https://example.com\"}, then desktop_screenshot {delay: 2000}, then Read the printed path.",
     );
   }
   return lines.join("\n");

@@ -138,7 +138,7 @@ describe("shellTool status", () => {
     expect(signalled.isError).toBe(true);
 
     const t0 = Date.now();
-    const timedOut = await run("echo started; sleep 30", { timeoutMs: 300 });
+    const timedOut = await run("echo started; sleep 30", { timeout: 300 });
     expect(timedOut.text).toMatch(first("none (timed out: it ran past its time limit of 300 ms)"));
     expect(body(timedOut.text)).toBe("started\n");
     expect(timedOut.isError).toBe(true);
@@ -163,7 +163,7 @@ describe("shellTool on the engine", () => {
     // The tool keeps no process of its own: while a command runs, the engine lists it.
     const fifo = join(root, "go");
     (await import("node:child_process")).execFileSync("mkfifo", [fifo]);
-    const p = run(`cat ${fifo}`, { timeoutMs: 60_000 });
+    const p = run(`cat ${fifo}`, { timeout: 60_000 });
     await until(() => jobs.engine.running().length === 1, "the job");
     const job = jobs.engine.running()[0]!;
     expect([job.id, job.owner, job.command, job.foreground, job.timeoutMs]).toEqual([2, "tester", `cat ${fifo}`, true, 60_000]);
@@ -208,7 +208,7 @@ describe("shellTool on the engine", () => {
 
     // `fresh` starts the command although the same one is running; a limit that was asked for is named.
     await rm(go, { recursive: true });
-    const one = await run(command, { timeoutMs: 60_000 });
+    const one = await run(command, { timeout: 60_000 });
     expect(body(one.text)).toContain("as job j2 after waiting");
     expect(body(one.text)).toContain("it is stopped when it has run 60000 ms");
     const two = await run(command, { fresh: true });
@@ -220,7 +220,7 @@ describe("shellTool on the engine", () => {
 describe("shellTool timeout and abort", () => {
   it("escalates to SIGKILL when SIGTERM is ignored", async () => {
     const t0 = Date.now();
-    const r = await run('trap "" TERM; while :; do sleep 0.05; done', { timeoutMs: 300 });
+    const r = await run('trap "" TERM; while :; do sleep 0.05; done', { timeout: 300 });
     expect(r.text).toMatch(first("none (timed out: it ran past its time limit of 300 ms)"));
     expect(Date.now() - t0).toBeGreaterThanOrEqual(600); // the limit, then the grace
     expect(Date.now() - t0).toBeLessThan(6000);
@@ -293,7 +293,7 @@ describe("shellTool environment", () => {
   });
 
   it("throws EARGS for bad args, the old `workdir` among them: an argument it does not know is refused, not ignored", async () => {
-    for (const bad of [null, {}, { command: 1 }, { command: "x", timeoutMs: -1 }, { command: "x", cwd: 3 }, { command: "x", fresh: "yes" }, { command: "pwd", workdir: "sub" }]) {
+    for (const bad of [null, {}, { command: 1 }, { command: "x", timeout: -1 }, { command: "x", timeoutMs: 5 }, { command: "x", cwd: 3 }, { command: "x", fresh: "yes" }, { command: "pwd", workdir: "sub" }]) {
       const err = await shellTool(ctx, bad).catch((e: unknown) => e);
       expect(err).toBeInstanceOf(ToolError);
       expect((err as ToolError).code).toBe("EARGS");
@@ -320,7 +320,7 @@ describe("shellTool process-group record", () => {
   });
 
   it("is removed after a timeout and an abort", async () => {
-    await run("sleep 30", { timeoutMs: 200 });
+    await run("sleep 30", { timeout: 200 });
     expect(await records()).toEqual([]);
     const p = run("sleep 30");
     await recordName();
