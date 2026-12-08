@@ -19,6 +19,7 @@ import {
   type PostView,
   type RetireReason,
 } from "../proto/board.js";
+import { subtree } from "./retire.js";
 
 export interface FoldMember {
   handle: Handle;
@@ -29,7 +30,8 @@ export interface FoldMember {
   options: Record<string, unknown>;
   joined_seq: BoardSeq;
   joined_ms: number;
-  retired: { at_ms: number; by: Handle; reason: RetireReason } | null;
+  /** Its retire: when, by whom, why, and the seq of its `member_retired`. */
+  retired: { at_ms: number; seq: BoardSeq; by: Handle; reason: RetireReason } | null;
 }
 
 export interface FoldThread {
@@ -40,6 +42,8 @@ export interface FoldThread {
   participants: Participants;
   /** For an explicit list: the seq at which each handle joined. */
   joinedAt: Map<Handle, BoardSeq>;
+  /** Put away: left out of what members are told of the board's threads. A post into it opens it again. */
+  archived: boolean;
 }
 
 /** A job that has been spawned and has not ended. */
@@ -120,6 +124,7 @@ export class BoardFold {
           created_by: HUMAN,
           participants: [HUMAN],
           joinedAt: new Map([[HUMAN, env.seq]]),
+          archived: false,
         });
         this.threads.set(GENERAL_THREAD, {
           id: GENERAL_THREAD,
@@ -128,6 +133,7 @@ export class BoardFold {
           created_by: HUMAN,
           participants: ALL,
           joinedAt: new Map(),
+          archived: false,
         });
         break;
       case "thread_created": {
@@ -140,6 +146,7 @@ export class BoardFold {
           created_by: event.created_by,
           participants: event.participants === ALL ? ALL : [...event.participants],
           joinedAt,
+          archived: false,
         });
         break;
       }
@@ -170,7 +177,7 @@ export class BoardFold {
       case "member_retired": {
         const member = this.members.get(event.handle);
         if (member !== undefined && member.retired === null) {
-          member.retired = { at_ms: env.at_ms, by: event.by, reason: event.reason };
+          member.retired = { at_ms: env.at_ms, seq: env.seq, by: event.by, reason: event.reason };
         }
         // A retired member waits for nobody.
         this.waits.delete(event.handle);
@@ -322,19 +329,9 @@ export class BoardFold {
     return out;
   }
 
-  /** Active members whose owner chain contains `handle`, deepest first. */
+  /** Active members whose owner chain contains `handle`, deepest first, found through retired ones too. */
   subtree(handle: Handle): Handle[] {
-    const out: Handle[] = [];
-    const visit = (owner: Handle): void => {
-      for (const m of this.members.values()) {
-        if (m.owner === owner && m.retired === null && !out.includes(m.handle)) {
-          visit(m.handle);
-          out.push(m.handle);
-        }
-      }
-    };
-    visit(handle);
-    return out;
+    return subtree(this.members, handle);
   }
 }
 

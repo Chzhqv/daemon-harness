@@ -371,7 +371,7 @@ export class BoardRuntime {
   }
 
   memberStatus(m: FoldMember): MemberState {
-    if (m.retired !== null) return { state: "retired", ...m.retired };
+    if (m.retired !== null) return { state: "retired", at_ms: m.retired.at_ms, by: m.retired.by, reason: m.retired.reason };
     const w = this.#working.get(m.handle);
     return w !== undefined ? { state: "working", run: w.run, since: w.since } : { state: "waiting" };
   }
