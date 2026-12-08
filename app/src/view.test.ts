@@ -36,6 +36,8 @@ describe("traceLines", () => {
     expect(traceLines({ type: "context", kind: "job_end", text: end })[0]).toEqual({ kind: "context", text: "Told that a job ended: Job j3 has ended: `npm test`, which you started. exit 0, 41.2s, cwd /p ok", full: end });
     expect(traceLines({ type: "inbox", run: 2, text: end })[0]!.text).toMatch(/^A job ended mid-run: Job j3 has ended/);
     expect(traceLines({ type: "inbox", run: 2, text: "New posts on b1" })[0]!.text).toBe("New posts arrived mid-run: New posts on b1");
+    const sections = { type: "wake_sections", run: 2, at: "start", bytes: 130, sections: [{ name: "roster", bytes: 30 }, { name: "posts", bytes: 100 }], posts: { bodies: 1, headlines: 3, noted: 0, other_threads: 2 } };
+    expect(traceLines(sections)[0]).toEqual({ kind: "note", run: 2, text: "Given at the start: 130 bytes; 1 posts in full, 3 as headlines, 0 only counted", full: "roster: 30 bytes\nposts: 100 bytes" });
   });
 });
 

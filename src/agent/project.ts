@@ -267,12 +267,12 @@ export function findRefs(body: string, place: ProjectPlace): string[] {
   return out;
 }
 
-/** The referenced files of these bodies, ready to append to a wake prompt; "" when there are none. */
+/** The referenced files of these bodies, as a part of a wake prompt; "" when there are none. */
 export function refsText(bodies: readonly string[], place: ProjectPlace): string {
   const files: string[] = [];
   for (const b of bodies) for (const f of findRefs(b, place)) if (!files.includes(f)) files.push(f);
   if (files.length === 0) return "";
   const parts = files.map((f) => `--- ${f} ---\n${readCapped(f) ?? "(unreadable)"}`);
-  return ["", "Files referenced with @ in these posts:", "", ...parts].join("\n");
+  return ["Files referenced with @ in these posts:", "", ...parts].join("\n");
 }
 

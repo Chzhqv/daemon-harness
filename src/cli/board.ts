@@ -139,6 +139,12 @@ export function renderTraceEvent(raw: Raw): string {
     }
     case "inbox":
       return `  >> new posts ${String(e["from_board_seq"])}..${String(e["to_board_seq"])} delivered mid-run: ${oneLine(String(e["text"]), 100)}`;
+    case "wake_sections": {
+      const sections = ((e["sections"] as Raw[] | undefined) ?? []).map((x) => `${String(x["name"])} ${String(x["bytes"])}`).join(", ");
+      const p = (e["posts"] ?? {}) as Raw;
+      const posts = `${String(p["bodies"])} in full, ${String(p["headlines"])} as headlines, ${String(p["noted"])} in the closing note, ${String(p["other_threads"])} of threads it is not in`;
+      return `  < ${e["at"] === "inbox" ? "mid-run delivery" : "wake"}: ${String(e["bytes"])} bytes (${sections}); posts: ${posts}`;
+    }
     case "compacted":
       return `  == compacted ~${String(e["tokens_before"])} tokens into a ${String(e["summary"]).length}-char summary: ${oneLine(String(e["summary"]), 100)}`;
     case "model_switched":

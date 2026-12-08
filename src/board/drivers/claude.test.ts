@@ -203,7 +203,7 @@ describe("a Claude Code member", () => {
     expect(r!.hasToken).toBe(true);
 
     const events = store.traceEnvelopes(b.id, "w1").map((t) => t.event);
-    expect(events.map((e) => e.type)).toEqual(["run_started", "context", "context", "context", "assistant_message", "tool_result", "assistant_message", "run_settled"]);
+    expect(events.map((e) => e.type)).toEqual(["run_started", "context", "context", "wake_sections", "context", "assistant_message", "tool_result", "assistant_message", "run_settled"]);
     const session = events.find((e) => e.type === "context" && e.kind === "claude_session");
     expect(session).toMatchObject({ text: expect.stringMatching(/^sess-w1-\d+$/) });
     const calls = events.filter((e) => e.type === "assistant_message");

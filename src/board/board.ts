@@ -55,6 +55,7 @@ import {
   type RetireReason,
   type ThreadInfo,
   type TraceEnvelope,
+  type TraceEvent,
   type WaitEnd,
   type WakeReason,
 } from "../proto/board.js";
@@ -144,6 +145,32 @@ export const AGENT_WAKE_DELAY_MS = 2_000;
 export const AGENT_WAKE_DELAY_MAX_MS = 8_000;
 /** Most posts rendered into one wake prompt; older ones are summarised by count. */
 const WAKE_POSTS_MAX = 50;
+
+/** One named section of what a run is given, and its size in bytes. */
+type WakeSection = { name: string; bytes: number };
+/** One named part of the wake prompt, and its text. */
+type WakePart = { name: string; text: string };
+/** How the posts since the cursor were given: with their body, as a headline, counted in the closing note, or left out for their thread. */
+type WakePostCounts = { bodies: number; headlines: number; noted: number; other_threads: number };
+/** The wake prompt's text, its sections (their sizes add up to the text's), and how its posts were given. */
+type WakeText = { text: string; sections: WakeSection[]; posts: WakePostCounts };
+
+const byteSize = (text: string): number => Buffer.byteLength(text);
+/** Between two parts of a wake prompt. */
+const PART_GAP = "\n\n";
+
+/** The parts as one text, a blank line between two, and the size of each, its gap before it counted with it. */
+function joinParts(parts: readonly WakePart[]): { text: string; sections: WakeSection[] } {
+  return {
+    text: parts.map((p) => p.text).join(PART_GAP),
+    sections: parts.map((p, i) => ({ name: p.name, bytes: (i > 0 ? byteSize(PART_GAP) : 0) + byteSize(p.text) })),
+  };
+}
+
+/** The trace's record of what a wake (or an inbox delivery) held, section by section. */
+function wakeSections(run: number, at: "start" | "inbox", sections: readonly WakeSection[], posts: WakePostCounts): TraceEvent {
+  return { type: "wake_sections", run, at, bytes: sections.reduce((n, s) => n + s.bytes, 0), sections: [...sections], posts };
+}
 
 interface Working {
   run: number;
@@ -1251,8 +1278,15 @@ export class BoardRuntime {
       // appears or changes, so the trace holds exactly what the model read.
       for (const c of this.#changedContext(m, trace)) this.#store.appendTrace(this.id, handle, { type: "context", kind: c.kind, text: c.text });
       // Each job's end it is owed is a message of its own, before the posts.
-      for (const text of this.#jobEndTexts(m, from, to)) this.#store.appendTrace(this.id, handle, { type: "context", kind: JOB_END_KIND, text });
-      this.#store.appendTrace(this.id, handle, { type: "context", kind: "wake", text: this.#wakeText(m, from, to, resumed) });
+      const sections: WakeSection[] = [];
+      for (const end of this.#jobEnds(m, from, to)) {
+        this.#store.appendTrace(this.id, handle, { type: "context", kind: JOB_END_KIND, text: end.text });
+        sections.push({ name: `job j${end.job}`, bytes: byteSize(end.text) });
+      }
+      const wake = this.#wakeText(m, from, to, resumed);
+      this.#store.appendTrace(this.id, handle, { type: "context", kind: "wake", text: wake.text });
+      // What the wake held, section by section, so a board's wake bytes add up without a model.
+      this.#store.appendTrace(this.id, handle, wakeSections(run, "start", [...sections, ...wake.sections], wake.posts));
     } catch (err) {
       this.#working.delete(handle);
       this.#deps.logMessage(`${formatBoardId(this.id)} @${handle}: could not start run ${run}: ${describe(err)}`);
@@ -1413,13 +1447,13 @@ export class BoardRuntime {
   }
 
   /** The ends of jobs in (from, to] that are owed to `m` and that it was not given: one message each. */
-  #jobEndTexts(m: FoldMember, from: BoardSeq, to: BoardSeq): string[] {
-    const out: string[] = [];
+  #jobEnds(m: FoldMember, from: BoardSeq, to: BoardSeq): { job: number; text: string }[] {
+    const out: { job: number; text: string }[] = [];
     for (const env of this.#log) {
       if (env.seq <= from) continue;
       if (env.seq > to) break;
       if (env.event.type !== "job_ended" || deliverable(m.handle, env, this.fold) === null) continue;
-      out.push(renderJobEnd(env.event, m.handle));
+      out.push({ job: env.event.job, text: renderJobEnd(env.event, m.handle) });
     }
     return out;
   }
@@ -1436,21 +1470,27 @@ export class BoardRuntime {
     }
   }
 
-  #wakeText(m: FoldMember, from: BoardSeq, to: BoardSeq, resumed: boolean): string {
-    const lines: string[] = [];
+  /**
+   * The wake prompt of a run over (from, to], in sections: the note of an interrupted run, the end
+   * of a wait, the posts, and the files a human attached with `@`.
+   */
+  #wakeText(m: FoldMember, from: BoardSeq, to: BoardSeq, resumed: boolean): WakeText {
+    const parts: WakePart[] = [];
     if (resumed) {
-      lines.push(
-        "Your previous run was interrupted (the daemon stopped or crashed). Calls it was running lost their results. Check the current state before redoing work. The posts below are delivered again.",
-        "",
-      );
+      parts.push({
+        name: "interrupted",
+        text: "Your previous run was interrupted (the daemon stopped or crashed). Calls it was running lost their results. Check the current state before redoing work. The posts below are delivered again.",
+      });
     }
     // The end of a wait comes first: it says why this run started.
     const notes = this.#waitNotes(m, from, to);
-    if (notes.length > 0) lines.push(...notes, "");
+    if (notes.length > 0) parts.push({ name: "wait", text: notes.join("\n") });
     const posts = this.#postLines(m, from, to);
     // A run started by a job's end alone has no post to read.
-    lines.push(posts.length > 0 ? `New posts on ${formatBoardId(this.id)} since you last ran:` : `No new posts on ${formatBoardId(this.id)} since you last ran.`, ...posts);
-    return lines.join("\n");
+    const header = posts.lines.length > 0 ? `New posts on ${formatBoardId(this.id)} since you last ran:` : `No new posts on ${formatBoardId(this.id)} since you last ran.`;
+    parts.push({ name: "posts", text: [header, ...posts.lines].join("\n") });
+    if (posts.files !== "") parts.push({ name: "files", text: posts.files });
+    return { ...joinParts(parts), posts: posts.counts };
   }
 
   /** What `m` is told of the end of its waits in (from, to]: that all it waited for stopped, or that the time limit passed first. */
@@ -1472,22 +1512,17 @@ export class BoardRuntime {
   }
 
   /** The posts in (from, to] that `m` should read, rendered, plus the files a human attached with `@`. */
-  #postLines(m: FoldMember, from: BoardSeq, to: BoardSeq): string[] {
-    const visible = this.fold.posts.filter(
-      (p) =>
-        p.seq > from &&
-        p.seq <= to &&
-        p.author !== m.handle &&
-        (p.wake.includes(m.handle) || this.fold.wasParticipant(p.thread, m.handle, p.seq)),
-    );
+  #postLines(m: FoldMember, from: BoardSeq, to: BoardSeq): { lines: string[]; files: string; counts: WakePostCounts } {
+    const others = this.fold.posts.filter((p) => p.seq > from && p.seq <= to && p.author !== m.handle);
+    const visible = others.filter((p) => p.wake.includes(m.handle) || this.fold.wasParticipant(p.thread, m.handle, p.seq));
     const shown = visible.slice(Math.max(0, visible.length - WAKE_POSTS_MAX));
     const lines: string[] = [];
     if (shown.length < visible.length) lines.push(`(${visible.length - shown.length} older posts left out; use board_read to see them)`);
     for (const p of shown) lines.push("", renderPost(p, this.fold));
     // A human's `@path` brings the file's text along, read now and kept in the trace.
-    const refs = refsText(shown.filter((p) => p.author === HUMAN).map((p) => p.body), this.place(m));
-    if (refs !== "") lines.push(refs);
-    return lines;
+    const files = refsText(shown.filter((p) => p.author === HUMAN).map((p) => p.body), this.place(m));
+    const counts = { bodies: shown.length, headlines: 0, noted: visible.length - shown.length, other_threads: others.length - visible.length };
+    return { lines, files, counts };
   }
 
   /**
@@ -1500,12 +1535,22 @@ export class BoardRuntime {
     const from = working.to;
     const to = this.fold.head;
     // Each job's end is a message of its own; the end of a wait and the posts, when there are any, are one more.
-    const texts = this.#jobEndTexts(m, from, to);
+    const ends = this.#jobEnds(m, from, to);
+    const texts = ends.map((e) => e.text);
+    const sections: WakeSection[] = ends.map((e) => ({ name: `job j${e.job}`, bytes: byteSize(e.text) }));
+    const parts: WakePart[] = [];
     const notes = this.#waitNotes(m, from, to);
+    if (notes.length > 0) parts.push({ name: "wait", text: notes.join("\n") });
     const posts = this.#postLines(m, from, to);
-    const said = [...notes, ...(notes.length > 0 && posts.length > 0 ? [""] : []), ...(posts.length > 0 ? [`New posts arrived on ${formatBoardId(this.id)} while you were working:`, ...posts] : [])];
-    if (said.length > 0) texts.push(said.join("\n"));
+    if (posts.lines.length > 0) parts.push({ name: "posts", text: [`New posts arrived on ${formatBoardId(this.id)} while you were working:`, ...posts.lines].join("\n") });
+    if (posts.lines.length > 0 && posts.files !== "") parts.push({ name: "files", text: posts.files });
+    if (parts.length > 0) {
+      const said = joinParts(parts);
+      texts.push(said.text);
+      sections.push(...said.sections);
+    }
     for (const text of texts) this.#store.appendTrace(this.id, m.handle, { type: "inbox", run: working.run, from_board_seq: from, to_board_seq: to, text });
+    if (texts.length > 0) this.#store.appendTrace(this.id, m.handle, wakeSections(working.run, "inbox", sections, posts.counts));
     working.to = to;
     // The run goes on only for something it was given to read.
     return texts.length > 0;

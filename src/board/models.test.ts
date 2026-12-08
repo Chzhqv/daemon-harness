@@ -123,7 +123,7 @@ describe("fallback on a board", () => {
     b.post({ author: "lead", thread: "general", body: "go", wake: ["w1"] });
     await until(() => store.traceEnvelopes(b.id, "w1").some((t) => t.event.type === "run_settled"), "w1 to settle");
     const types = store.traceEnvelopes(b.id, "w1").map((t) => t.event.type);
-    expect(types).toEqual(["run_started", "context", "context", "model_switched", "assistant_message", "run_settled"]);
+    expect(types).toEqual(["run_started", "context", "context", "wake_sections", "model_switched", "assistant_message", "run_settled"]);
     const switched = store.traceEnvelopes(b.id, "w1").find((t) => t.event.type === "model_switched")!.event;
     expect(switched).toMatchObject({ from: "fake/flaky", to: "fake/claude-haiku" });
     const settled = store.traceEnvelopes(b.id, "w1").at(-1)!.event;

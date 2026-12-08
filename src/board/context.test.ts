@@ -235,8 +235,8 @@ describe("compaction on a board", () => {
     expect(after).not.toContain("lorem ipsum lorem ipsum");
 
     const types = store.traceEnvelopes(b.id, "lead").map((t) => t.event.type);
-    expect(types).toEqual(["run_started", "context", "context", "compacted", "assistant_message", "run_settled"]);
-    const c = store.traceEnvelopes(b.id, "lead")[3]!.event;
+    expect(types).toEqual(["run_started", "context", "context", "wake_sections", "compacted", "assistant_message", "run_settled"]);
+    const c = store.traceEnvelopes(b.id, "lead")[4]!.event;
     expect(c).toMatchObject({ type: "compacted", run: 1, model: "fake/fake-model" });
     expect(c.type === "compacted" ? c.tokens_before : 0).toBeGreaterThan(1500 * 0.7);
   });

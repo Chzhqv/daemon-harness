@@ -75,6 +75,14 @@ export function traceLines(event: Raw): TraceLine[] {
       const what = /^Job j\d+ has ended/.test(text) ? "A job ended mid-run" : "New posts arrived mid-run";
       return [at({ kind: "note", text: `${what}: ${oneLine(text, 120)}`, full: text })];
     }
+    case "wake_sections": {
+      // What it was given, by section: the sizes, and how the posts came.
+      const p = (event["posts"] ?? {}) as Raw;
+      const sections = ((event["sections"] as Raw[] | undefined) ?? []).map((x) => `${String(x["name"])}: ${String(x["bytes"])} bytes`).join("\n");
+      const what = event["at"] === "inbox" ? "Given mid-run" : "Given at the start";
+      const posts = `${String(p["bodies"])} posts in full, ${String(p["headlines"])} as headlines, ${String(p["noted"])} only counted`;
+      return [at({ kind: "note", text: `${what}: ${String(event["bytes"])} bytes; ${posts}`, full: sections })];
+    }
     case "compacted":
       return [at({ kind: "note", text: `Summarised its history (~${String(event["tokens_before"])} tokens)`, full: String(event["summary"]) })];
     case "model_switched":

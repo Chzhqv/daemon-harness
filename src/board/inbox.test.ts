@@ -78,9 +78,11 @@ describe("mid-run inbox", () => {
       "run_started",
       "context",
       "context",
+      "wake_sections",
       "assistant_message",
       "tool_result",
       "inbox",
+      "wake_sections",
       "assistant_message",
       "run_settled",
     ]);
@@ -110,7 +112,7 @@ describe("mid-run inbox", () => {
     b.post({ author: "human", thread: "main", body: "and question two", wake: ["lead"] });
     release();
     await until(() => has(b, "lead", "run_settled") && b.working === 0, "the run to settle");
-    expect(types(b, "lead")).toEqual(["run_started", "context", "context", "assistant_message", "inbox", "assistant_message", "run_settled"]);
+    expect(types(b, "lead")).toEqual(["run_started", "context", "context", "wake_sections", "assistant_message", "inbox", "wake_sections", "assistant_message", "run_settled"]);
     expect(count(b, "lead", "run_started")).toBe(1);
     expect(JSON.stringify(fake.requests[1]!.body.messages)).toContain("and question two");
   });

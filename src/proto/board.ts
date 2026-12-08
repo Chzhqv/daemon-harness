@@ -375,6 +375,28 @@ const TraceCompactedSchema = z.looseObject({
   tokens_before: z.number().int().nonnegative(),
 });
 
+/** A whole number of bytes or posts. */
+const Whole = z.number().int().nonnegative();
+
+/**
+ * What the board gave a run, by section: at its start (`at: "start"`), after the context rows of
+ * that start, and with each inbox delivery (`at: "inbox"`), after its inbox rows. Each section is
+ * named (`threads`, `roster`, `job j<n>`, `interrupted`, `wait`, `posts`, `files`) with its size in
+ * bytes, in the order given; `bytes` is their sum, the size of the texts of those rows. `posts` says
+ * how the posts since the cursor were given: with their body, as a one-line headline, counted in
+ * the closing note, or left out because the member is not in their thread. Standing project context
+ * (environment, instructions, skills, memory) is not part of the wake and is not listed.
+ */
+const TraceWakeSectionsSchema = z.looseObject({
+  type: z.literal("wake_sections"),
+  run: z.number().int().positive(),
+  at: z.enum(["start", "inbox"]),
+  bytes: Whole,
+  sections: z.array(z.looseObject({ name: z.string(), bytes: Whole })),
+  posts: z.looseObject({ bodies: Whole, headlines: Whole, noted: Whole, other_threads: Whole }),
+});
+export type WakeSectionsEvent = z.infer<typeof TraceWakeSectionsSchema>;
+
 const TraceRunSettledSchema = z.looseObject({
   type: z.literal("run_settled"),
   run: z.number().int().positive(),
@@ -390,6 +412,7 @@ export const TraceEventSchema = z.discriminatedUnion("type", [
   TraceModelSwitchedSchema,
   TraceCompactedSchema,
   TraceInboxSchema,
+  TraceWakeSectionsSchema,
   TraceAssistantSchema,
   TraceToolResultSchema,
   TraceRunSettledSchema,
