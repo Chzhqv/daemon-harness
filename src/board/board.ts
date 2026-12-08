@@ -1185,18 +1185,18 @@ export class BoardRuntime {
       return `passed: nothing was posted${armed !== undefined ? `, and your wait on ${list(armed.members)} is over` : ""}. End your run now with a short reply.`;
     }
     const members = [...new Set(wait.members.map((h) => h.trim().replace(/^@/, "")).filter((h) => h !== ""))];
-    if (me.permission === "worker") {
-      const foreign = members.find((h) => !this.fold.ownerChain(h).includes(handle));
-      if (foreign !== undefined) throw new BoardError("EPERM", `a worker waits only for members it started (its workers and theirs); @${foreign} is not one`);
-    }
     if (me.permission === "client") throw new BoardError("EPERM", "only agents may pass with `await`");
     if (members.length === 0) throw new BoardError("EINVALID", "`await` needs at least one member");
+    // The lead waits for anyone; a worker only for members it started, and theirs. Nobody waits for
+    // itself, or for a member that is retired or not on the board.
     for (const h of members) {
       const m = this.fold.members.get(h);
       const why = h === handle ? "that is you" : m === undefined ? "there is no such member on this board" : m.retired !== null ? "it is retired" : null;
-      if (why === null) continue;
+      if (why === null && (me.permission !== "worker" || this.fold.ownerChain(h).includes(handle))) continue;
       const can = me.permission === "worker" ? this.fold.subtree(handle) : this.fold.activeMembers().filter((x) => x.handle !== handle && x.permission !== "client").map((x) => x.handle);
-      throw new BoardError("EINVALID", `cannot await @${h}: ${why}; ${can.length > 0 ? `you can wait for ${list(can)}` : "there is nobody you can wait for"}`);
+      const hint = can.length > 0 ? `you can wait for ${list(can)}` : "there is nobody you can wait for";
+      if (why !== null) throw new BoardError("EINVALID", `cannot await @${h}: ${why}; ${hint}`);
+      throw new BoardError("EPERM", `cannot await @${h}: a worker waits only for members it started (its workers and theirs), and @${h} is not one; ${hint}`);
     }
     if (wait.timeout !== undefined && (!Number.isInteger(wait.timeout) || wait.timeout <= 0)) {
       throw new BoardError("EINVALID", "`timeout` is in ms: a whole number above 0");
