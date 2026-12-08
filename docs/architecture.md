@@ -191,7 +191,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   at most 2 s after SIGKILL, and returns what remained. A group is signalled only while the last
   process table showed a live member of it, so a group seen empty is never signalled again.
   Between table reads it looks at what it signalled directly (a group by a null signal, a process
-  by its start time): "nothing there" is certain and ends the wait at once; the whole table, which
+  by its start time): "nothing there" is certain and ends the wait at once, and a group found
+  without a member is dropped at that look; the whole table, which
   costs about 12 ms of the daemon's one thread, is read once to find the tree, at every fifth
   poll, and when the grace is over (`tableReads()` counts them).
 - A job's record carries a `job <scope> <n>` line too. It is removed when the job's whole tree is

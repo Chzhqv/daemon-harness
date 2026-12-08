@@ -349,6 +349,44 @@ it.runIf(process.platform === "linux")("a stop looks at what it signalled direct
   expect(tableReads() - again).toBe(1);
 });
 
+it.runIf(process.platform === "linux")("a group that one look finds without a member is never signalled again, even when the next look shows members", async () => {
+  // Two groups that ignore SIGTERM. One look is made to say that the first has no member, as it
+  // would for a group that ended and whose id another group then took. It must get no SIGKILL.
+  const stubborn = async (): Promise<number> => {
+    const c = spawn("/bin/sh", ["-c", 'trap "" TERM; echo ready; exec sleep 30'], { detached: true, stdio: ["ignore", "pipe", "ignore"] });
+    spawned.push(c);
+    await new Promise<void>((r) => c.stdout?.once("data", () => r()));
+    return c.pid as number;
+  };
+  const a = await stubborn();
+  const b = await stubborn();
+  const real = process.kill.bind(process);
+  const sent: [number, string | number][] = [];
+  let lied = false;
+  const spy = vi.spyOn(process, "kill").mockImplementation((pid: number, signal?: string | number) => {
+    sent.push([pid, signal ?? "SIGTERM"]);
+    if (pid === -a && signal === 0 && !lied) {
+      lied = true;
+      throw Object.assign(new Error("kill ESRCH"), { code: "ESRCH" });
+    }
+    return real(pid, signal);
+  });
+  try {
+    const r = await stopTree(a, [{ pid: b, pgid: b, start: processStartTime(b) as string }], 300, "proc");
+    expect(r).toEqual({ signalled: true, forced: true, remained: [] });
+  } finally {
+    spy.mockRestore();
+  }
+  expect(lied).toBe(true);
+  expect(sent).toContainEqual([-a, "SIGTERM"]);
+  expect(sent).toContainEqual([-b, "SIGKILL"]);
+  // After the look that found it empty, nothing more is sent to the first group: no signal, and no question.
+  const from = sent.findIndex(([pid, signal]) => pid === -a && signal === 0);
+  expect(sent.slice(from + 1).filter(([pid]) => pid === -a)).toEqual([]);
+  expect(processStartTime(a)).not.toBeNull(); // it was never killed: the test's own cleanup ends it
+  expect(processStartTime(b)).toBeNull();
+});
+
 it.runIf(process.platform === "linux" && hasPs && hasSetsid)("ps and /proc agree on a tree's shape", async () => {
   const { root } = await tree(`sleep 30 & echo $!; setsid sleep 30 & echo $!; (sleep 30 & echo $!; wait) & wait`, 3);
   const shape = (s: TableSource) =>

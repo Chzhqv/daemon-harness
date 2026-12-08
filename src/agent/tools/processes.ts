@@ -453,10 +453,18 @@ export async function stopTree(
    * process still runs, which is certain. True may be a zombie nobody has reaped yet, which only
    * a table tells from a live process. Reading a whole table at every poll costs about 12 ms of
    * this thread each time, so the table is read only now and then, and when a decision needs it.
+   *
+   * A group found without a member is dropped at that moment, for good: every group is asked at
+   * every look, so none that was once empty is still in the set when the next signal is sent.
    */
   const direct = source === "proc";
   const somethingThere = (): boolean => {
-    for (const g of groups) if (groupExists(g)) return true;
+    let there = false;
+    for (const g of [...groups]) {
+      if (groupExists(g)) there = true;
+      else groups.delete(g);
+    }
+    if (there) return true;
     for (const [pid, start] of pids) if (processStartTime(pid, source) === start) return true;
     return false;
   };
