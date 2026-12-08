@@ -172,6 +172,21 @@ function wakeSections(run: number, at: "start" | "inbox", sections: readonly Wak
   return { type: "wake_sections", run, at, bytes: sections.reduce((n, s) => n + s.bytes, 0), sections: [...sections], posts };
 }
 
+/**
+ * Whether a Claude Code member's run `run` is given `[you]` and every standing section, whatever its
+ * trace recorded before, read from the trace up to that run's start: "new" when the run starts a
+ * session, because the trace names none to resume (also after a run that recorded its sections but
+ * never got as far as Claude Code's first line). Null: it resumes a session that has been told them.
+ */
+export function claudeSessionFresh(trace: readonly TraceEnvelope[], run: number): "new" | null {
+  for (const t of trace) {
+    const e = t.event;
+    if (e.type === "run_started" && e.run >= run) break;
+    if (e.type === "context" && e.kind === CLAUDE_SESSION_KIND) return null;
+  }
+  return "new";
+}
+
 interface Working {
   run: number;
   since: number;
@@ -1277,8 +1292,10 @@ export class BoardRuntime {
       // Standing context (environment, instructions, skills, memory, the board's threads and
       // members) is recorded when it first appears or changes, so the trace holds exactly what the
       // model read. The threads and members are part of what the wake gives; the project's are not.
+      // A Claude Code session that holds none of it yet is given all of it, as rows of this run.
+      const all = m.driver === "claude" && claudeSessionFresh(trace, run) !== null;
       const sections: WakeSection[] = [];
-      for (const c of this.#changedContext(m, trace)) {
+      for (const c of this.#changedContext(m, trace, all)) {
         this.#store.appendTrace(this.id, handle, { type: "context", kind: c.kind, text: c.text });
         if ((BOARD_KINDS as readonly string[]).includes(c.kind)) sections.push({ name: c.kind, bytes: byteSize(c.text) });
       }
@@ -1465,9 +1482,9 @@ export class BoardRuntime {
 
   /**
    * The standing contexts whose text differs from the last one of their kind in the trace: the
-   * project's, then the board's threads and members.
+   * project's, then the board's threads and members. `all`: every one of them, changed or not.
    */
-  #changedContext(m: FoldMember, trace: readonly TraceEnvelope[]): { kind: string; text: string }[] {
+  #changedContext(m: FoldMember, trace: readonly TraceEnvelope[], all = false): { kind: string; text: string }[] {
     const last = new Map<string, string>();
     for (const t of trace) if (t.event.type === "context") last.set(t.event.kind, t.event.text);
     let project: { kind: string; text: string }[] = [];
@@ -1476,7 +1493,8 @@ export class BoardRuntime {
     } catch (err) {
       this.#deps.logMessage(`${formatBoardId(this.id)} @${m.handle}: could not read project context: ${describe(err)}`);
     }
-    return [...project, ...boardSections(this.fold, m.handle)].filter((c) => last.get(c.kind) !== c.text);
+    const now = [...project, ...boardSections(this.fold, m.handle)];
+    return all ? now : now.filter((c) => last.get(c.kind) !== c.text);
   }
 
   /**

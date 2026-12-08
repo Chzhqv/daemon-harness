@@ -19,6 +19,7 @@
  *                                 answers it: the board's stop, in the shape TaskStop's result has
  *   {"own": "<command>"}          a command this process runs itself: a process of Claude Code's own
  *   {"sleep": <ms>}               waits
+ *   {"quiet": <ms>}               as a run's first step: waits before its first line, the `init`
  *   {"error": "..."}              ends with an error result
  *   {"exit": <code>}              exits without a result
  *   {"total": <usd>}              the session's total cost the final result reports (default 0.0123)
@@ -73,6 +74,7 @@ const n = existsSync(counter) ? Number(readFileSync(counter, "utf8")) : 0;
 writeFileSync(counter, String(n + 1));
 const steps = (scenario[member] ?? [])[n] ?? [{ text: "nothing scripted" }];
 
+if (steps[0]?.quiet !== undefined) await new Promise((r) => setTimeout(r, steps[0].quiet));
 out({ type: "system", subtype: "init", model: "claude-fake-1", cwd: process.cwd() });
 let id = 0;
 let last = "";
