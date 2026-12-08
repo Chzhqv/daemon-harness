@@ -5,8 +5,9 @@
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
-import { createEnv, gateExists, isProcessAlive, readGatePid, slowCommand, waitFor } from "../helpers/harness.js";
+import { createEnv, gateExists, isProcessAlive, readGatePid, releaseGate, slowCommand, waitFor } from "../helpers/harness.js";
 import type { TestEnv } from "../helpers/harness.js";
 
 let env: TestEnv | undefined;
@@ -103,6 +104,67 @@ describe("acceptance: a daemon killed mid-job", () => {
     expect(ofType(t, "tool_result")[0]).toMatchObject({ call_id: "c1", is_error: true });
     expect(JSON.stringify(ofType(t, "assistant_message").at(-1))).toContain("picked up after the restart");
     // The command was not run a second time: one job on the board, and the gate was never released.
+    expect(ofType(await boardEvents(e, board), "job_spawned")).toHaveLength(1);
+
+    const stop = await e.run(["daemon", "stop"]);
+    expect(stop.code, stop.stderr.join("\n")).toBe(0);
+    await second.waitForExit(10_000);
+  });
+
+  it("C2. a write of a job's end that fails takes the daemon's fatal path: it stops as on SIGTERM and exits 1, and the next start records that job's end as recovery does", { timeout: 60_000 }, async () => {
+    const e = (env = await createEnv());
+    const command = slowCommand(e.gatesDir, "job");
+    e.fake.enqueueFor("You are @lead", { toolCalls: [{ id: "c1", name: "shell", arguments: { command } }] }, { text: "picked up after the restart" });
+
+    const first = await e.startDaemon();
+    const created = await e.run(["board", "new", "--cwd", e.workDir, "--driver", "daemon", "--", "run the job"]);
+    expect(created.code, created.stderr.join("\n")).toBe(0);
+    const board = created.stdout.join("").trim();
+    expect(board).toMatch(/^b\d+$/);
+    await waitFor(() => gateExists(e.gatesDir, "started", "job"), 15_000, "the job to run");
+    expect(ofType(await boardEvents(e, board), "job_spawned")).toHaveLength(1);
+
+    // Another connection takes the database's write lock, so the daemon's next write fails at once:
+    // its own connection does not wait for a lock. With the run waiting for its command, that next
+    // write is the job's end.
+    const db = new DatabaseSync(join(e.stateDir, "daemon.db"), { timeout: 5000 });
+    let exit: { code: number | null; signal: string | null };
+    try {
+      db.exec("BEGIN IMMEDIATE");
+      releaseGate(e.gatesDir, "job");
+      exit = await first.waitForExit(15_000, "the daemon to end after a failed write of a job event");
+    } finally {
+      db.exec("ROLLBACK");
+      db.close();
+    }
+    expect(exit).toEqual({ code: 1, signal: null });
+    const firstLog = readFileSync(join(e.stateDir, "daemon.log"), "utf8");
+    expect(firstLog).toMatch(new RegExp(`job ${board}/j1: could not record job_ended: database is locked`));
+    expect(firstLog).toMatch(new RegExp(`shutting down: job ${board}/j1: could not record job_ended`));
+
+    // The next start: the log still shows the job running, and recovery records its end.
+    const second = await e.startDaemon();
+    const ends = ofType(await boardEvents(e, board), "job_ended");
+    expect(ends).toHaveLength(1);
+    expect(ends[0]).toMatchObject({
+      job: 1,
+      owner: "lead",
+      command,
+      ended: "lost",
+      exit_code: null,
+      stopped_by: null,
+      reason: "the daemon was not running when it ended, so how it ended is not known",
+      delivered_to: [],
+      owed: ["lead"],
+      remained: [],
+    });
+    expect(readFileSync(join(e.stateDir, "daemon.log"), "utf8")).toMatch(new RegExp(`recovery: ${board} job j1: recorded its end`));
+
+    // The run the failure cut short was closed without moving the cursor, and the member ran again.
+    await waitFor(async () => ofType(await trace(e, board, "lead"), "run_settled").length === 2, 20_000, "the resumed run to settle");
+    const t = await trace(e, board, "lead");
+    expect(ofType(t, "run_settled").map((ev) => ev["reason"])).toEqual(["interrupted", "done"]);
+    expect(ofType(t, "run_started").map((ev) => (ev["trigger"] as { kind: string }).kind)).toEqual(["notified", "resumed"]);
     expect(ofType(await boardEvents(e, board), "job_spawned")).toHaveLength(1);
 
     const stop = await e.run(["daemon", "stop"]);

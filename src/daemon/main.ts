@@ -68,8 +68,8 @@ function writeStdout(text: string): Promise<void> {
 }
 
 /**
- * Runs the daemon until it has shut down. Resolves with the exit code (0). Rejects only when startup
- * fails, after giving the lock back.
+ * Runs the daemon until it has shut down. Resolves with the exit code: 0, or 1 when a failure it
+ * cannot go on from ended it (`fail`). Rejects only when startup fails, after giving the lock back.
  */
 export async function runDaemon(options: RunDaemonOptions = {}): Promise<number> {
   const paths = statePaths(options.home);
@@ -245,6 +245,13 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
     shutdownPromise ??= teardown(reason);
     return shutdownPromise;
   };
+  // A failure the daemon cannot go on from (a job's fact that could not be written): the same
+  // shutdown, and the process exits 1, as when startup fails. The next start's recovery takes over.
+  let exitCode = 0;
+  const fail = (reason: string): void => {
+    exitCode = 1;
+    void shutdown(reason);
+  };
 
   // A closed pipe on stdout or stderr must not kill the daemon.
   for (const name of ["stdout", "stderr"] as const) {
@@ -281,7 +288,7 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
 
     // 4. orphans
     // One job engine for the daemon: every command of a board member or a thread is one of its jobs.
-    const engine = new Jobs({ logsDir: paths.jobsDir, recordsDir: paths.processGroupsDir, log });
+    const engine = new Jobs({ logsDir: paths.jobsDir, recordsDir: paths.processGroupsDir, log, fatal: fail });
     jobs = engine;
     const threads = new ThreadRegistry({ paths, logMessage: log, jobs: engine });
     registry = threads;
@@ -401,5 +408,5 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
   } finally {
     removeHandlers();
   }
-  return 0;
+  return exitCode;
 }

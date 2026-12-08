@@ -126,6 +126,12 @@ export interface JobsOptions {
   /** `<stateDir>/process-groups`. */
   recordsDir: string;
   log?: (message: string) => void;
+  /**
+   * Called when a fact of a running job could not be written to its log (`job_joined`,
+   * `job_moved`, `job_stop`, `job_ended`): the log no longer says what became of the job. The
+   * daemon passes its shutdown, so that its next start records the job's end, as after a crash.
+   */
+  fatal?: (reason: string) => void;
   /** For tests. */
   foregroundWaitMs?: number;
   defaultTimeoutMs?: number;
@@ -229,6 +235,7 @@ interface Settings {
   logsDir: string;
   recordsDir: string;
   log: (message: string) => void;
+  fatal: (reason: string) => void;
   foregroundWaitMs: number;
   defaultTimeoutMs: number;
   graceMs: number;
@@ -413,7 +420,11 @@ export class Job {
     try {
       this.#book.write(event);
     } catch (err) {
-      this.#s.log(`job ${this.scope}/j${this.id}: could not record ${event.type}: ${describe(err)}`);
+      // The log no longer says what became of this job: the daemon's fatal path. Its next start
+      // records the end of every job the log still shows as running.
+      const why = `job ${this.scope}/j${this.id}: could not record ${event.type}: ${describe(err)}`;
+      this.#s.log(why);
+      this.#s.fatal(why);
     }
   }
 
@@ -686,6 +697,7 @@ export class Jobs {
       logsDir: options.logsDir,
       recordsDir: options.recordsDir,
       log: options.log ?? (() => {}),
+      fatal: options.fatal ?? (() => {}),
       foregroundWaitMs: options.foregroundWaitMs ?? FOREGROUND_WAIT_MS,
       defaultTimeoutMs: options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS,
       graceMs: options.graceMs ?? STOP_GRACE_MS,

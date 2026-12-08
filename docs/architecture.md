@@ -283,6 +283,12 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
 - A job's record carries a `job <scope> <n>` line too. It is removed when the job's whole tree is
   gone, not when the command exits; a record whose processes could not all be stopped is kept
   for the next start.
+- A fact of a running job that cannot be written to the log (`job_joined`, `job_moved`,
+  `job_stop`, `job_ended`; the store refused the write) ends the daemon: the engine logs it and
+  calls the daemon's shutdown (`fatal` of `Jobs`), the same one SIGTERM takes, and the process
+  exits 1, as when startup fails. The next start records the end of every job the log still shows
+  as running, as above (a job whose own end was the write that failed is `lost`). Other writes
+  that fail (a run's settle, a health post) are logged and the daemon goes on.
 
 ## 7. Boards, members and rules
 
@@ -864,8 +870,10 @@ daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     
   `test/helpers/fake-model.ts`, a scripted OpenAI-compatible server. Its `enqueueFor(tag, ...)` gives
   each agent its own script.
 - `npm run test:acceptance`: builds, then checks that a real daemon survives `kill -9` mid-run
-  (`daemon-survives.test.ts`), and that one killed mid-job stops the job's tree at the next start,
-  records the job's end on the board and resumes the member's run (`job-recovery.test.ts`).
+  (`daemon-survives.test.ts`), that one killed mid-job stops the job's tree at the next start,
+  records the job's end on the board and resumes the member's run, and that one whose write of a
+  job's end fails (another connection holds the database's write lock) stops, exits 1, and records
+  that end at its next start (`job-recovery.test.ts`).
 - The job engine's rules are tested by number: `src/jobs/jobs.test.ts` (1, 2, 4 to 8, and that a
   stopped, killed or closed job leaves no process), `src/jobs/log.test.ts` (a log cannot grow past
   its limit), `src/agent/tools/shell.test.ts` (3, 10), `src/board/jobs.test.ts` (9, 10 on a board
@@ -1037,3 +1045,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-08 | A wake gives whole only the posts for the member: one that wakes it or replies to one of its own. The other posts of its threads come as one-line headlines (thread, post, author, the first line cut at 140 characters, the body's size), and the posts of other threads not at all. One wake is at most 12 KiB: the job ends, the notes and the files count first, the oldest bodies become headlines on overflow, then the oldest headlines are counted in a closing note that names `board_read`; the limit of 50 posts is gone. Posts handed over mid-run follow the same rules. The board's threads and members are standing context (`threads`, `roster`), static facts only, sent once and again on a change. Each start and inbox delivery writes `wake_sections`, its sections and their sizes |
 | 2026-12-08 | A Claude Code session that is new, compacted or lost is given everything again: a run that starts a session gives `[you]` and every standing section, changed or not, also after a run that recorded them and started none; Claude Code's `compact_boundary` frame is recorded (`claude_compacted`) and the next run, which resumes the session, is given them again once; a lost session is known by seven phrases, read only in the failure of a run that resumed one (the error result's text, or stderr), never in a run that ended well, and what the new session is given again is written as rows of that run |
 | 2026-12-08 | A daemon-driver member's commands get the daemon's environment less the session markers and tokens of whatever started the daemon (`memberBaseEnv`), as a Claude Code member's already did: no `CLAUDECODE`, no `DAEMON_TOKEN` or member token of the daemon's own |
+| 2026-12-08 | A job's fact that cannot be written to the log (`job_joined`, `job_moved`, `job_stop`, `job_ended`) ends the daemon through its shutdown, exiting 1, and the next start's recovery records the job's end; before, the failure was only logged and the log went on showing the job as running |
