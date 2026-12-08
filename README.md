@@ -300,8 +300,9 @@ http = "127.0.0.1:7700"     # host:port; keep 127.0.0.1 unless other machines mu
   spawn any tier. OpenRouter calls ask for the real cost, so `usage.cost_usd_micros` is filled in.
 - Every command a daemon-driver agent runs with `shell` is a **job** of the daemon: it runs under
   `bash -o pipefail` in a process group of its own, and its output is written to
-  `~/.local/state/daemon-harness/jobs/b<board>/j<n>.log` (at most 8 MiB a job). Anything but exit 0
-  is a failed call. A command still running after 25 s goes on in the background, and the agent is
+  `~/.local/state/daemon-harness/jobs/b<board>/j<n>.log` (at most 8 MiB a job; removed once every
+  agent that started or joined the job was given all of its output, and with its board when that
+  is archived). Anything but exit 0 is a failed call. A command still running after 25 s goes on in the background, and the agent is
   told its job id and log file; running the same command again in the same folder joins it.
   `daemon board watch` shows each job's start and end. Jobs are stopped when their member is
   retired, their board is archived or the daemon stops. A daemon killed while a job runs stops

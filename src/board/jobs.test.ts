@@ -197,6 +197,29 @@ describe("jobs on a board", () => {
     expect(ends[1]).toMatchObject({ job: 2, ended: "timed_out", stopped_by: "system", reason: "it ran past its time limit of 5000 ms" });
   });
 
+  it("removes all of a board's job logs when the board is archived, and leaves another board's alone", async () => {
+    const { hub, store } = openHub();
+    const b = hub.create({ cwd: work, lead: false });
+    const other = hub.create({ cwd: work, lead: false });
+    const done = background(b, "w1", "echo kept for later");
+    const elsewhere = background(other, "w1", "echo of another board");
+    await Promise.all([done.ended(), elsewhere.ended()]);
+    const running = background(b, "w2", "echo started; exec sleep 300");
+    await until(() => existsSync(running.logPath) && readFileSync(running.logPath, "utf8") === "started\n", "the running job's output");
+    // Nobody was given either output, so both files are kept until now.
+    const dir = join(paths.jobsDir, `b${b.id}`);
+    expect(readdirSync(dir).sort()).toEqual(["j1.log", "j2.log"]);
+    expect(readFileSync(done.logPath, "utf8")).toBe("kept for later\n");
+
+    await b.archive("human");
+    expect(alive(running.pid)).toBe(false);
+    expect(existsSync(dir)).toBe(false);
+    // What the files held last is still in the board's log: each end carries its last lines.
+    expect(events(store, b.id).find((e) => e.type === "job_ended" && e.job === done.id)).toMatchObject({ ended: "exited", tail: "kept for later\n" });
+    expect(events(store, b.id).find((e) => e.type === "job_ended" && e.job === running.id)).toMatchObject({ ended: "stopped", reason: "the board was archived", tail: "started\n" });
+    expect(readFileSync(elsewhere.logPath, "utf8")).toBe("of another board\n");
+  });
+
   it("stops a retired member's jobs, an archived board's jobs, and every job when the daemon stops", async () => {
     const { hub, store } = openHub();
     const b = hub.create({ cwd: work, lead: false });

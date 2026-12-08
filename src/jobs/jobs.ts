@@ -28,7 +28,7 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Writable } from "node:stream";
 import {
@@ -500,9 +500,14 @@ export class Job {
     const output = readExcerpt(this.logPath, OUTPUT_BYTES);
     const tail = lastLines(this.logPath);
     const deliveredTo = [...new Set(this.#waiters.values())];
-    // A waiter that was given all of the output has no use for the file; anyone else may read it later.
+    // The file is of no more use only when every member the job concerns (the one that started
+    // it, and each that joined) was waiting and was given all of the output. Anyone else is told
+    // of the end later and reads the file then. A file that is gone already (its board was
+    // archived while the job could not be stopped) is not named either.
     const whole = !this.#log.cut && output.leftOut === 0;
-    const log = deliveredTo.length > 0 && whole ? null : this.logPath;
+    const everyone = [this.owner, ...this.#joined];
+    const allGiven = everyone.every((m) => deliveredTo.includes(m));
+    const log = (allGiven && whole) || !existsSync(this.logPath) ? null : this.logPath;
     if (log === null) removeFile(this.logPath);
     const end: JobEnded = {
       ended,
@@ -674,6 +679,18 @@ export class Jobs {
 
   logPath(scope: string, id: number): string {
     return join(this.#s.logsDir, scope, `j${id}.log`);
+  }
+
+  /**
+   * Removes every log file of a scope (a board that was archived). A job of it that is still
+   * running keeps writing to a file nobody can open, and its end then names no file.
+   */
+  removeLogs(scope: string): void {
+    try {
+      rmSync(join(this.#s.logsDir, scope), { recursive: true, force: true });
+    } catch (err) {
+      this.#s.log(`jobs: could not remove the logs of ${scope}: ${describe(err)}`);
+    }
   }
 
   /** The jobs that have not ended, of one scope or of all. */

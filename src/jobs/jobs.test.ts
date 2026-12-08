@@ -374,6 +374,44 @@ describe("the job engine", () => {
     expect(ended(small.job.id).log).toBeNull();
   });
 
+  it("6b. a log is removed only when every member that started or joined the job was given the whole output", async () => {
+    const jobs = engine();
+    const go = join(root, "go");
+    const command = (n: number): string => `echo out ${n}; while [ ! -e '${go}${n}' ]; do sleep 0.01; done; echo end ${n}`;
+
+    // The starter's wait was cut, so only the member that joined is given the end: the file stays for the starter.
+    const one = jobs.start(spec(command(1), { owner: "w1" }));
+    expect(await one.job.wait({ member: "w1", starter: true, capMs: 20 })).toMatchObject({ state: "running", moved: "wait_cut" });
+    expect(jobs.start(spec(command(1), { owner: "w2" })).joined).toBe(true);
+    const w2 = one.job.wait({ member: "w2", capMs: 60_000 });
+    mkdirSync(`${go}1`);
+    const first = await w2;
+    expect(first.state === "ended" && [first.end.output.text, first.end.output.leftOut, first.end.deliveredTo, first.end.log]).toEqual(["out 1\nend 1\n", 0, ["w2"], one.job.logPath]);
+    expect(readFileSync(one.job.logPath, "utf8")).toBe("out 1\nend 1\n");
+    expect(ended(one.job.id).log).toBe(one.job.logPath);
+
+    // Both wait when it ends and both are given all of it: nobody is left to read the file.
+    const two = jobs.start(spec(command(2), { owner: "w1" }));
+    expect(await two.job.wait({ member: "w1", starter: true, capMs: 20 })).toMatchObject({ state: "running", moved: "wait_cut" });
+    expect(jobs.start(spec(command(2), { owner: "w2" })).joined).toBe(true);
+    const both = [two.job.wait({ member: "w1", capMs: 60_000 }), two.job.wait({ member: "w2", capMs: 60_000 })];
+    mkdirSync(`${go}2`);
+    const [a] = await Promise.all(both);
+    expect(a?.state === "ended" && [[...a.end.deliveredTo].sort(), a.end.output.text, a.end.log]).toEqual([["w1", "w2"], "out 2\nend 2\n", null]);
+    expect(existsSync(two.job.logPath)).toBe(false);
+    expect(ended(two.job.id).log).toBeNull();
+
+    // The member that joined left before the end (its wait was cut): the starter being given it is not enough.
+    const three = jobs.start(spec(command(3), { owner: "w1", foreground: false }));
+    expect(jobs.start(spec(command(3), { owner: "w2" })).joined).toBe(true);
+    expect(await three.job.wait({ member: "w2", capMs: 20 })).toMatchObject({ state: "running", moved: null });
+    const w1 = three.job.wait({ member: "w1", capMs: 60_000 });
+    mkdirSync(`${go}3`);
+    const third = await w1;
+    expect(third.state === "ended" && [third.end.deliveredTo, third.end.output.leftOut, third.end.log]).toEqual([["w1"], 0, three.job.logPath]);
+    expect(readFileSync(three.job.logPath, "utf8")).toBe("out 3\nend 3\n");
+  });
+
   it("7. join: an identical command in the same cwd joins a job that runs in the background; fresh forces a new one", async () => {
     const jobs = engine();
     const runs = join(root, "runs");

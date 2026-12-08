@@ -86,7 +86,7 @@ methods as the CLI, over the network door.
 | `~/.local/state/daemon-harness/daemon.log`      | Daemon log: start, stop, recovery                                                     |
 | `~/.local/state/daemon-harness/threads/t<id>/`  | Milestone-1 thread logs                                                               |
 | `~/.local/state/daemon-harness/process-groups/` | Records of running jobs and Claude Code runs, so a crash's orphans can be killed |
-| `~/.local/state/daemon-harness/jobs/`           | The output of each job: `b<board>/j<n>.log` (`t<thread>/` for a milestone-1 thread), mode 0600, at most 8 MiB each; removed when a waiter was given the whole output |
+| `~/.local/state/daemon-harness/jobs/`           | The output of each job: `b<board>/j<n>.log` (`t<thread>/` for a milestone-1 thread), mode 0600, at most 8 MiB each; removed when every member that started or joined the job was given the whole output, and all of a board's when the board is archived |
 | `~/.local/state/daemon-harness/worktrees/`      | Git worktrees of members spawned with `workspace: "worktree"`: `b<board>/<handle>`   |
 | `~/.local/state/daemon-harness/token`           | The owner token for the HTTP/WebSocket door (mode 0600), made at first start          |
 | `~/.local/state/daemon-harness/screens/`        | Desktop screenshots, the last 10 per member: `b<board>-<handle>-<n>.png`              |
@@ -299,7 +299,11 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     `jobs/<scope>/j<n>.log`. Past 8 MiB the file gets a note where it was cut and, when the job
     ends, its last 64 KiB. A result carries at most 38,000 bytes of output, so the whole result
     stays under 40,000: the first half and the last half, with a line between them that counts
-    what was left out and names the file. A file whose whole content a waiter was given is removed.
+    what was left out and names the file. A file is removed when the job ends only if every
+    member the job concerns, the one that started it and each that joined, was waiting then and
+    was given all of the output; with anyone else still to be told, it is kept. Archiving a
+    board removes all of its job logs (`Jobs.removeLogs`): the last lines of each are in its
+    `job_ended`, which may still name a file that is gone.
   - **The `shell` result** starts with `exit <code>, <time>, cwd <folder>`. Without a code:
     `exit none (killed by SIGKILL)`, `exit none (timed out: ...)`, `exit none (stopped by @x: ...)`,
     `exit none (still running)`. Status comes from the exit code: anything but exit 0 is a failed
@@ -492,7 +496,7 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
 - **Wake guard:** 10 worker posts in a row in one thread, each waking someone, with no word from a
   human or lead, produce a system post that wakes the lead.
 - **Archive:** `board.archive` appends an `archived {by}` board event, then stops the board's runs
-  (they settle `interrupted`, so the cursor stays). While archived, `schedule` wakes nobody and
+  (they settle `interrupted`, so the cursor stays) and its jobs, and removes its job logs. While archived, `schedule` wakes nobody and
   `post` and `addMember` are refused. `board.restore` appends `restored {by}` and schedules again, so
   interrupted members resume. Nothing is deleted; `BoardInfo.archived` comes from the fold, so it
   survives a restart. `daemon board list` hides archived boards unless `--all`.

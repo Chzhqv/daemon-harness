@@ -1246,6 +1246,8 @@ export class BoardRuntime {
     await Promise.all(runs.map((w) => w.settled));
     const scope = formatBoardId(this.id);
     await this.#deps.jobs.stopWhere((j) => j.scope === scope, by, "the board was archived");
+    // An archived board's job logs are of no more use: the last lines of each are in its `job_ended`.
+    this.#deps.jobs.removeLogs(scope);
     return true;
   }
 
