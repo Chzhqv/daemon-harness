@@ -45,6 +45,8 @@ export function traceLines(event: Raw): TraceLine[] {
     case "context": {
       const text = String(event["text"] ?? "");
       const kind = String(event["kind"]);
+      // The end of a job the member started or joined: the daemon's message says it all.
+      if (kind === "job_end") return [{ kind: "context", text: `Told that a job ended: ${oneLine(text, 120)}`, full: text }];
       const label = kind === "wake" ? "Read the new posts" : kind === "claude_session" ? "Claude Code session" : `Read ${kind}`;
       return [{ kind: "context", text: `${label}: ${oneLine(text, 120)}`, full: text }];
     }
@@ -67,8 +69,12 @@ export function traceLines(event: Raw): TraceLine[] {
       const ok = event["is_error"] !== true;
       return [{ kind: ok ? "result" : "error", text: `${ok ? "←" : "✗"} ${oneLine(text, 140)} (${String(event["ms"])} ms)`, full: text }];
     }
-    case "inbox":
-      return [at({ kind: "note", text: `New posts arrived mid-run: ${oneLine(String(event["text"]), 120)}`, full: String(event["text"]) })];
+    case "inbox": {
+      // A job's end reaches a running member the same way a post does, in a row of its own.
+      const text = String(event["text"]);
+      const what = /^Job j\d+ has ended/.test(text) ? "A job ended mid-run" : "New posts arrived mid-run";
+      return [at({ kind: "note", text: `${what}: ${oneLine(text, 120)}`, full: text })];
+    }
     case "compacted":
       return [at({ kind: "note", text: `Summarised its history (~${String(event["tokens_before"])} tokens)`, full: String(event["summary"]) })];
     case "model_switched":
