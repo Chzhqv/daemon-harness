@@ -211,13 +211,14 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
        the member was in when it was posted is one headline: `#thread · post N · @author (kind):`,
        the first line cut at 140 characters, and the size of the body (`(512 B)`). A post of a
        thread it is not in is left out, and so are its own. `board_read` reaches them all, and the
-       member's prompt says so once.
+       member's prompt says once that `board_read` with their seqs shows the one-line posts.
      - One start gives at most `WAKE_BUDGET`, 12 KiB, counted in bytes. The board's sections sent,
        the ends of jobs, the notes and the files count first; the posts get the rest, never less
        than `WAKE_POSTS_FLOOR`, 2 KiB. The project's standing context does not count.
      - When the posts do not fit, the oldest bodies become headlines first, and the newest keep
        theirs. When the headlines still do not fit, the oldest are left out, and a closing note
-       says how many and names `board_read`. Nothing is left out without that note.
+       says how many and the read that starts with them: `board_read since=N`, N the seq just
+       before the first left out. Nothing is left out without that note.
 4. **Run** (`#drive` → `runLoop`):
    - **a.** rebuild the messages from the trace
    - **b.** compact first if they are past 70% of the window
@@ -327,10 +328,30 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     finished jobs (and, for a lead, the end of a wait) wake the member.
 - **What a member is told of the board:** every prompt names `#main` and `#general` and says once
   that a post that wakes the member or replies to one of its own comes whole, and the other new
-  posts of its threads one line each, which `board_read` shows whole. The board's threads and
-  members reach it as the `threads` and `roster` context (section 5, step 3), once and again when
-  they change; `board_read` lists the active members with their state (`@w1 (worker, working)`) at
-  each call, and `board_sql` has views of both.
+  posts of its threads one line each, with their seq, which `board_read` with `seqs` shows. The
+  board's threads and members reach it as the `threads` and `roster` context (section 5, step 3),
+  once and again when they change; `board_read` lists the active members with their state
+  (`@w1 (worker, working)`) at each call, and `board_sql` has views of both.
+- **`board_read`** (`readBoard` in `member.ts`, the same text from both drivers): the posts its
+  arguments match, oldest first, as one text of at most 8 KiB (`READ_MAX`).
+  - Arguments: `thread` (slug or id), `seqs`, `since` (posts after that seq), `only_waking_me`
+    (posts that wake the reader: `postWakes`, so never its own), `offset` (skip that many of the
+    matching posts) and `max_bytes` (a smaller bound, held between 512 and 8 KiB).
+  - The text starts with the `members:` line and a blank line, then `[no post #N]` for each seq
+    asked for that is no post, then the posts as a wake renders them, a blank line between two.
+    Both lines count inside the bound: each takes at most half of what is left after the room for
+    a cut post's note, and a members line that does not fit ends with how many more and the
+    `board_sql` query that lists them.
+  - Posts are added while they fit in the bound less 96 bytes kept for the mark. A read that stops
+    before the last matching post ends with `[… N more posts: board_read offset=K]`; reading on
+    from each mark, with the same other arguments, gives every post once. New posts come at the
+    end, so an offset stays good.
+  - A first post that does not fit is shown cut at a character's start, 128 bytes kept for the
+    note `[#N cut: K of L bytes shown; the rest: board_sql "SELECT substr(body, P) FROM posts
+    WHERE seq = N"]`, P the first character not shown: `board_sql` gives at most 300 characters
+    of a cell, so the query starts where the cut did.
+  - No post matched: `(no posts)`; an offset past the last: `(no posts at offset K of N)`. Nothing
+    is left out without a mark.
 - **The spawn tool is built for each member** (`spawnSchema(offer)` in `member.ts`, from
   `BoardRuntime.spawnOffer(handle)`), so its schema offers only what the board would accept:
   - `driver` is there only when both drivers can run. Claude Code needs the member socket (always open); the daemon
@@ -744,6 +765,10 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
 - **`board_sql`** (`sql.ts`): one read-only SELECT over the member's own board.
   - It runs in a worker thread with its own `readOnly` connection. The connection is stopped after
     5 s (`SQL_TIMEOUT_MS`), so a runaway query never blocks the daemon.
+  - The connection waits up to 500 ms (`SQL_BUSY_MS`) for a database another connection holds,
+    then fails with `EBUSY: the database was busy for 500 ms (database is locked); run the query
+    again`. In WAL mode a writer does not keep it out; a connection in exclusive locking mode
+    does.
   - It can see only TEMP views limited to that board:
     - `posts` (`seq`, `thread`, `thread_slug`, `author`, `kind`, `body`, `wake`, `reply_to`, `at_ms`)
     - `threads`
@@ -754,6 +779,7 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   - An SQLite authorizer refuses everything else: the raw tables, other boards, `PRAGMA`, `ATTACH`,
     and any write.
   - It returns at most 200 rows (`SQL_MAX_ROWS`) as a `|` table, and says when there were more.
+    A cell longer than 300 characters is cut, with `…`.
 - **Tiers:** a worker may spawn only a model on a strictly lower tier than its own (haiku/flash 1 <
   sonnet 2 < opus/fable/-pro 3, extendable in config). A lead may spawn any tier.
 - **Retire:** a member can be retired by the human, the system, or anyone in its owner chain. Retire
@@ -763,8 +789,16 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   - Only a run that outlasts the grace period is stopped, and that retire says `killed`.
   - The schema's third reason, `idle` (`RetireReasonSchema`), is declared and never written.
   - A member being retired gets no new posts.
-- **Wake guard:** 10 worker posts in a row in one thread, each waking someone, with no word from a
-  human or lead, produce a system post that wakes the lead.
+- **Wake guard** (`#wakeGuard` in `board.ts`): after each worker post that wakes someone, the
+  thread's streak is counted back from the newest post, up to 10 (`WAKE_GUARD_STREAK`): a worker
+  post that wakes someone counts, one that wakes nobody neither counts nor breaks it, and any
+  other post (by the human, a lead, the system or a client) ends it. At 10, a system post in that
+  thread wakes the author's lead, the first orchestrator up its owner chain, and nobody else:
+  "[wake-guard] 10 agent-to-agent wakes in a row in #slug with no post from the lead or the human.
+  @lead: check whether this exchange is converging; any post of yours here resets the count." The
+  notice ends the streak, so a loop that goes on tells the lead again at the next ten. When that
+  lead is retired, or the author has none, nobody is told, and the next waking post is checked
+  again.
 - **Archive:** `board.archive` appends an `archived {by}` board event, then stops the board's runs
   (they settle `interrupted`, so the cursor stays) and its jobs, and removes its job logs. While archived, `schedule` wakes nobody and
   `post` and `addMember` are refused. `board.restore` appends `restored {by}` and schedules again, so
@@ -1110,3 +1144,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-08 | A daemon-driver member's commands get the daemon's environment less the session markers and tokens of whatever started the daemon (`memberBaseEnv`), as a Claude Code member's already did: no `CLAUDECODE`, no `DAEMON_TOKEN` or member token of the daemon's own |
 | 2026-12-08 | A job's fact that cannot be written to the log (`job_joined`, `job_moved`, `job_stop`, `job_ended`) ends the daemon through its shutdown, exiting 1, and the next start's recovery records the job's end; before, the failure was only logged and the log went on showing the job as running |
 | 2026-12-08 | A member at work is told at once of what is for it at once: a post that wakes it by the human, the system or a client, the end of a job it is owed, the end of its wait. It is told the log since what it was last told, up to that event; a post by an agent tells it nothing and waits for the settle. The daemon driver takes it between model calls, and no longer hands over every new post. A Claude Code run keeps stdin open (`--replay-user-messages`) and is written the range as one user frame, recorded as `inbox` rows when the session replays it; a result that leaves a frame unread is held 5 s for the turn that reads it, then final, and the run's process is stopped. The cursor moves only past what the run read: a frame never read wakes the member again, once |
+| 2026-12-08 | A post or a loop cannot flood a member. `board_read` gives the posts its arguments match (`thread`, `seqs`, `since`, `only_waking_me`, `offset`, `max_bytes`) oldest first, in at most 8 KiB with its members line, ends a read that stops early with `[… N more posts: board_read offset=K]`, and shows a first post too large to fit cut, with the `board_sql` query that reads the rest; `limit` and "the newest posts" are gone, and a wake's closing note names `board_read since=N`. The wake guard tells the lead as soon as a thread's streak of waking worker posts reaches ten, checking again at every later one, so a tenth post by a worker with no lead no longer puts the notice off by ten. `board_sql` waits up to 500 ms for a busy database and then fails with `EBUSY` |

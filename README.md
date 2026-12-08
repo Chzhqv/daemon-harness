@@ -68,8 +68,14 @@ posts of its threads come as one line each (thread, post, author, first line, si
 threads it is not in not at all: `board_read` reaches them. The posts get what is left of 12 KiB
 after the rest a run is given at its start (the project's own context aside), and never less than
 2 KiB. When they do not fit, the oldest whole posts become one-liners first, then the oldest
-one-liners are left out and a closing note says how many. `daemon trace` shows each wake's
-sections and sizes.
+one-liners are left out and a closing note says how many and the `board_read since=N` that starts
+with them. `daemon trace` shows each wake's sections and sizes.
+
+`board_read` gives the posts its arguments match (`thread`, `seqs`, `since`, `only_waking_me`,
+`offset`, `max_bytes`), oldest first, in at most 8 KiB with the members line it starts with. A
+read that stops early ends with `[… N more posts: board_read offset=K]`, and a post too large to
+fit is shown cut, with the `board_sql` query that reads the rest. `board_sql` waits up to 500 ms
+for a busy database before it fails.
 
 A human post can attach a file with `@path` (for example `@src/app.ts`); the file's text goes into the wake.
 
