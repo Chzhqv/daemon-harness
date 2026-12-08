@@ -129,9 +129,10 @@ describe.each(sources)("the process table from %s", (source) => {
     const { root, pids: [inGroup, ownGroup] } = await tree(`sleep 30 & echo $!; setsid sleep 30 & echo $!; wait`, 2);
     await until(() => descendants(root.pid as number, processTable(source)).length >= 2, "the tree");
     const r = await stopTree(root.pid, [{ pid: escaped as number, pgid: escaped as number, start: knownStart }], 1000, source);
-    expect(r).toEqual({ signalled: true, forced: false });
+    expect(r).toEqual({ signalled: true, forced: false, remained: [] });
+    // Gone when stopTree resolves: no wait here.
     for (const p of [root.pid as number, inGroup as number, ownGroup as number, escaped as number]) {
-      await until(() => processStartTime(p, source) === null, `pid ${p} to end`);
+      expect(processStartTime(p, source), `pid ${p}`).toBeNull();
     }
   });
 
@@ -167,7 +168,7 @@ describe.each(sources)("the process table from %s", (source) => {
     });
     spawned.push(polite);
     await new Promise((r) => polite.stdout?.once("data", r));
-    expect(await stopTree(polite.pid, [], 2000, source)).toEqual({ signalled: true, forced: false });
+    expect(await stopTree(polite.pid, [], 2000, source)).toEqual({ signalled: true, forced: false, remained: [] });
     expect(existsSync(marker) && readFileSync(marker, "utf8").trim()).toBe("bye");
 
     const stubborn = spawn("/bin/sh", ["-c", `trap '' TERM; echo ready; while :; do sleep 0.1; done`], {
@@ -177,9 +178,35 @@ describe.each(sources)("the process table from %s", (source) => {
     spawned.push(stubborn);
     await new Promise((r) => stubborn.stdout?.once("data", r));
     const t0 = Date.now();
-    expect(await stopTree(stubborn.pid, [], 300, source)).toEqual({ signalled: true, forced: true });
+    expect(await stopTree(stubborn.pid, [], 300, source)).toEqual({ signalled: true, forced: true, remained: [] });
     expect(Date.now() - t0).toBeGreaterThanOrEqual(280);
-    await until(() => processStartTime(stubborn.pid as number, source) === null, "the stubborn one to end");
+    expect(processStartTime(stubborn.pid as number, source)).toBeNull(); // gone when stopTree resolves
+  });
+
+  it("returns only when what it killed is gone: nothing is left the moment it resolves", async () => {
+    // Many times over, so a return that comes a moment before the death is caught. There is no
+    // wait between the return and the look.
+    for (let i = 0; i < 25; i++) {
+      const stubborn = spawn("/bin/sh", ["-c", `trap '' TERM; echo ready; while :; do sleep 0.1; done`], {
+        detached: true,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      spawned.push(stubborn);
+      await new Promise((r) => stubborn.stdout?.once("data", r));
+      const r = await stopTree(stubborn.pid, [], 20, source);
+      const left = processStartTime(stubborn.pid as number, "proc");
+      expect({ ...r, left }).toEqual({ signalled: true, forced: true, remained: [], left: null });
+    }
+  });
+
+  // Pid 2 is the kernel's own (kthreadd) and root's, so a signal from this user is refused.
+  it.runIf(process.platform === "linux" && process.getuid?.() !== 0)("says what remained when the wait for a killed process runs out", async () => {
+    const start = processStartTime(2, source) as string;
+    const t0 = Date.now();
+    const r = await stopTree(undefined, [{ pid: 2, pgid: 0, start }], 30, source, undefined, 60);
+    expect(r).toEqual({ signalled: true, forced: true, remained: [2] });
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(85); // the grace, then the bounded wait
+    expect(processStartTime(2, source)).toBe(start);
   });
 
   it("never signals its own group or pid 1", async () => {

@@ -196,11 +196,27 @@ function send(target: number, signal: NodeJS.Signals): void {
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
+/** How long `stopTree` waits, after SIGKILL, for what it killed to be gone. */
+export const GONE_WAIT_MS = 2000;
+
+export interface StopResult {
+  /** Something was found and signalled. */
+  signalled: boolean;
+  /** SIGKILL was needed: something outlasted the grace. */
+  forced: boolean;
+  /** The pids still running when the wait after SIGKILL ran out (a process this user may not signal, for one). */
+  remained: number[];
+}
+
 /**
  * Stops `root`'s process group and everything below `root`, plus the `known` processes that still
  * run with their recorded start time (ones that left the tree since) and those tagged with `tag`. SIGTERM first, SIGKILL for
  * whatever is left after `graceMs`. Read the tree while `root` is alive: once it has exited, its
  * children belong to someone else and only `known` still names them.
+ *
+ * It resolves only when what it signalled is gone (a zombie counts as gone: it runs nothing), so a
+ * caller may say "nothing is left" the moment it has the answer. The kernel takes a moment to act on
+ * a SIGKILL; that wait is bounded by `goneWaitMs`, and `remained` names what outlasted it.
  */
 export async function stopTree(
   root: number | undefined,
@@ -208,7 +224,8 @@ export async function stopTree(
   graceMs: number,
   source: TableSource = DEFAULT_SOURCE,
   tag?: string,
-): Promise<{ signalled: boolean; forced: boolean }> {
+  goneWaitMs: number = GONE_WAIT_MS,
+): Promise<StopResult> {
   let table = processTable(source);
   if (tag !== undefined) known = [...known, ...taggedProcesses(tag, source, table)];
   const own = table.find((p) => p.pid === process.pid)?.pgid ?? process.pid;
@@ -233,24 +250,37 @@ export async function stopTree(
   }
   for (const g of [...groups]) if (!safe(g)) groups.delete(g);
   for (const p of [...pids.keys()]) if (!safe(p)) pids.delete(p);
-  if (groups.size === 0 && pids.size === 0) return { signalled: false, forced: false };
+  if (groups.size === 0 && pids.size === 0) return { signalled: false, forced: false, remained: [] };
 
-  const remaining = (): boolean =>
-    [...byPid.values()].some((p) => groups.has(p.pgid) || pids.get(p.pid) === p.start);
+  /** What is still running of what was signalled, in the table read last. */
+  const left = (): number[] => {
+    const out: number[] = [];
+    for (const p of byPid.values()) if (groups.has(p.pgid) || pids.get(p.pid) === p.start) out.push(p.pid);
+    return out;
+  };
+  const look = (): number[] => {
+    table = processTable(source);
+    byPid = live(table);
+    return left();
+  };
 
   for (const g of groups) send(-g, "SIGTERM");
   for (const p of pids.keys()) send(p, "SIGTERM");
   const deadline = Date.now() + graceMs;
   for (;;) {
-    table = processTable(source);
-    byPid = live(table);
-    if (!remaining() || Date.now() >= deadline) break;
+    if (look().length === 0) return { signalled: true, forced: false, remained: [] };
+    if (Date.now() >= deadline) break;
     await sleep(Math.max(1, Math.min(POLL_MS, deadline - Date.now())));
   }
-  if (!remaining()) return { signalled: true, forced: false };
   for (const g of groups) send(-g, "SIGKILL");
   for (const [pid, start] of pids) if (byPid.get(pid)?.start === start) send(pid, "SIGKILL");
-  return { signalled: true, forced: true };
+  // A SIGKILL cannot be refused by the process, but it is not dead the moment kill() returns.
+  const end = Date.now() + goneWaitMs;
+  for (let pause = 1; ; pause = Math.min(pause * 2, POLL_MS)) {
+    const remained = look();
+    if (remained.length === 0 || Date.now() >= end) return { signalled: true, forced: true, remained };
+    await sleep(Math.max(1, Math.min(pause, end - Date.now())));
+  }
 }
 
 /**
