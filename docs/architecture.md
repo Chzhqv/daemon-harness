@@ -266,11 +266,15 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     record.
   - **End.** When the command exits, what it left is stopped with `stopTree`: its group, the
     processes seen below it, the ones that carry its tag. Nothing a command started outlives it.
-    The tag is looked for only among the pids given out since the job began: the kernel's pid
-    counter is marked before the process is created (`pidMark`: the last pid and the number of
-    processes ever created), and every pid is read only when the counter may have gone all the
-    way round. A job costs about 6 ms where a bare `sh -c` costs 3 (29 ms and 15 ms under 32 busy
-    loops); reading every process's environment at each end had made that 13 ms (68 ms).
+    For a job that ran under a second (`FRESH_PIDS_MS`) the tag is looked for only among the pids
+    given out since it began: the kernel's pid counter is marked before the process is created
+    (`pidMark`: the last pid, the number of processes ever created and the number that exist), and
+    every pid is read when the counter may have gone all the way round, counting the pids in use
+    that it passes over. A job that ran for longer has every pid read: the short search trusts the
+    kernel's count of processes created, which a privileged write to the counter or forks that
+    fail at a cgroup's limit escape, and over a second that cannot add up to a round. A job costs
+    about 6 ms where a bare `sh -c` costs 3 (29 ms and 15 ms under 32 busy loops); reading every
+    process's environment at each end had made that 13 ms (68 ms).
     The record goes only when nothing remained. `job_ended` is committed, then the waiters are told.
   - **Wait** (`Job.wait`). The caller that started a job waits at most 25 s
     (`FOREGROUND_WAIT_MS`). Then, or when the caller goes away, the job moves to the background
@@ -747,4 +751,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-07 | The release check fails a measured baseline whose output has no `task check:` line (it crashed, or exited before it ran a board), where it used to print `MEASURED` with "no result" and pass |
 | 2026-12-07 | `stopTree` returns only when what it signalled is gone (at most 2 s after SIGKILL) and says what remained; it never signals a group it has seen empty. `LineDecoder` joins a frame's chunks once, when the line ends (one 16 MiB frame in 16 KiB chunks: 2,654 ms before, 23 ms after), and still refuses a line before more than the limit is held |
 | 2026-12-07 | The job engine (`src/jobs/`): every command of the daemon driver is a job, started behind a gate under `bash -o pipefail` in its own process group, recorded before it can start a child, with one wait (cut at 25 s, then the job moves to the background), one stop sequence, joining of identical commands, a size-limited log file per job, and its facts as board events (`job_spawned`, `job_moved`, `job_joined`, `job_stop`, `job_ended`); a restart records the end of each job that was running. The `shell` tool runs on it: `cwd` and `fresh` arguments, a result that starts with exit code, time and cwd, and every non-zero exit a failed call. Probe S1 is closed |
-| 2026-12-07 | A job's end looks for its tag only among the pids given out since it began, and a stop looks at what it signalled directly and reads the whole process table at every fifth poll, not at every one: 50 commands through the engine under 32 busy loops took 3.5 s before and 1.5 s after (0.8 s for bare spawns), and 0.68 s and 0.32 s on the idle machine (0.13 s) |
+| 2026-12-07 | The end of a job that ran under a second looks for its tag only among the pids given out since it began (a longer job's among every pid), and a stop looks at what it signalled directly and reads the whole process table at every fifth poll, not at every one: 50 commands through the engine under 32 busy loops took 3.5 s before and 1.5 s after (0.8 s for bare spawns), and 0.68 s and 0.32 s on the idle machine (0.13 s) |

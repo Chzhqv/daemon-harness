@@ -7,9 +7,9 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { parseRecord, processStartTime, recordJob, recordTag } from "../agent/tools/processes.js";
+import { parseRecord, processStartTime, recordJob, recordTag, tagScans } from "../agent/tools/processes.js";
 import { BoardEventSchema } from "../proto/board.js";
-import { DEFAULT_TIMEOUT_MS, FOREGROUND_WAIT_MS, Jobs, looseBook, OUTPUT_BYTES, type JobBook, type JobEvent, type JobsOptions, type StartSpec } from "./jobs.js";
+import { DEFAULT_TIMEOUT_MS, FOREGROUND_WAIT_MS, FRESH_PIDS_MS, Jobs, looseBook, OUTPUT_BYTES, type JobBook, type JobEvent, type JobsOptions, type StartSpec } from "./jobs.js";
 
 let root: string;
 let cwd: string;
@@ -460,6 +460,23 @@ describe("the job engine", () => {
     await cut.job.wait({ member: "w1", starter: true });
     expect(ended(cut.job.id).command).toBe(`${longCommand.slice(0, 1000)}…`);
     expect(cut.job.command).toBe(longCommand);
+  });
+
+  it("a job that ended at once has its tag looked for among the new pids only; one that ran for longer, among every pid", async () => {
+    expect(FRESH_PIDS_MS).toBe(1000);
+    // What the search was, for one command that leaves nothing: by the limit alone, not by a clock.
+    const searched = async (freshPidsMs: number): Promise<{ every: number; fresh: number }> => {
+      const jobs = engine({ freshPidsMs });
+      const was = tagScans();
+      const { job } = jobs.start(spec("true", { fresh: true }));
+      expect((await job.wait({ member: "w1", starter: true })).state).toBe("ended");
+      const now = tagScans();
+      return { every: now.every - was.every, fresh: now.fresh - was.fresh };
+    };
+    // Any life is under an hour: the new pids only.
+    expect(await searched(3_600_000)).toEqual({ every: 0, fresh: 1 });
+    // No life is under 0 ms: every pid, as for a job that ran past the limit.
+    expect(await searched(0)).toEqual({ every: 1, fresh: 0 });
   });
 
   it("a stopped or killed job leaves no process: a tree with a group child, a session child and one that cleared its tag", async () => {

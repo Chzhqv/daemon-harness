@@ -67,6 +67,13 @@ const DRAIN_WAIT_MS = 200;
 const COMMAND_KEEP = 1000;
 /** Past this many remembered processes, the ones that have ended are forgotten. */
 const KNOWN_PRUNE = 64;
+/**
+ * A job that ran for less than this has its tag looked for only among the pids given out since it
+ * began; a longer one among every pid. The short search rests on the kernel's count of processes
+ * created, which a whole round of the pid counter can escape (`givenOutSince`): in a second that
+ * cannot happen, in an hour it can. And only a command that ends at once needs its end to be cheap.
+ */
+export const FRESH_PIDS_MS = 1000;
 
 /**
  * The gate. The process waits for a line on descriptor 3 and only then becomes the command; if the
@@ -121,6 +128,7 @@ export interface JobsOptions {
   foregroundWaitMs?: number;
   defaultTimeoutMs?: number;
   graceMs?: number;
+  freshPidsMs?: number;
   logLimitBytes?: number;
   logTailBytes?: number;
   source?: TableSource;
@@ -218,6 +226,7 @@ interface Settings {
   foregroundWaitMs: number;
   defaultTimeoutMs: number;
   graceMs: number;
+  freshPidsMs: number;
   logLimitBytes: number;
   logTailBytes: number;
   source: TableSource;
@@ -441,8 +450,10 @@ export class Job {
   #leftovers(): { root: number | undefined; known: TreeMember[] } | null {
     if (!this.#groupEmpty && !groupExists(this.pid)) this.#groupEmpty = true;
     const known = [...this.#known.values()].filter((m) => processStartTime(m.pid, this.#s.source) === m.start);
-    // Only among the pids given out since the job began: every process of it is one of those.
-    for (const t of taggedProcesses(this.#tag, this.#s.source, undefined, this.#mark)) if (!known.some((k) => k.pid === t.pid)) known.push(t);
+    // A job that ended at once: only among the pids given out since it began, since every process
+    // of it is one of those. One that ran for longer: among every pid.
+    const since = this.#exited !== null && this.#exited.ms < this.#s.freshPidsMs ? this.#mark : null;
+    for (const t of taggedProcesses(this.#tag, this.#s.source, undefined, since)) if (!known.some((k) => k.pid === t.pid)) known.push(t);
     if (this.#groupEmpty && known.length === 0) return null;
     return { root: this.#groupEmpty ? undefined : this.pid, known };
   }
@@ -638,6 +649,7 @@ export class Jobs {
       foregroundWaitMs: options.foregroundWaitMs ?? FOREGROUND_WAIT_MS,
       defaultTimeoutMs: options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS,
       graceMs: options.graceMs ?? STOP_GRACE_MS,
+      freshPidsMs: options.freshPidsMs ?? FRESH_PIDS_MS,
       logLimitBytes: options.logLimitBytes ?? LOG_LIMIT_BYTES,
       logTailBytes: options.logTailBytes ?? LOG_TAIL_BYTES,
       source: options.source ?? DEFAULT_SOURCE,

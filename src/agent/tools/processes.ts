@@ -144,27 +144,33 @@ export function parsePsEnv(text: string, needle: string): number[] {
   return out;
 }
 
-/** The live processes whose environment holds RUN_TAG_VAR=`tag` (only the user's own are readable). */
 /**
- * Where the kernel's pid counter stands: the pid it gave out last, and how many processes and
- * threads it has ever created. Linux gives pids out in rising order and starts again low when it
- * reaches pid_max, so two marks tell which pids can have been given out between them.
+ * Where the kernel's pid counter stands: the pid it gave out last, how many processes and threads
+ * it has ever created, and how many exist. Linux gives pids out in rising order, passes over the
+ * ones in use, and starts again low when it reaches pid_max, so two marks tell which pids can
+ * have been given out between them.
  */
 export interface PidMark {
   pid: number;
   forks: number;
+  tasks: number;
 }
 
 /** The lowest pid the kernel gives out again after it has gone round (RESERVED_PIDS in the kernel). */
 const FIRST_REUSED_PID = 300;
+/** A task keeps at most three pid numbers in use: its own, its group's and its session's, whose leaders may be gone. */
+const PIDS_PER_TASK = 3;
 
 /** Reads the mark; null where the kernel does not tell (anything but Linux). */
 export function pidMark(): PidMark | null {
   try {
-    const pid = Number(readFileSync("/proc/loadavg", "latin1").trim().split(/\s+/)[4]);
+    // "0.20 0.18 0.12 1/480 11206": running/existing tasks, then the pid given out last.
+    const load = readFileSync("/proc/loadavg", "latin1").trim().split(/\s+/);
+    const pid = Number(load[4]);
+    const tasks = Number(load[3]?.split("/")[1]);
     const forks = /^processes (\d+)$/m.exec(readFileSync("/proc/stat", "latin1"));
-    if (!Number.isSafeInteger(pid) || pid < 1 || forks === null) return null;
-    return { pid, forks: Number(forks[1]) };
+    if (!Number.isSafeInteger(pid) || pid < 1 || !Number.isSafeInteger(tasks) || tasks < 1 || forks === null) return null;
+    return { pid, forks: Number(forks[1]), tasks };
   } catch {
     return null;
   }
@@ -172,7 +178,17 @@ export function pidMark(): PidMark | null {
 
 /**
  * Says which pids can have been given out since `since`, or null when any pid can have been: the
- * counter cannot be read, or enough processes were created for it to have gone all the way round.
+ * counter cannot be read, or it may have gone all the way round.
+ *
+ * A round is pid_max - 300 steps of the counter, and each step is either a process created or a
+ * pid in use that was passed over. So the counter cannot be back at the mark while the processes
+ * created since, plus every pid that was in use at the mark, are fewer than a round.
+ *
+ * This trusts the kernel's count of processes created. Two things move the counter without it: a
+ * privileged write to `ns_last_pid` (a checkpoint restore does one), and forks that fail late, at
+ * a cgroup's process limit. A caller that cannot rule a whole round of those out (a search long
+ * after the mark) must search every pid.
+ *
  * Call it after listing the pids, so that every pid listed was given out before this reads the counter.
  */
 function givenOutSince(since: PidMark): ((pid: number) => boolean) | null {
@@ -184,15 +200,23 @@ function givenOutSince(since: PidMark): ((pid: number) => boolean) | null {
   } catch {
     return null;
   }
-  if (!Number.isSafeInteger(max) || now.forks < since.forks || now.forks - since.forks >= max - FIRST_REUSED_PID) return null;
-  // Fewer than a whole round: either the counter only rose, or it wrapped once and is below the mark.
+  const created = now.forks - since.forks;
+  if (!Number.isSafeInteger(max) || created < 0 || created + PIDS_PER_TASK * since.tasks >= max - FIRST_REUSED_PID) return null;
+  // Less than a whole round: either the counter only rose, or it wrapped once and is below the mark.
   return now.pid >= since.pid ? (pid) => pid > since.pid && pid <= now.pid : (pid) => pid > since.pid || pid <= now.pid;
 }
 
+/** How many searches for a tag read every process's environment, and how many only the new pids'. */
+const scans = { every: 0, fresh: 0 };
+export function tagScans(): { every: number; fresh: number } {
+  return { ...scans };
+}
+
 /**
- * The live processes whose environment carries the tag. `since`, a mark taken before the tagged
- * run was started, narrows the search to the pids that can have been given out after it: a job's
- * end then reads a handful of environments, not every process's.
+ * The live processes whose environment carries the tag (only the user's own are readable).
+ * `since`, a mark taken before the tagged run was started, narrows the search to the pids that
+ * can have been given out after it: a job's end then reads a handful of environments, not every
+ * process's.
  */
 export function taggedProcesses(tag: string, source: TableSource = DEFAULT_SOURCE, table?: ProcessInfo[], since?: PidMark | null): TreeMember[] {
   const needle = `${RUN_TAG_VAR}=${tag}`;
@@ -207,6 +231,8 @@ export function taggedProcesses(tag: string, source: TableSource = DEFAULT_SOURC
       return out;
     }
     const candidate = since === undefined || since === null ? null : givenOutSince(since);
+    if (candidate === null) scans.every += 1;
+    else scans.fresh += 1;
     for (const name of names) {
       if (!/^\d+$/.test(name)) continue;
       if (candidate !== null && !candidate(Number(name))) continue;
@@ -220,6 +246,7 @@ export function taggedProcesses(tag: string, source: TableSource = DEFAULT_SOURC
     }
     return out;
   }
+  scans.every += 1;
   table ??= processTable(source);
   const byPid = new Map(table.filter((p) => !p.zombie).map((p) => [p.pid, p]));
   let pids: number[];

@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { descendants, groupExists, parsePs, parsePsEnv, parseRecord, pidMark, processStartTime, processTable, RUN_TAG_VAR, recordJob, recordTag, recordText, stopTree, tableReads, taggedProcesses, treeBelow, type TableSource } from "./processes.js";
+import { descendants, groupExists, parsePs, parsePsEnv, parseRecord, pidMark, processStartTime, processTable, RUN_TAG_VAR, recordJob, recordTag, recordText, stopTree, tableReads, taggedProcesses, tagScans, treeBelow, type PidMark, type TableSource } from "./processes.js";
 
 const hasSetsid = spawnSync("sh", ["-c", "command -v setsid"]).status === 0;
 const hasPs = spawnSync("sh", ["-c", "command -v ps"]).status === 0;
@@ -296,18 +296,32 @@ it.runIf(process.platform === "linux")("with a mark of the pid counter, the tag 
   expect(mark.pid).toBeGreaterThanOrEqual(before.pid as number);
   const after = start();
   await until(() => taggedProcesses(tag).length === 2, "the second tagged process");
-  const found = (since?: { pid: number; forks: number }): number[] => taggedProcesses(tag, "proc", undefined, since).map((t) => t.pid).sort((a, b) => a - b);
+  expect(mark.tasks).toBeGreaterThan(1);
+  const found = (since?: PidMark): number[] => taggedProcesses(tag, "proc", undefined, since).map((t) => t.pid).sort((a, b) => a - b);
   const both = [before.pid as number, after.pid as number].sort((a, b) => a - b);
+  /** Which kind of search a call made: of the new pids only, or of every pid. */
+  const kind = (since?: PidMark): { pids: number[]; search: "fresh" | "every" } => {
+    const was = tagScans();
+    const pids = found(since);
+    const now = tagScans();
+    expect(now.every - was.every + (now.fresh - was.fresh)).toBe(1);
+    return { pids, search: now.fresh > was.fresh ? "fresh" : "every" };
+  };
 
   // Since the mark: only the one started after it. The one before is not even read.
-  expect(found(mark)).toEqual([after.pid]);
-  expect(found()).toEqual(both);
+  expect(kind(mark)).toEqual({ pids: [after.pid], search: "fresh" });
+  expect(kind()).toEqual({ pids: both, search: "every" });
   // The counter is below the mark: it wrapped once, so low pids were given out since, as were those above the mark.
-  expect(found({ pid: 4_000_000_000, forks: mark.forks })).toEqual(both);
+  expect(kind({ ...mark, pid: 4_000_000_000 })).toEqual({ pids: both, search: "fresh" });
   // So many processes since the mark that the counter may have gone all the way round: every pid is read.
-  expect(found({ pid: mark.pid, forks: 0 })).toEqual(both);
+  expect(kind({ ...mark, forks: 0 })).toEqual({ pids: both, search: "every" });
+  // The counter passes over pids in use, so it goes round sooner where many are: with enough of
+  // them at the mark, a round cannot be ruled out however few processes were created since.
+  const pidMax = Number(readFileSync("/proc/sys/kernel/pid_max", "utf8"));
+  expect(kind({ ...mark, tasks: Math.ceil(pidMax / 3) })).toEqual({ pids: both, search: "every" });
+  expect(kind({ ...mark, tasks: Math.floor(pidMax / 3) - 1000 })).toEqual({ pids: [after.pid], search: "fresh" });
   // A mark from the future (a counter that was reset): nothing is assumed, every pid is read.
-  expect(found({ pid: mark.pid, forks: mark.forks + 1_000_000_000 })).toEqual(both);
+  expect(kind({ ...mark, forks: mark.forks + 1_000_000_000 })).toEqual({ pids: both, search: "every" });
 });
 
 it.runIf(process.platform === "linux")("a stop looks at what it signalled directly and reads the whole table only now and then", async () => {
