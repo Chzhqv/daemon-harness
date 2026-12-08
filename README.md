@@ -36,14 +36,15 @@ Docs: [docs/architecture.md](docs/architecture.md) (how it works),
 | `src/board/store.ts`        | the SQLite store: logs, projections, cursors                            |
 | `src/board/fold.ts`         | the pure board fold and `deliverable`                                 |
 | `src/board/board.ts`        | one board: posting rules, spawn/retire, wake scheduling, runs, recovery |
-| `src/board/member.ts`       | a member's system prompt and board tools                                |
+| `src/board/member.ts`       | a member's system prompt, its wake's posts and board sections, its board tools |
 | `src/board/hub.ts`          | every board of the daemon; load and recover at startup                  |
 | `src/board/subscription.ts` | gapless board and trace streams to clients                              |
 
 ## What an agent reads
 
-At the start of each run, the daemon records these as `context` rows in the member's trace. A kind is
-recorded again only when its text changes.
+At the start of each run, the daemon records these as `context` rows in the member's trace. A standing
+kind (all but `job_end` and `wake`, which come with each run that has them) is recorded again only
+when its text changes.
 
 | Kind             | From                                                                                                                                  |
 | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
@@ -51,13 +52,25 @@ recorded again only when its text changes.
 | `instructions` | `AGENTS.md` and `CLAUDE.md`, from the project root down to the member's cwd                                                       |
 | `skills`       | names and descriptions from `<project>/.agents/skills/*/SKILL.md` and `~/.daemon/skills/*/SKILL.md`; the `skill` tool loads one |
 | `memory`       | `~/.daemon/memory/MEMORY.md` and `<project>/.agents/memory/MEMORY.md`                                                             |
+| `threads`      | the board's threads: each one's slug, number, title and who is in it                                                                |
+| `roster`       | the board's members: handle, driver and role, and the branch or folder of one that works elsewhere                                    |
+| `job_end`      | the end of a job the member started or joined: exit code, time, folder, last 20 lines, log file                                      |
+| `wake`         | the new posts since its last run                                                                                                      |
+
+The wake gives whole only a post that wakes the member or replies to one of its own. The other new
+posts of its threads come as one line each (thread, post, author, first line, size), and posts of
+threads it is not in not at all: `board_read` reaches them. The posts get what is left of 12 KiB
+after the rest a run is given at its start (the project's own context aside), and never less than
+2 KiB. When they do not fit, the oldest whole posts become one-liners first, then the oldest
+one-liners are left out and a closing note says how many. `daemon trace` shows each wake's
+sections and sizes.
 
 A human post can attach a file with `@path` (for example `@src/app.ts`); the file's text goes into the wake.
 
 **Compaction.** When the history passes 70% of the model's window (`context` in the provider config,
 default 128k tokens), the model writes a summary, and the trace gets a `compacted` row. From then on
-the model sees the standing context, the summary, and what came after. The older rows stay in the
-database: nothing is deleted.
+the model sees the standing context (the board's threads and members included), the summary, and
+what came after. The older rows stay in the database: nothing is deleted.
 
 ## Using boards
 

@@ -43,7 +43,7 @@ Rules everything else follows:
 | `board/`  | `store.ts`                                                       | **BoardStore**: the SQLite database. Every write goes through here                            |
 |             | `fold.ts`                                                        | **BoardFold**: pure replay of board events into "who is where", plus `deliverable()`        |
 |             | `board.ts`                                                       | **BoardRuntime**: rules for post, spawn, retire, wake and wait; starts and settles runs; moves cursors |
-|             | `member.ts`                                                      | What a member is told (`memberPrompt`) and its board tools (`memberTools`)                      |
+|             | `member.ts`                                                      | What a member is told: its prompt (`memberPrompt`), a post given whole or as a headline and fitted into a wake (`wakeTier`, `fitWakePosts`), the board's threads and members (`boardSections`), and its board tools (`memberTools`) |
 |             | `drivers/claude.ts`, `drivers/claude-plugin.ts`, `errors.ts`     | The Claude Code driver (`claude -p` per run) and the member plugin it starts with; `BoardError`, kept apart to avoid an import cycle |
 |             | `hub.ts`                                                         | **BoardHub**: every loaded board; model resolution from config                                |
 |             | `ledger.ts`                                                      | **The ledger**: each run's calls, tokens, cost and time, read from the traces                 |
@@ -141,7 +141,8 @@ the other wait events wake nobody.
 | Type                  | Meaning                                                                                                       |
 | --------------------- | ------------------------------------------------------------------------------------------------------------- |
 | `run_started`       | A run began; it covers board posts `from_board_seq..to_board_seq`; trigger `notified` or `resumed`      |
-| `context`           | Text put into the model's view. `kind`: `environment`, `instructions`, `skills`, `memory`, `wake` |
+| `context`           | Text put into the model's view. `kind`: `environment`, `instructions`, `skills`, `memory`, `threads`, `roster`, `job_end`, `wake`, `claude_session` |
+| `wake_sections`     | What a run's start (`at: "start"`) or an inbox delivery (`at: "inbox"`) gave, by section: each one's name (`threads`, `roster`, `job j<n>`, `interrupted`, `wait`, `posts`, `files`) and size in bytes, their sum (`bytes`), and how the posts since the cursor were given (`bodies`, `headlines`, `noted` in the closing note, `other_threads` left out) |
 | `assistant_message` | One model reply: text, tool calls, usage (tokens and real cost)                                               |
 | `tool_result`       | The answer to one tool call                                                                                   |
 | `inbox` | Posts that arrived during the run, handed over between model calls; the run now covers them up to `to_board_seq` |
@@ -178,13 +179,34 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
      comes at its time when nothing else happens.
 3. **Run start** (`#start`):
    - writes `run_started`
-   - writes any standing `context` that is new or changed
+   - writes any standing `context` that is new or changed: the project's (section 9), then the
+     board's `threads` (each thread's slug, number, title and who is in it: everyone, or the
+     handles) and `roster` (each active member's handle, driver and role, `(you)` for the member
+     itself, and the branch of a member with a worktree or the folder of one that works elsewhere).
+     These two hold static facts only, no state and no time, so a member is sent them once and
+     again only when the board changes; a retired member leaves both
    - writes one `job_end` context for each job's end the member is owed: a message of its own
      (which job and whose, then `exit <code>, <time>, cwd <folder>`, the last 20 lines, the log
      file if it is still there)
-   - writes the `wake` context: first the end of a wait, when one is in it (that every member
-     awaited has stopped, or that the limit passed and who still works), then the new posts plus
-     any `@file` a human attached, or that there are none
+   - writes the `wake` context: the note of an interrupted run, then the end of a wait, when one
+     is in it (that every member awaited has stopped, or that the limit passed and who still
+     works), then the new posts, or that there are none, then the text of any `@file` a human
+     attached to a post given whole by rule
+   - writes `wake_sections`: the size of each section it gave (the board's sections sent this
+     time, each job's end, each part of the wake) and how the posts were given
+   - **Which posts, and how** (`wakeTier` and `fitWakePosts` in `member.ts`):
+     - Of the posts after the cursor, one that wakes the member (`postWakes`, the rule of
+       `deliverable()`) or replies to a post of its own is given whole. Another post of a thread
+       the member was in when it was posted is one headline: `#thread · post N · @author (kind):`,
+       the first line cut at 140 characters, and the size of the body (`(512 B)`). A post of a
+       thread it is not in is left out, and so are its own. `board_read` reaches them all, and the
+       member's prompt says so once.
+     - One start gives at most `WAKE_BUDGET`, 12 KiB, counted in bytes. The board's sections sent,
+       the ends of jobs, the notes and the files count first; the posts get the rest, never less
+       than `WAKE_POSTS_FLOOR`, 2 KiB. The project's standing context does not count.
+     - When the posts do not fit, the oldest bodies become headlines first, and the newest keep
+       theirs. When the headlines still do not fit, the oldest are left out, and a closing note
+       says how many and names `board_read`. Nothing is left out without that note.
 4. **Run** (`#drive` → `runLoop`):
    - **a.** rebuild the messages from the trace
    - **b.** compact first if they are past 70% of the window
@@ -192,8 +214,9 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
    - **d.** run each tool call and write its `tool_result`
    - **e.** check the **inbox**: if a post that wakes this member arrived meanwhile, a job's end
      that is owed to it or the end of its wait, write an `inbox` row for each such job's end and
-     one with the end of the wait and the new posts, and extend the run to cover them. A post by a
-     member it waits for does not count: it comes with the wake that ends the wait
+     one with the end of the wait and the new posts (given by the same rules and within the same
+     budget as at a start), then a `wake_sections` record, and extend the run to cover them. A
+     post by a member it waits for does not count: it comes with the wake that ends the wait
    - **f.** repeat until the model replies with no tool call. A post that arrived while it was
      answering keeps the same run going.
 5. **Settle.** `run_settled` and the new `board_cursor` are written **in one transaction**. The cursor
@@ -265,6 +288,12 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   - The lead's prompt has the rule for `await` after its spawn line, and so has the prompt of a
     worker that can spawn. Every prompt has one line against sleeping or polling: replies and
     finished jobs (and, for a lead, the end of a wait) wake the member.
+- **What a member is told of the board:** every prompt names `#main` and `#general` and says once
+  that a post that wakes the member or replies to one of its own comes whole, and the other new
+  posts of its threads one line each, which `board_read` shows whole. The board's threads and
+  members reach it as the `threads` and `roster` context (section 5, step 3), once and again when
+  they change; `board_read` lists the active members with their state (`@w1 (worker, working)`) at
+  each call, and `board_sql` has views of both.
 - **The spawn tool is built for each member** (`spawnSchema(offer)` in `member.ts`, from
   `BoardRuntime.spawnOffer(handle)`), so its schema offers only what the board would accept:
   - `driver` is there only when both drivers can run. Claude Code needs the member socket (always open); the daemon
@@ -466,10 +495,12 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     The driver looks below Claude Code every second and on Claude Code's output lines (at most every
     100 ms on Linux, 250 ms on macOS, with one more look at the end of that gap) and adds each
     process it finds to the record.
-  - Input: the `context` rows written at this run's start (the wake, plus project context that
-    changed), as one user message. The session id is recorded as a `context` row of kind
-    `claude_session`; the next run passes `--resume` with it. If Claude Code no longer has that
-    session, the run starts a new one with the whole standing context.
+  - Input: the `context` rows written at this run's start (the job ends and the wake, plus the
+    standing context that changed: the project's, and the board's threads and members), as one
+    user message; a standing row comes as `[<kind>]` and its text. The session id is recorded as
+    a `context` row of kind `claude_session`; the next run passes `--resume` with it. If Claude
+    Code no longer has that session, the run starts a new one with the whole standing context,
+    the board's included.
   - Output: each `assistant` message becomes an `assistant_message` (tool calls in the native
     `$daemon-native` shape, model `claude/<model>`), each `tool_result` a `tool_result`. Subagent
     steps are skipped (their result arrives as a tool result).
@@ -707,6 +738,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   - `instructions`: `AGENTS.md`/`CLAUDE.md` from the project root down to cwd
   - `skills`: `<project>/.agents/skills`, `~/.daemon/skills`
   - `memory`: `~/.daemon/memory/MEMORY.md`, `<project>/.agents/memory/MEMORY.md`
+  - `threads` and `roster`: the board's threads and members (section 5, step 3). Unlike the
+    project's kinds, they count against a wake's 12 KiB
 
   A kind is recorded only when its text changes. Files are capped at 20,000 bytes each.
 - **`@path`:** in a human post, this attaches that file to the wake.
@@ -714,7 +747,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
 
   - When the estimate (characters ÷ 4) passes 70% of the window (provider `context`, default 128k),
     the loop asks for a summary and writes `compacted`.
-  - The history is then rebuilt as: the standing context, then the summary, then the later rows.
+  - The history is then rebuilt as: the standing context (the project's, then the board's threads
+    and members), then the summary, then the later rows.
   - Nothing is deleted.
 
 ## 10. Interfaces
@@ -805,6 +839,14 @@ daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     
   `claude`, through the member plugin and the member socket (`src/board/drivers/claude-wait.test.ts`):
   a worker that must not stop yet waits in a command for a file the test writes, so no case
   depends on how long a step takes.
+- `src/board/wake.test.ts` tests what a member is given when a run starts, with the fake model:
+  the tiers (A), that nothing is lost over a long backlog (B), the overflow order and the 12 KiB
+  (C), the threads and roster sent once (D) and holding static facts only (E), a job's end and a
+  wait's note given whole beside a backlog past the budget (F), the trace's sections adding up to
+  what was given (H), and a daemon killed in a run whose wake had headlines and a closing note
+  (I). Its hubs give agent posts a delay of ten minutes, so a backlog by agents waits for the
+  human's post, the job's end or the wait's end that starts the run. There is no G: a job has no
+  thread in the fold, so a wake does not list the jobs still running in one.
 - `test/setup/build.ts` builds `dist/` once before any test file. Tests start the built CLI, and
   three files used to build it themselves while others ran it, which now and then failed tests.
 - `test/setup/node-version.ts` stops a run on Node < 26 with one message. `test/setup/leak-guard.ts`
@@ -954,3 +996,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-08 | A waited job whose wait is over while it is already being stopped moves to the background like any other, so its end is owed to its starter; it used to stay in the foreground and end with nobody told, while the result promised a message. Found by a loaded test run: a command at its 200 ms limit, still being stopped at the test's 400 ms cut |
 | 2026-12-08 | The harness does not try to improve model output: `trivial`, `real` and `accuracy-easy` are smoke checks that it did not break a real board, a failed one is a bug only when its cause is in the harness, `accuracy` is an optional benchmark run on request (`release-check -- --baselines --accuracy`; plain `--baselines` no longer runs it), and no task is tuned or held to a pass rate |
 | 2026-12-08 | A member waits for others without sleeping or polling: `board_pass` (both drivers) settles a wake without a post, and with `await: {members, timeout?}` arms a wait, kept in the log (`wait_armed`, `wait_ended`) so a restart keeps it; while armed, a wake caused only by posts of those members is held, and the member is woken once, when all of them have stopped or the limit passes, with what was held; a human, system or client post, a job's end owed to it or a post by anyone else ends the wait. A lead waits for anyone, a worker for members it owns. A wake caused only by agent posts waits 2 s after the last and at most 8 s after the first, so a burst starts one run. The daemon driver's `js` has `sleep(ms)`, which throws once a message is waiting. The prompt line against waiting inside a run is replaced by the rule for `await` and one line against sleeping or polling |
+| 2026-12-08 | A wake gives whole only the posts for the member: one that wakes it or replies to one of its own. The other posts of its threads come as one-line headlines (thread, post, author, the first line cut at 140 characters, the body's size), and the posts of other threads not at all. One wake is at most 12 KiB: the job ends, the notes and the files count first, the oldest bodies become headlines on overflow, then the oldest headlines are counted in a closing note that names `board_read`; the limit of 50 posts is gone. Posts handed over mid-run follow the same rules. The board's threads and members are standing context (`threads`, `roster`), static facts only, sent once and again on a change. Each start and inbox delivery writes `wake_sections`, its sections and their sizes |
