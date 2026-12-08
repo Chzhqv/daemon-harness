@@ -660,7 +660,7 @@ describe("the spawn tool of a Claude Code member", () => {
     expect(Object.keys(s.properties)).not.toContain("desktop"); // only a lead gives the desktop
     // Nothing is cheaper than haiku: no spawn tool, no retire tool, and the prompt does not mention them.
     // A Claude Code member waits with job_wait and stops with its own TaskStop: it is offered no job_stop.
-    expect(boardToolSchemas(b, "low").map((t) => t.name)).toEqual(["board_post", "board_read", "board_sql", "job_wait", "skill"]);
+    expect(boardToolSchemas(b, "low").map((t) => t.name)).toEqual(["board_post", "board_read", "board_pass", "board_sql", "job_wait", "skill"]);
     expect(memberPrompt(b.fold, "low", b.spawnOffer("low") !== null)).not.toMatch(/member_spawn/);
     expect(memberPrompt(b.fold, "mid", b.spawnOffer("mid") !== null)).toMatch(/member_spawn/);
     await expect(boardTool(b, "low", "member_spawn", { brief: "x" }, new AbortController().signal)).rejects.toThrow(/no cheaper model tier/);
@@ -839,7 +839,7 @@ describe("the desktop", () => {
 
     expect(lastResult("eyes")).toMatch(/Saved .*screens.*b1-eyes-1\.png: monitor 0 \(main\), 1280x720 px/);
     expect(lastResult("other")).toMatch(/EBUSY: the desktop is in use by @eyes on b1/);
-    expect(lastResult("plain")).toMatch(/desktop_windows is not one of your board tools \(board_post, board_read, board_sql/);
+    expect(lastResult("plain")).toMatch(/desktop_windows is not one of your board tools \(board_post, board_read, board_pass, board_sql/);
     expect(desktop.holder).toBeNull();
     const [eyesRun] = (await runs()).filter((r) => r.member === "eyes");
     expect(eyesRun!.args[eyesRun!.args.indexOf("--append-system-prompt") + 1]).toMatch(/You have the desktop[\s\S]*desktop_screenshot \{window\?/);

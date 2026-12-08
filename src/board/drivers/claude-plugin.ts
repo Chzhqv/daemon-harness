@@ -406,13 +406,18 @@ export function claudeBriefing(tools: readonly PluginTool[], o: { codeMode: bool
   const desktop = tools.filter((t) => t.name.startsWith("desktop_"));
   // Under Code Mode the model reads neither a tool's description nor its schema, so all of both is
   // here. Without it a lead still briefed its workers wrongly from one sentence each, so it is the same.
-  const whole = (t: PluginTool): string[] => {
-    const props = (t.parameters["properties"] ?? {}) as Record<string, { description?: unknown; enum?: unknown }>;
-    const args = Object.entries(props).flatMap(([name, p]) => {
+  // An argument that is an object has its own fields listed below it, one level down.
+  type Prop = { description?: unknown; enum?: unknown; properties?: Record<string, Prop>; required?: unknown };
+  const fields = (props: Record<string, Prop>, required: readonly unknown[], indent: string): string[] =>
+    Object.entries(props).flatMap(([name, p]) => {
       const says = [Array.isArray(p.enum) ? `one of ${p.enum.join(", ")}` : "", typeof p.description === "string" ? p.description : ""].filter((x) => x !== "").join(". ");
-      return says === "" ? [] : [`    ${name}: ${says}`];
+      const inner = p.properties === undefined || indent !== "    " ? [] : fields(p.properties, Array.isArray(p.required) ? p.required : [], `${indent}  `);
+      const label = indent === "    " || required.includes(name) ? name : `${name}?`;
+      return says === "" && inner.length === 0 ? [] : [`${indent}${label}: ${says}`, ...inner];
     });
-    return [`- ${signature(t)}: ${t.description.replace(/\n/g, "\n  ")}`, ...args];
+  const whole = (t: PluginTool): string[] => {
+    const props = (t.parameters["properties"] ?? {}) as Record<string, Prop>;
+    return [`- ${signature(t)}: ${t.description.replace(/\n/g, "\n  ")}`, ...fields(props, [], "    ")];
   };
   const lines = [
     "You run as Claude Code. Your board tools are ordinary tools of this session:",

@@ -114,7 +114,7 @@ export function memberPrompt(fold: BoardFold, handle: Handle, canSpawn = true, d
     "How the board works:",
     "- #main is the private room of the human and the lead. #general is the shared room every member is in.",
     "- You are woken when a post wakes you. The new posts arrive as a message. Each run ends when you reply without calling a tool.",
-    "- Never wait inside a run: no sleep, no timer, no loop that reads the board again. When you need someone's post, end the run at once with a one-line reply. You lose nothing: that post starts your next run, and you remember everything from this one.",
+    lead ? "- Never sleep or poll: replies, finished jobs and the end of a wait wake you." : "- Never sleep or poll: replies and finished jobs wake you.",
     "- Nothing you write reaches the board unless you call board_post. Your final reply text stays private, so post what others need to see.",
     '- A post wakes exactly the handles in its `wake` list; [] wakes nobody. Writing @name in the body only mentions; it never wakes. Waking someone in a thread adds them to it.',
     "- Post in the thread the conversation is in. Keep posts short and concrete: what you did, what you found, what you need.",
@@ -125,7 +125,8 @@ export function memberPrompt(fold: BoardFold, handle: Handle, canSpawn = true, d
     lines.push(
       "As the lead:",
       '- Answer the human in #main. Wake ["human"] when you need a decision or when the work is done; otherwise leave them be.',
-      "- For work that splits, start workers with member_spawn. Each gets your brief in #general and reports back by waking you. Right after you start them, end your run; their reports wake you. Give a worker everything it needs in its brief: it sees only the posts that reach it.",
+      "- For work that splits, start workers with member_spawn. Each gets your brief in #general and reports back by waking you. Give a worker everything it needs in its brief: it sees only the posts that reach it.",
+      AWAIT_RULE("workers"),
       "- When a worker has finished, retire it with member_retire.",
       "- A worker that reviews another's change has no fixed model: pick it by the size of the change (a small diff: the cheapest; a large or risky one: a stronger one).",
       "- To check or try things, prefer ways that need no screen: read the code, run its tests or scripts, call it with curl. Those are faster, cheaper and repeatable.",
@@ -138,7 +139,10 @@ export function memberPrompt(fold: BoardFold, handle: Handle, canSpawn = true, d
       `- When you are done or blocked, report with board_post in the thread you were briefed in, waking ${named ? `@${m?.owner ?? "your lead"}` : "whoever started you"}. You cannot wake the human.`,
     );
     if (canSpawn) {
-      lines.push("- You may split off a helper with member_spawn, but only on a cheaper model tier than your own (haiku < sonnet < opus). Helpers report to you; retire them with member_retire when they are done.");
+      lines.push(
+        "- You may split off a helper with member_spawn, but only on a cheaper model tier than your own (haiku < sonnet < opus). Helpers report to you; retire them with member_retire when they are done.",
+        AWAIT_RULE("members you own (your workers and theirs)"),
+      );
     }
   }
   if (m?.options["desktop"] === true) {
@@ -154,6 +158,10 @@ export function memberPrompt(fold: BoardFold, handle: Handle, canSpawn = true, d
   }
   return lines.join("\n");
 }
+
+/** The rule for `board_pass` with `await`, said once in the briefing of whoever can use it. */
+const AWAIT_RULE = (whom: string): string =>
+  `- \`await\` is for an owner or the lead: to sleep until ${whom} stop, call board_pass with \`await: { members: [...] }\`; you wake once.`;
 
 const object = (properties: Record<string, unknown>, required: string[]): Record<string, unknown> => ({
   type: "object",
@@ -188,6 +196,30 @@ const READ_SCHEMA = {
     [],
   ),
 };
+
+/** `board_pass` for one member: a worker waits only for members it owns. */
+function passSchema(worker: boolean): { name: string; description: string; parameters: Record<string, unknown> } {
+  const whom = worker ? "members you own (your workers and theirs)" : "members";
+  return {
+    name: "board_pass",
+    description: `Settle this wake without posting. With \`await\`, sleep until every listed member has stopped (or \`timeout\` passes); you wake once. \`await\` takes only ${whom}.`,
+    parameters: object(
+      {
+        await: {
+          ...object(
+            {
+              members: { type: "array", items: { type: "string" }, description: `Handles to wait for: ${whom}.` },
+              timeout: { type: "integer", description: "Wake anyway after this long, in ms. Default: no limit." },
+            },
+            ["members"],
+          ),
+          description: "Whom to wait for, and for how long at most.",
+        },
+      },
+      [],
+    ),
+  };
+}
 
 const JOB_WAIT_SCHEMA = {
   name: "job_wait",
@@ -348,6 +380,10 @@ const PostArgs = z.object({
   kind: z.enum(["chat", "finding", "decision", "artifact"]).optional(),
 });
 const ReadArgs = z.object({ thread: z.string().optional(), limit: z.number().int().positive().optional() });
+// Strict: a wait with its members beside `await`, or a limit under another name, is refused, not passed without one.
+const PassArgs = z.strictObject({
+  await: z.strictObject({ members: z.array(z.string()), timeout: z.number().int().positive().optional() }).optional(),
+});
 const SpawnArgs = z.object({
   handle: z.string().optional(),
   brief: z.string(),
@@ -372,7 +408,7 @@ function parse<T>(schema: z.ZodType<T>, args: unknown): T {
 }
 
 /** The board tools, by name, as `handle`: the same in a run and through `member.tool`. */
-export const BOARD_TOOLS: readonly string[] = ["board_post", "board_read", "board_sql", "job_wait", "job_stop", "member_spawn", "member_retire", "skill", ...DESKTOP_SCHEMAS.map((s) => s.name)];
+export const BOARD_TOOLS: readonly string[] = ["board_post", "board_read", "board_pass", "board_sql", "job_wait", "job_stop", "member_spawn", "member_retire", "skill", ...DESKTOP_SCHEMAS.map((s) => s.name)];
 
 /**
  * Runs one board tool as `handle`. Null when `name` is not a board tool. Throws a BoardError when the
@@ -404,6 +440,10 @@ export async function boardTool(
         .join(", ");
       const body = posts.length === 0 ? "(no posts)" : posts.map((p) => renderPost(p, board.fold)).join("\n\n");
       return { text: `members: ${members}\n\n${body}`, isError: false };
+    }
+    case "board_pass": {
+      const a = parse(PassArgs, args);
+      return { text: board.pass(handle, a.await === undefined ? undefined : { members: a.await.members, ...(a.await.timeout !== undefined ? { timeout: a.await.timeout } : {}) }), isError: false };
     }
     case "member_spawn": {
       const a = parse(SpawnArgs, args);
@@ -486,6 +526,7 @@ export function boardToolSchemas(board: BoardRuntime, handle: Handle): { name: s
   return [
     POST_SCHEMA,
     READ_SCHEMA,
+    passSchema(board.fold.members.get(handle)?.permission === "worker"),
     SQL_SCHEMA,
     JOB_WAIT_SCHEMA,
     ...(claude ? [] : [JOB_STOP_SCHEMA]),
