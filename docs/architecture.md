@@ -145,7 +145,7 @@ the other wait events wake nobody.
 | `wake_sections`     | What a run's start (`at: "start"`) or an inbox delivery (`at: "inbox"`) gave, by section: each one's name (`threads`, `roster`, `job j<n>`, `interrupted`, `wait`, `posts`, `files`) and size in bytes, their sum (`bytes`), and how the posts since the cursor were given (`bodies`, `headlines`, `noted` in the closing note, `other_threads` left out) |
 | `assistant_message` | One model reply: text, tool calls, usage (tokens and real cost)                                               |
 | `tool_result`       | The answer to one tool call                                                                                   |
-| `inbox` | Posts that arrived during the run, handed over between model calls; the run now covers them up to `to_board_seq` |
+| `inbox` | What the daemon told a working member and the run then read (section 5, step 4e): one row per job's end, and one with the end of a wait and the posts. A daemon-driver run reads it between model calls; a Claude Code run when its session replays the frame it was written in, and the row is written then, not when the frame was written. The run now covers the log up to `to_board_seq` |
 | `model_switched`    | The run moved to its fallback model after a failure                                                           |
 | `compacted`         | The model summarised its history; the summary replaces everything before this row                             |
 | `claude_compacted`  | Claude Code compacted a Claude Code member's session (its `compact_boundary` frame) in run `run`; `trigger` and `tokens_before` when the frame has them. The member's next run is given `[you]` and every standing section again |
@@ -178,6 +178,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
      new `await` replaces it.
    - The board has one timer, set for the nearest end of a delay or time limit of a wait, so each
      comes at its time when nothing else happens.
+   - A member in a run is not woken: what is for it at once reaches the run itself (step 4e), and
+     the rest waits for the settle.
 3. **Run start** (`#start`):
    - writes `run_started`
    - writes any standing `context` that is new or changed: the project's (section 9), then the
@@ -221,18 +223,28 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
    - **b.** compact first if they are past 70% of the window
    - **c.** call the model, retrying twice and then falling back if the error allows it
    - **d.** run each tool call and write its `tool_result`
-   - **e.** check the **inbox**: if a post that wakes this member arrived meanwhile, a job's end
-     that is owed to it or the end of its wait, write an `inbox` row for each such job's end and
-     one with the end of the wait and the new posts (given by the same rules and within the same
-     budget as at a start), then a `wake_sections` record, and extend the run to cover them. A
-     post by a member it waits for does not count: it comes with the wake that ends the wait
+   - **e.** check the **inbox**: what the daemon told the run since it last looked, if anything.
+     The daemon tells a working member, for both drivers, when an event lands that is for it at
+     once (`immediate()`): a post that wakes it by the human, the system or a client, the end of
+     a job it is owed, the end of its wait. It is told the range of the log after the last seq it
+     was told of or given, up to that event, agent posts inside the range included (`#push`,
+     `#pushRange`). A post by an agent tells it nothing: it waits for the settle, and then for the
+     delay of agent posts (step 2). The run is given the range as an `inbox` row for each job's
+     end in it and one with the end of the wait and the posts (`#midRun`: by the same rules and
+     within the same budget as at a start), then a `wake_sections` record, and the run covers it.
+     The daemon driver's loop takes the range here, between model calls. A Claude Code run is
+     written it as one user frame into its running session (section 7), and has it once the
+     session has read the frame
    - **f.** repeat until the model replies with no tool call. A post that arrived while it was
      answering keeps the same run going.
 5. **Settle.** `run_settled` and the new `board_cursor` are written **in one transaction**. The cursor
-   goes to the last board event the run covered, including any post or job's end handed over
-   through the inbox (and the job events in between, which wake nobody). The member's
-   bookmark moves only when its run finished. A crash after an inbox delivery loses nothing: the
-   cursor never moved, so the resumed run gets those posts and job ends again.
+   goes to the last board event the run was given and read: the end of its wake, or of the last
+   range it read through the inbox (with the events in that range that wake nobody). A range
+   the daemon told the run of and the run never read moves nothing: a frame written to a Claude
+   Code session that it never replayed, or a range the daemon driver's loop did not take before
+   its last reply. Its posts and job ends wake the member again after the settle, once. The
+   member's bookmark moves only when its run finished. A crash after an inbox delivery loses
+   nothing: the cursor never moved, so the resumed run gets those posts and job ends again.
 
 ## 6. Crash safety
 
@@ -242,6 +254,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   - each unanswered tool call gets a result "cell was interrupted by a daemon restart"
   - then `run_settled` with reason `interrupted`, without moving the cursor
 - `startAll()` then wakes those members again with the **same** posts, with trigger `resumed`.
+  That includes what the cut run was told mid-run, whether its session read the frame or not:
+  what a run was told is in memory only, and the cursor never moved past it.
 - Whether a Claude Code member's session is given everything again is read from the trace
   (`claudeSessionFresh`): no `claude_session` row, or a `claude_compacted` row after the last
   earlier `run_started`. A daemon that died after a run wrote its sections but before Claude Code's
@@ -432,8 +446,9 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     record as its starter already, so the log gets a `job_joined` only for another member.
   - **A job's end as a message.** The end of a job that nobody was waiting for is sent to each
     member it is owed to (`job_ended.owed`): its starter and each that joined. It starts a run of
-    that member if it is in none, and reaches a daemon-driver member inside its run through the
-    inbox; a Claude Code member gets it at its next run. The message is rendered from the event
+    that member if it is in none, and reaches a member in a run inside that run (section 5, step
+    4e): a daemon-driver member between model calls, a Claude Code member in a frame written into
+    its running session. The message is rendered from the event
     alone (`renderJobEnd`), so it is the same after a restart: `Job j<n> has ended`, the command,
     whose it was, then the line every result starts with, the last 20 lines and the log file. A
     member that was given the end by a wait of its own (`delivered_to`), or asked for it since
@@ -485,10 +500,11 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     thread**. A script that loops forever blocks only its own thread, never the daemon.
   - The script has no Node, `require`, `fetch` or `process`: only the member's own tools,
     `console.log` and `sleep`. A tool error becomes a throw the script can catch.
-  - `await sleep(ms)` pauses a script. Once a message is waiting for the member (a post that wakes
-    it and that its wait does not hold, a job's end owed to it, or the end of its wait), a sleep
-    throws "a message is waiting for you: end this script to read it", at once when the message
-    was there first, and the inbox hands the message over after the call. Nothing else in a script
+  - `await sleep(ms)` pauses a script. Once the daemon has told the run of something (section 5,
+    step 4e: a post that wakes it by the human, the system or a client, a job's end owed to it, or
+    the end of its wait; a post by an agent does not), a sleep throws "a message is waiting for
+    you: end this script to read it", at once when it was told before the sleep, and the inbox
+    hands it over after the call. Nothing else in a script
     is cut. A Claude Code member's scripts run inside Claude Code, where the daemon has no such
     hook: there the way to wait is `board_pass` and `job_wait`.
   - `member_spawn` and `member_retire` are left out, so starting and stopping workers is always a
@@ -515,8 +531,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   - A Claude Code member's model is recorded as `claude/<alias or id>` (`claude/default`: Claude
     Code picks; only a lead added without a model gets it). The tier rule still applies
     (`claude/haiku` is tier 1).
-  - Each run is one `claude -p --output-format stream-json --input-format stream-json --verbose
-    --permission-mode <mode> --allowedTools <list> [--model <m>] [--resume <session>]
+  - Each run is one `claude -p --output-format stream-json --input-format stream-json
+    --replay-user-messages --verbose --permission-mode <mode> --allowedTools <list> [--model <m>] [--resume <session>]
     --plugin-dir <the member's plugin> [--settings <Code Mode>] [--setting-sources project]
     --append-system-prompt <member prompt + tool briefing> --strict-mcp-config --mcp-config
     '{"mcpServers":{}}'` (no MCP server at all, the user's own included), in the member's cwd,
@@ -531,6 +547,29 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     a `context` row of kind `claude_session`; the next run passes `--resume` with it. A run that
     starts a session, and the first run after Claude Code compacted one, begins with `[you]` and
     has every standing row (section 5, step 3).
+  - Stream input: stdin stays open for the run. What the daemon tells the run while it works
+    (section 5, step 4e) is written into the session as one more user frame, the range's texts
+    (each job's end, then the posts) joined by blank lines, rendered when it is written. A run
+    whose session takes no input yet, or no more, is not written it then: once the session
+    starts, the driver hands the run its feed and what came meanwhile is written at once
+    (`#catchUp`); after the run's final `result` nothing is written, and it wakes the member
+    after the settle. Claude Code reads a frame either inside the running turn, at its next tool
+    boundary, or after that turn's `result`, as a turn of its own, and it prints back each frame
+    it reads (`isReplay: true`). The first replay is the run's own message. The driver counts
+    the frames written and the replays (`unread`), and calls each frame's `read` at its replay:
+    the board then writes its `inbox` rows and `wake_sections` and raises the run's `to`. The
+    daemon log has a line for each frame written, read (in the running turn or in a turn of its
+    own) or not read.
+  - A `result` that leaves a written frame unread, or that comes before the run's own message
+    was replayed (a turn Claude Code started itself, on a background task of an earlier run that
+    ended), is held for 5 s (`FRAME_HOLD_MS`; `frameHoldMs` in the driver config, for tests) for
+    the turn that reads it; a replay ends the hold, and each new such result holds again. A
+    `result` that leaves nothing unread is final: the driver closes stdin, and Claude Code exits
+    once it has read what was written. An error result is final at once. When a hold runs out,
+    the held result is final with frames unread: the driver closes stdin and stops the tree at
+    once, because Claude Code would read a frame still in its stdin after the close and answer
+    it, and that frame's posts are given again at the next run. A session compacted mid-run is
+    given everything again at the next run, not in a frame.
   - A lost session: a run that resumed a session and failed is read for why. Its error result's
     own text, or else Claude Code's stderr (also when it gave no result), means the session is
     gone when it has `no conversation found`, `session not found`, `invalid session`, `could not
@@ -554,9 +593,10 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     before that field, the last non-zero `cost_usd_micros` (which then was the session total). A run
     with several results adds only what each adds to the one before.
   - End of a run: `claude -p` stays up while a background task of its own runs. If no new turn starts
-    within 10 s of a `result`, the driver stops the tree, and settles by that result. A new turn
+    within 10 s of a final `result`, the driver stops the tree, and settles by that result. A new turn
     (Claude Code reacting to a background task that ended) cancels the timer and its result is
-    waited for. Every end (that timer, a stop, Claude Code exiting or failing) stops the tree:
+    waited for. Every end (that timer, a hold that ran out, a stop, Claude Code exiting or failing) stops the tree and
+    closes the daemon's end of stdin:
     `stopTree` on Claude Code, the processes seen below it, and the tagged ones, with SIGTERM and
     then SIGKILL after 2 s. The run settles after that grace, then its record goes. So nothing
     Claude Code starts itself outlasts its run, even a `setsid nohup ... &` that left the tree
@@ -679,11 +719,11 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     A crash's leftover `claude`, what it started and what carries its tag are killed by the orphan
     sweep at the next start, and the next run resumes the session with the "previous run was
     interrupted" wake.
-  - Posts that arrive during a Claude Code run wait for its next run (no mid-run inbox), and so
-    does the end of a job. A Claude Code run's input is one user message: the run's context rows
-    (each changed standing section as a `[kind]` block, each job's end, then the wake) joined by
-    blank lines. So each end is a paragraph of that message, before the wake; the daemon driver
-    gets each row as a message of its own.
+  - A Claude Code run's first message holds the run's context rows (each changed standing section
+    as a `[kind]` block, each job's end, then the wake) joined by blank lines, and a frame written
+    mid-run holds its range's texts the same way. So each job's end is a paragraph of a message,
+    before the posts; the daemon driver gets each row as a message of its own. A lost session's
+    replacement is written again what the lost one was written and never read.
 - **Desktop** (`desktop/desktop.ts`): a member with `member_added.options.desktop = true` gets the
   `desktop_*` tools (screenshot, windows, focus, click, scroll, type, key, open). They are board tools
   (`boardTool` → `BoardRuntime.desktopTool`), so a Claude Code member gets them from its plugin like its other board tools.
@@ -898,6 +938,16 @@ daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     
   `claude`, through the member plugin and the member socket (`src/board/drivers/claude-wait.test.ts`):
   a worker that must not stop yet waits in a command for a file the test writes, so no case
   depends on how long a step takes.
+- Stream input is tested with the fake `claude` (`src/board/drivers/claude-stream.test.ts`), which
+  reads its stdin as the installed Claude Code does (a frame joins the turn at its next tool
+  boundary, or is read in a turn of its own after the result; each frame read is printed back with
+  `--replay-user-messages`) and logs to `FAKE_CLAUDE_FRAMES` each frame it was written and read,
+  each result and the close of its stdin: a human's post (A) and a job's end (B) read in the
+  run, an agent's post not written (C), a frame folded into the turn (D), read in a turn of its
+  own (E) and never read (F), a result before the run's own message (G), a daemon killed after a
+  frame was read and before (H), and a stopped run and a lost session leaving no process and no
+  open stdin (J). The daemon driver's side is I in `src/board/inbox.test.ts`, and
+  `test/real/claude-stream.test.ts` checks it against the real `claude`.
 - `src/board/wake.test.ts` tests what a member is given when a run starts, with the fake model:
   the tiers (A), that nothing is lost over a long backlog (B), the overflow order and the 12 KiB
   (C), the threads and roster sent once (D) and holding static facts only (E), a job's end and a
@@ -1059,3 +1109,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-08 | A Claude Code session that is new, compacted or lost is given everything again: a run that starts a session gives `[you]` and every standing section, changed or not, also after a run that recorded them and started none; Claude Code's `compact_boundary` frame is recorded (`claude_compacted`) and the next run, which resumes the session, is given them again once; a lost session is known by seven phrases, read only in the failure of a run that resumed one (the error result's text, or stderr), never in a run that ended well, and what the new session is given again is written as rows of that run |
 | 2026-12-08 | A daemon-driver member's commands get the daemon's environment less the session markers and tokens of whatever started the daemon (`memberBaseEnv`), as a Claude Code member's already did: no `CLAUDECODE`, no `DAEMON_TOKEN` or member token of the daemon's own |
 | 2026-12-08 | A job's fact that cannot be written to the log (`job_joined`, `job_moved`, `job_stop`, `job_ended`) ends the daemon through its shutdown, exiting 1, and the next start's recovery records the job's end; before, the failure was only logged and the log went on showing the job as running |
+| 2026-12-08 | A member at work is told at once of what is for it at once: a post that wakes it by the human, the system or a client, the end of a job it is owed, the end of its wait. It is told the log since what it was last told, up to that event; a post by an agent tells it nothing and waits for the settle. The daemon driver takes it between model calls, and no longer hands over every new post. A Claude Code run keeps stdin open (`--replay-user-messages`) and is written the range as one user frame, recorded as `inbox` rows when the session replays it; a result that leaves a frame unread is held 5 s for the turn that reads it, then final, and the run's process is stopped. The cursor moves only past what the run read: a frame never read wakes the member again, once |

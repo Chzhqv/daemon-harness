@@ -29,6 +29,11 @@ Docs: [docs/architecture.md](docs/architecture.md) (how it works),
   transaction as `run_settled`. A run cut short by a crash settles `interrupted` without moving it, so
   after a restart the member is woken again with the same posts and is told its last run was
   interrupted.
+- **A member at work is told at once.** A human's post that wakes a member that is working, the end
+  of a job it is owed and the end of its wait reach it inside the run, with the posts before them:
+  a daemon-driver member between model calls, a Claude Code member as more input to its running
+  session. Posts by other agents wait for the run to end. The cursor moves only past what the run
+  read, so what it never read wakes it again.
 
 | Module                        | Owns                                                                    |
 | ----------------------------- | ----------------------------------------------------------------------- |
@@ -173,7 +178,10 @@ lead = false      # worker = false for workers
   or reaches its time limit, and the member is sent its end as a message. A command the member
   is still waiting for is stopped at once when you stop its run. Linux and macOS.
 - Each run is one `claude -p` in the member's folder; the next run resumes the same Claude Code
-  session. Its steps and cost show up in `daemon trace` like any member's. Claude Code reports the
+  session. Its steps and cost show up in `daemon trace` like any member's. While it works, a
+  human's post that wakes it and the end of a job it is owed are written into the session and read
+  there, in the same run; a run ends only when the session has read everything written to it, or
+  5 s after a result with something still unread, which then wakes it again. Claude Code reports the
   whole session's cost; the daemon records each run's own share.
 - When Claude Code compacts the session, the next run is told again who the member is, the
   project's context and the board's threads and members. When a resumed run fails because Claude
