@@ -573,6 +573,7 @@ export function memberTools(board: BoardRuntime, handle: Handle): ToolSet {
         ...(a.timeoutMs !== undefined ? { timeoutMs: a.timeoutMs } : {}),
         tools: innerNames,
         signal: ctx.signal,
+        unread: board.unread(handle),
         call: (n, callArgs, signal) => runOne(innerContext(ctx, signal), n, callArgs),
       });
     },

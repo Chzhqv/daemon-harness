@@ -12,7 +12,9 @@ import { BoardHub } from "../../board/hub.js";
 import { BoardStore } from "../../board/store.js";
 import type { ResolvedModel } from "../../config.js";
 import { statePaths } from "../../paths.js";
-import { jsArgs, jsSchema, runJs } from "./js.js";
+import { Jobs } from "../../jobs/jobs.js";
+import type { BoardRuntime } from "../../board/board.js";
+import { jsArgs, jsSchema, runJs, SLEEP_WOKEN, type JsUnread } from "./js.js";
 import type { ToolOutcome } from "./registry.js";
 import { runTool, TOOL_SCHEMAS } from "./registry.js";
 import { NO_WAKE_DELAY } from "../../../test/helpers/wake-delay.js";
@@ -197,5 +199,166 @@ describe("js on a board", () => {
       hub.closeAll();
       store.close();
     }
+  });
+});
+
+/** A member's messages as `sleep` sees them, set by the test: whether one waits, and who listens. */
+function messages(): JsUnread & { arrive(): void; poke(): void; listening(): number } {
+  let waiting = false;
+  const listeners = new Set<() => void>();
+  return {
+    waiting: () => waiting,
+    onChange(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    arrive() {
+      waiting = true;
+      for (const l of [...listeners]) l();
+    },
+    /** Something arrived that is no message for the member. */
+    poke() {
+      for (const l of [...listeners]) l();
+    },
+    listening: () => listeners.size,
+  };
+}
+
+async function until(cond: () => boolean, what: string, ms = 15_000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!cond()) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+describe("sleep in a script", () => {
+  it("pauses an awaited script for its time, and with nothing waiting runs to its end", async () => {
+    const unread = messages();
+    const started = Date.now();
+    const r = await js("await sleep(300); return 'slept'", { unread });
+    expect(r).toMatchObject({ isError: false });
+    expect(r.text).toMatch(/^return: slept/);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(300);
+    // A change that brings no message leaves it asleep.
+    const second = js("await sleep(300); return 'slept'", { unread });
+    await until(() => unread.listening() === 1, "the sleep");
+    unread.poke();
+    expect((await second).text).toMatch(/^return: slept/);
+    expect(unread.listening()).toBe(0);
+  });
+
+  it("ends with the error that a message is waiting once one arrives, and at once when one is already waiting", async () => {
+    const unread = messages();
+    const started = Date.now();
+    const asleep = js("try { await sleep(60000); return 'slept'; } catch (e) { throw e; }", { unread });
+    await until(() => unread.listening() === 1, "the sleep");
+    unread.arrive();
+    const r = await asleep;
+    expect(r.isError).toBe(true);
+    expect(r.text).toBe(`error: Error: ${SLEEP_WOKEN}`);
+    expect(Date.now() - started).toBeLessThan(30_000);
+    expect(unread.listening()).toBe(0);
+    // Already waiting: the next sleep ends before it begins, and a script may catch it and go on.
+    const caught = await js("let said = ''; try { await sleep(60000); } catch (e) { said = e.message; } return said;", { unread });
+    expect(caught.text).toBe(`return: ${SLEEP_WOKEN}`);
+  });
+
+  it("leaves a tool call the script waits for alone, and stops a sleep with the script", async () => {
+    const unread = messages();
+    unread.arrive();
+    // A tool call is not a sleep: it runs to its own end while a message waits.
+    const r = await js("return await tools.echo({ a: 1 });", { unread });
+    expect(r.text).toMatch(/^return: \{"a":1\}/);
+    // The time limit ends a sleep that would outlast it, and nothing is left listening.
+    const quiet = messages();
+    const limited = await js("await sleep(60000);", { unread: quiet, timeoutMs: 200 });
+    expect(limited.text).toMatch(/^error: the script ran past its 0.2 s time limit/);
+    expect(quiet.listening()).toBe(0);
+  });
+});
+
+describe("sleep in a daemon-driver member's script (G)", () => {
+  let fake: FakeModel;
+  let store: BoardStore;
+  let hub: BoardHub;
+  let work: string;
+
+  /** A hub whose commands move to the background after `foregroundWaitMs`. */
+  async function open(foregroundWaitMs = 20_000): Promise<void> {
+    fake = await startFakeModel();
+    const paths = statePaths(join(root, "home"));
+    await mkdir(paths.stateDir, { recursive: true });
+    work = join(root, "work");
+    await mkdir(work);
+    store = BoardStore.open(join(paths.stateDir, "daemon.db"));
+    hub = new BoardHub({
+      ...NO_WAKE_DELAY,
+      store,
+      paths,
+      logMessage: () => {},
+      jobs: new Jobs({ logsDir: paths.jobsDir, recordsDir: paths.processGroupsDir, foregroundWaitMs, graceMs: 300 }),
+      resolveModel: (): ResolvedModel => ({ id: "fake/fake-model", provider: { id: "fake", url: fake.url }, upstream: "fake-model" }),
+    });
+  }
+  afterEach(async () => {
+    await hub.interruptAll();
+    await hub.jobs.close("system", "the test is over");
+    hub.closeAll();
+    store.close();
+    await fake.close();
+  });
+  const results = (b: BoardRuntime): { text: string; isError: boolean }[] =>
+    store.traceEnvelopes(b.id, "lead").flatMap((t) => (t.event.type === "tool_result" ? [{ text: (t.event.content[0] as { text: string }).text, isError: t.event.is_error }] : []));
+  const inbox = (b: BoardRuntime): string[] => store.traceEnvelopes(b.id, "lead").flatMap((t) => (t.event.type === "inbox" ? [t.event.text] : []));
+  const sleepFor = (id: string, code: string) => ({ toolCalls: [{ id, name: "js", arguments: { code } }] });
+
+  it("a post that wakes the member ends a script asleep in js with the error that a message is waiting, and the post comes next in the same run", async () => {
+    await open();
+    fake.enqueueFor("You are @lead", sleepFor("s1", "await sleep(60000); return 'slept'"), { text: "read the post" });
+    const b = hub.create({ cwd: work, text: "go" });
+    b.addMember({ handle: "w1", permission: "worker", owner: "lead" });
+    await until(() => b.asleep === 1, "the script's sleep");
+    b.post({ author: "w1", thread: "general", body: "REPORT: done", wake: ["lead"] });
+    await until(() => b.working === 0 && fake.requests.length === 2, "the run");
+    expect(results(b)).toEqual([{ text: `error: Error: ${SLEEP_WOKEN}`, isError: true }]);
+    expect(inbox(b)).toEqual([expect.stringContaining("REPORT: done")]);
+    expect(JSON.stringify(fake.requests[1]!.body.messages.at(-1))).toContain("REPORT: done");
+    expect(b.asleep).toBe(0);
+  });
+
+  it("a job's end owed to the member ends its sleep the same way", async () => {
+    await open(100);
+    fake.enqueueFor(
+      "You are @lead",
+      { toolCalls: [{ id: "c1", name: "shell", arguments: { command: "sleep 0.5; echo finished" } }] },
+      sleepFor("s1", "await sleep(60000); return 'slept'"),
+      { text: "read the end" },
+    );
+    const b = hub.create({ cwd: work, text: "go" });
+    await until(() => b.working === 0 && fake.requests.length === 3, "the run");
+    const [moved, slept] = results(b);
+    expect(moved!.text).toMatch(/moved this command to the background as job j1/);
+    expect(slept).toEqual({ text: `error: Error: ${SLEEP_WOKEN}`, isError: true });
+    expect(inbox(b)).toEqual([expect.stringMatching(/^Job j1 has ended/)]);
+  });
+
+  it("the same sleep with nothing waiting runs to its end, and a command the script waits for is not cut by a post", async () => {
+    await open();
+    fake.enqueueFor(
+      "You are @lead",
+      sleepFor("s1", "await sleep(300); return 'slept'"),
+      sleepFor("s2", "return await tools.shell({ command: 'sleep 0.6; echo finished' })"),
+      { text: "done" },
+    );
+    const b = hub.create({ cwd: work, text: "go" });
+    await until(() => store.boardEnvelopes(b.id).some((e) => e.event.type === "job_spawned"), "the command");
+    b.post({ author: "human", thread: "main", body: "a word meanwhile", wake: ["lead"] });
+    await until(() => b.working === 0 && fake.requests.length === 3, "the run");
+    const [slept, waited] = results(b);
+    expect(slept).toEqual({ text: "return: slept", isError: false });
+    expect(waited!.isError).toBe(false);
+    expect(waited!.text).toMatch(/^return: exit 0, [\d.]+s, cwd .*\nfinished/);
+    expect(inbox(b)).toEqual([expect.stringContaining("a word meanwhile")]);
   });
 });

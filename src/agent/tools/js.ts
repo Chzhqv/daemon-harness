@@ -5,14 +5,28 @@
  *
  * Each call runs in a fresh QuickJS runtime (quickjs-emscripten, compiled to WebAssembly). The script
  * has no Node, no `require`, no `fetch`, no file or network access of its own: only the tools it is
- * handed, which are the member's own tools, and `console.log`. Memory, stack and time are limited, and
- * stopping the run stops the script and every tool call it started.
+ * handed, which are the member's own tools, `console.log` and `sleep`. Memory, stack and time are
+ * limited, and stopping the run stops the script and every tool call it started.
+ *
+ * A message reaches the model only when the script ends, so an awaited `sleep` does not outlast one:
+ * once a message is waiting for the member, the sleep ends with an error that says so. A tool call
+ * the script waits for, such as a command, is not cut.
  */
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import type { ToolSchema } from "../provider.js";
 import type { ToolOutcome } from "./registry.js";
 import type { ShellContext } from "./shell.js";
+
+/** What an awaited `sleep` throws once a message is waiting for the member. */
+export const SLEEP_WOKEN = "a message is waiting for you: end this script to read it";
+
+/** Whether a message is waiting for the member whose script runs, and a way to hear when one may have come. */
+export interface JsUnread {
+  waiting(): boolean;
+  /** Calls `listener` each time something may have arrived; returns what stops it. */
+  onChange(listener: () => void): () => void;
+}
 
 export const JS_DEFAULT_TIMEOUT_MS = 60_000;
 export const JS_MAX_TIMEOUT_MS = 600_000;
@@ -35,6 +49,8 @@ export interface JsOptions {
   call: (name: string, args: unknown, signal: AbortSignal) => Promise<ToolOutcome>;
   signal: AbortSignal;
   timeoutMs?: number;
+  /** The member's messages, for `sleep`: without them a sleep runs to its end. */
+  unread?: JsUnread;
 }
 
 /**
@@ -95,6 +111,20 @@ const errorText = (d) => {
       }));
     }
     set(vm.global, "tools", toolsObj);
+    // An awaited pause, timed by the main thread, which ends it early once a message is waiting.
+    set(vm.global, "sleep", vm.newFunction("sleep", (msHandle) => {
+      const ms = msHandle === undefined ? 0 : Number(vm.dump(msHandle));
+      const deferred = vm.newPromise();
+      const id = nextId++;
+      waiting.set(id, (m) => {
+        if (!deferred.alive) return;
+        if (m.isError) { const e = vm.newError(m.text); deferred.reject(e); e.dispose(); }
+        else deferred.resolve(vm.undefined);
+        rt.executePendingJobs();
+      });
+      parentPort.postMessage({ type: "sleep", id, ms });
+      return deferred.handle;
+    }));
     const evaluated = vm.evalCode("(async () => {" + code + "\n})()", "script.js");
     if (evaluated.error) {
       const error = errorText(vm.dump(evaluated.error));
@@ -123,6 +153,7 @@ const errorText = (d) => {
 
 type WorkerMessage =
   | { type: "call"; id: number; name: string; args: unknown }
+  | { type: "sleep"; id: number; ms: number }
   | { type: "done"; ok: boolean; value?: unknown; error?: string; logs: string[] };
 
 function show(value: unknown): string {
@@ -168,10 +199,14 @@ export function runJs(o: JsOptions): Promise<ToolOutcome> {
       },
     });
     let finished = false;
+    /** What ends each sleep in progress early, by its id. */
+    const sleeps = new Map<number, () => void>();
     const finish = (ok: boolean, value: unknown, error: string | undefined, workerLogs: string[] = []): void => {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
+      for (const end of sleeps.values()) end();
+      sleeps.clear();
       o.signal.removeEventListener("abort", onRunAbort);
       stop.abort();
       void worker.terminate();
@@ -190,12 +225,39 @@ export function runJs(o: JsOptions): Promise<ToolOutcome> {
         finish(m.ok, m.value, error, m.logs);
         return;
       }
+      if (m.type === "sleep") {
+        sleep(m.id, m.ms);
+        return;
+      }
       const started = Date.now();
       void o.call(m.name, m.args, stop.signal).then((out) => {
         calls.push({ name: m.name, ok: !out.isError, ms: Date.now() - started });
         if (!finished) worker.postMessage({ type: "result", id: m.id, text: out.text, isError: out.isError });
       });
     });
+    /** One `sleep` of the script: its timer, or at once the error that a message is waiting. A sleep past the time limit ends with the script. */
+    const sleep = (id: number, ms: number): void => {
+      let answered = false;
+      const answer = (isError: boolean, text: string): void => {
+        if (answered) return;
+        answered = true;
+        sleeps.get(id)?.();
+        sleeps.delete(id);
+        if (!finished) worker.postMessage({ type: "result", id, text, isError });
+      };
+      if (o.unread?.waiting() === true) {
+        answer(true, SLEEP_WOKEN);
+        return;
+      }
+      const t = setTimeout(() => answer(false, ""), Number.isFinite(ms) && ms > 0 ? Math.min(ms, 2 ** 31 - 1) : 0);
+      const stopHearing = o.unread?.onChange(() => {
+        if (o.unread?.waiting() === true) answer(true, SLEEP_WOKEN);
+      });
+      sleeps.set(id, () => {
+        clearTimeout(t);
+        stopHearing?.();
+      });
+    };
     worker.on("error", (err: unknown) => finish(false, undefined, `the script engine failed: ${err instanceof Error ? err.message : String(err)}`));
     worker.on("exit", () => finish(false, undefined, "the script engine exited without an answer"));
   });
@@ -218,6 +280,7 @@ export function jsSchema(inner: readonly ToolSchema[]): ToolSchema {
       'The strings are exactly what the tool would show you: tools.shell returns "exit 0, 0.1s, cwd <folder>\\n<output>", so drop the first line before splitting the output into lines.',
       "A failed call throws, and for tools.shell that is every exit but 0: `grep` that finds nothing exits 1. Catch it, or end such a command with `|| true`.",
       "The script has no require, fetch, process or file access of its own: only these tools.",
+      "`await sleep(ms)` pauses it. Once a message is waiting for you (a post that wakes you, or a job's end), a sleep throws instead: end the script, and the message comes next.",
       ...inner.map((s) => `- ${signature(s)}`),
       'Example: const ls = await tools.shell({command: "ls src"}); const files = ls.split("\\n").slice(1).filter(f => f.endsWith(".ts")); const out = []; for (const f of files) out.push(f + ": " + (await tools.read({path: "src/" + f, limit: 1}))); return out;',
     ].join("\n"),

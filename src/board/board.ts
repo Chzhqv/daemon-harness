@@ -71,6 +71,7 @@ import type { Job, JobBook, Jobs, JobScope } from "../jobs/jobs.js";
 import { lastLines } from "../jobs/log.js";
 import { ToolError } from "../agent/tools/common.js";
 import { bashTool, type ShellContext } from "../agent/tools/shell.js";
+import type { JsUnread } from "../agent/tools/js.js";
 import { DesktopError, type Desktop, type DesktopToolName } from "../desktop/desktop.js";
 import type { ToolOutcome } from "../agent/tools/registry.js";
 
@@ -217,6 +218,8 @@ export class BoardRuntime {
    * restart loses the time already waited, and no post.
    */
   readonly #delays = new Map<Handle, { first: number; due: number; last: BoardSeq }>();
+  /** Told of every event this board's log gets: the sleeps of scripts in runs, which end once a message waits. */
+  readonly #listeners = new Set<() => void>();
 
   constructor(id: BoardId, deps: BoardDeps) {
     this.id = id;
@@ -224,7 +227,9 @@ export class BoardRuntime {
     this.fold = new BoardFold(id);
     for (const env of deps.store.boardEnvelopes(id)) this.#apply(env);
     this.#offAppend = deps.store.onBoardAppend((env) => {
-      if (env.board === id) this.#apply(env);
+      if (env.board !== id) return;
+      this.#apply(env);
+      for (const listener of [...this.#listeners]) listener();
     });
     this.#jobBook = {
       next: () => this.fold.lastJob + 1,
@@ -255,6 +260,11 @@ export class BoardRuntime {
 
   get working(): number {
     return this.#working.size;
+  }
+
+  /** Scripts of this board's runs that are in an awaited `sleep`. */
+  get asleep(): number {
+    return this.#listeners.size;
   }
 
   info(): BoardInfo {
@@ -1486,18 +1496,7 @@ export class BoardRuntime {
    * head. The cursor itself moves only when the run settles, so a crash delivers them again.
    */
   #inbox(m: FoldMember, working: Working): boolean {
-    if (this.#stopping || this.#retiring.has(m.handle)) return false;
-    // A post by a member it waits for is held in a run too: it comes with the wake that ends the wait.
-    const wait = this.fold.waits.get(m.handle);
-    let found = false;
-    for (let i = this.#since(working.to); i < this.#log.length; i++) {
-      const d = deliverable(m.handle, this.#log[i]!, this.fold);
-      if (d !== null && !heldBy(wait, d, this.fold)) {
-        found = true;
-        break;
-      }
-    }
-    if (!found) return false;
+    if (this.#stopping || this.#retiring.has(m.handle) || !this.#unread(m.handle, working.to)) return false;
     const from = working.to;
     const to = this.fold.head;
     // Each job's end is a message of its own; the end of a wait and the posts, when there are any, are one more.
@@ -1510,6 +1509,37 @@ export class BoardRuntime {
     working.to = to;
     // The run goes on only for something it was given to read.
     return texts.length > 0;
+  }
+
+  /**
+   * True when something after `to` is waiting for `handle` that its inbox would give it: a post that
+   * wakes it, a job's end it is owed or the end of its wait. A post by a member it waits for is held
+   * in a run too: it comes with the wake that ends the wait.
+   */
+  #unread(handle: Handle, to: BoardSeq): boolean {
+    const wait = this.fold.waits.get(handle);
+    for (let i = this.#since(to); i < this.#log.length; i++) {
+      const d = deliverable(handle, this.#log[i]!, this.fold);
+      if (d !== null && !heldBy(wait, d, this.fold)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * For the `sleep` of a script in `handle`'s run (the daemon driver's `js`): whether a message is
+   * waiting for it that the run has not been given, and a way to hear of each new event.
+   */
+  unread(handle: Handle): JsUnread {
+    return {
+      waiting: () => {
+        const w = this.#working.get(handle);
+        return w !== undefined && !this.#stopping && this.#unread(handle, w.to);
+      },
+      onChange: (listener) => {
+        this.#listeners.add(listener);
+        return () => this.#listeners.delete(listener);
+      },
+    };
   }
 
   async #drive(m: FoldMember, run: number, working: Working, first: Deliverable): Promise<void> {
