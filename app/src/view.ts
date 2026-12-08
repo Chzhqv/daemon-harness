@@ -47,7 +47,13 @@ export function traceLines(event: Raw): TraceLine[] {
       const kind = String(event["kind"]);
       // The end of a job the member started or joined: the daemon's message says it all.
       if (kind === "job_end") return [{ kind: "context", text: `Told that a job ended: ${oneLine(text, 120)}`, full: text }];
-      const label = kind === "wake" ? "Read the new posts" : kind === "claude_session" ? "Claude Code session" : `Read ${kind}`;
+      const labels: Record<string, string> = {
+        wake: "Read the new posts",
+        claude_session: "Claude Code session",
+        threads: "Read the board's threads",
+        roster: "Read who is on the board",
+      };
+      const label = labels[kind] ?? `Read ${kind}`;
       return [{ kind: "context", text: `${label}: ${oneLine(text, 120)}`, full: text }];
     }
     case "assistant_message": {

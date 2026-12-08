@@ -31,6 +31,8 @@ describe("traceLines", () => {
     expect(result.full).toBe(long);
     expect(traceLines({ type: "tool_result", content: [{ type: "text", text: "EPERM: no" }], is_error: true, ms: 1 })[0]!.kind).toBe("error");
     expect(traceLines({ type: "context", kind: "wake", text: "New posts" })[0]!.text).toBe("Read the new posts: New posts");
+    expect(traceLines({ type: "context", kind: "roster", text: "The members of b1:" })[0]!.text).toBe("Read who is on the board: The members of b1:");
+    expect(traceLines({ type: "context", kind: "threads", text: "The threads of b1:" })[0]!.text).toBe("Read the board's threads: The threads of b1:");
     // A job's end is a message of its own: at a run's start, or inside a run.
     const end = "Job j3 has ended: `npm test`, which you started.\nexit 0, 41.2s, cwd /p\nok";
     expect(traceLines({ type: "context", kind: "job_end", text: end })[0]).toEqual({ kind: "context", text: "Told that a job ended: Job j3 has ended: `npm test`, which you started. exit 0, 41.2s, cwd /p ok", full: end });

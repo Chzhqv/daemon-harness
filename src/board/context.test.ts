@@ -192,7 +192,8 @@ describe("project context on a board", () => {
     await until(() => fake.requests.length === 3 && b.working === 0, "run 3");
 
     const contexts = traceOf(b).filter((e) => e.type === "context").map((e) => (e.type === "context" ? e.kind : ""));
-    expect(contexts).toEqual(["environment", "instructions", "wake", "wake", "instructions", "wake"]);
+    // The board's threads and members are standing context too: sent once, and unchanged since.
+    expect(contexts).toEqual(["environment", "instructions", "threads", "roster", "wake", "wake", "instructions", "wake"]);
     // the model reads the instructions as they are now
     expect(JSON.stringify(fake.requests[2]!.body.messages)).toContain("use spaces");
   });
@@ -232,11 +233,13 @@ describe("compaction on a board", () => {
     expect(after).toContain(COMPACTED_PREFIX);
     expect(after).toContain("SUMMARY-XYZ");
     expect(after).toContain("Environment:"); // standing context survives
+    expect(after).toContain("The threads of b"); // and so do the board's threads and members
+    expect(after).toContain("The members of b");
     expect(after).not.toContain("lorem ipsum lorem ipsum");
 
     const types = store.traceEnvelopes(b.id, "lead").map((t) => t.event.type);
-    expect(types).toEqual(["run_started", "context", "context", "wake_sections", "compacted", "assistant_message", "run_settled"]);
-    const c = store.traceEnvelopes(b.id, "lead")[4]!.event;
+    expect(types).toEqual(["run_started", "context", "context", "context", "context", "wake_sections", "compacted", "assistant_message", "run_settled"]);
+    const c = store.traceEnvelopes(b.id, "lead")[6]!.event;
     expect(c).toMatchObject({ type: "compacted", run: 1, model: "fake/fake-model" });
     expect(c.type === "compacted" ? c.tokens_before : 0).toBeGreaterThan(1500 * 0.7);
   });

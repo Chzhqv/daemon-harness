@@ -203,7 +203,7 @@ describe("a Claude Code member", () => {
     expect(r!.hasToken).toBe(true);
 
     const events = store.traceEnvelopes(b.id, "w1").map((t) => t.event);
-    expect(events.map((e) => e.type)).toEqual(["run_started", "context", "context", "wake_sections", "context", "assistant_message", "tool_result", "assistant_message", "run_settled"]);
+    expect(events.map((e) => e.type)).toEqual(["run_started", "context", "context", "context", "context", "wake_sections", "context", "assistant_message", "tool_result", "assistant_message", "run_settled"]);
     const session = events.find((e) => e.type === "context" && e.kind === "claude_session");
     expect(session).toMatchObject({ text: expect.stringMatching(/^sess-w1-\d+$/) });
     const calls = events.filter((e) => e.type === "assistant_message");
@@ -273,6 +273,26 @@ describe("a Claude Code member", () => {
     expect(all[1]!.args).not.toContain("--resume");
     expect(all[1]!.input).toMatch(/\[environment\][\s\S]*go/);
     expect(settles(b, "w1")).toEqual(["done"]);
+  });
+
+  it("gives a new session the board's threads and members again, though they did not change", async () => {
+    await script({ w1: [[{ text: "first" }], [{ text: "fresh start" }]] });
+    b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
+    b.post({ author: "human", thread: "general", body: "one", wake: ["w1"] });
+    await until(() => settles(b, "w1").length === 1, "the first run");
+    store.appendTrace(b.id, "w1", { type: "context", kind: "claude_session", text: "gone-session" });
+    b.post({ author: "human", thread: "general", body: "two", wake: ["w1"] });
+    await until(() => settles(b, "w1").length === 2, "the second run");
+    const all = await runs();
+    expect(all).toHaveLength(3);
+    // The first run's session was told them; the second run, resuming, is not told them again.
+    expect(all[0]!.input).toMatch(/\[threads\]\nThe threads of b\d+:\n- #main \(t1\)[\s\S]*\[roster\]\nThe members of b\d+:/);
+    expect(all[1]!.args).toContain("gone-session");
+    expect(all[1]!.input).not.toContain("[roster]");
+    // That session is gone: the new one is given the whole standing context, the board's included.
+    expect(all[2]!.args).not.toContain("--resume");
+    expect(all[2]!.input).toMatch(/\[threads\]\nThe threads of b\d+:[\s\S]*\[roster\]\nThe members of b\d+:\n[\s\S]*two/);
+    expect(settles(b, "w1")).toEqual(["done", "done"]);
   });
 
   it("is stopped with its whole process group, and the cursor stays for the next run", async () => {

@@ -188,11 +188,10 @@ describe("recovery", () => {
     expect(hub.loadAll()).toEqual({ boards: 1, interrupted: 1, jobs: 1 });
     expect(store.boardEnvelopes(b.id).map((e) => e.event).find((e) => e.type === "job_ended")).toMatchObject({ job: 1, owner: "lead", command: "sleep 60", ended: "lost", ms: null });
     const trace = store.traceEnvelopes(b.id, "lead").map((t) => t.event);
-    expect(trace.map((e) => e.type)).toEqual(["run_started", "context", "context", "wake_sections", "assistant_message", "tool_result", "run_settled"]);
-    expect(trace[1]).toMatchObject({ kind: "environment" });
-    expect(trace[2]).toMatchObject({ kind: "wake" });
-    expect(trace[5]).toMatchObject({ call_id: "c1", is_error: true });
-    expect(trace[6]).toEqual({ type: "run_settled", run: 1, reason: "interrupted" });
+    expect(trace.map((e) => e.type)).toEqual(["run_started", "context", "context", "context", "context", "wake_sections", "assistant_message", "tool_result", "run_settled"]);
+    expect(trace.slice(1, 5).map((e) => (e.type === "context" ? e.kind : ""))).toEqual(["environment", "threads", "roster", "wake"]);
+    expect(trace[7]).toMatchObject({ call_id: "c1", is_error: true });
+    expect(trace[8]).toEqual({ type: "run_settled", run: 1, reason: "interrupted" });
     // The cursor did not move: the post is still pending.
     expect(store.cursor(b.id, "lead")).toBeLessThan(store.board(b.id)!.head_seq);
 

@@ -62,7 +62,7 @@ import {
 import { BoardError } from "./errors.js";
 import { BoardFold, deliverable, heldBy, immediate, type Deliverable, type FoldMember, type FoldThread, type FoldWait } from "./fold.js";
 import { boardLedger, type LedgerJob } from "./ledger.js";
-import { boardToolSchemas, CLAUDE_SHELL_TOOLS, fitWakePosts, JOB_END_KIND, memberIdentity, memberPrompt, memberTools, renderJobEnd, WAKE_BUDGET, WAKE_POSTS_FLOOR, wakeTier, type SpawnOffer, type WakeTier } from "./member.js";
+import { BOARD_KINDS, boardSections, boardToolSchemas, CLAUDE_SHELL_TOOLS, fitWakePosts, JOB_END_KIND, memberIdentity, memberPrompt, memberTools, renderJobEnd, WAKE_BUDGET, WAKE_POSTS_FLOOR, wakeTier, type SpawnOffer, type WakeTier } from "./member.js";
 import { claudeBriefing, ENV_MEMBER_SOCKET, ENV_MEMBER_TOKEN, ENV_STRICT_TOOLS, memberBaseEnv, writeMemberPlugin } from "./drivers/claude-plugin.js";
 import { boardSql, type SqlOutcome } from "./sql.js";
 import { cleanupWorktree, createWorktree, worktreeOf, WorktreeError, type WorktreeInfo } from "./worktree.js";
@@ -143,6 +143,9 @@ export const WAKE_GUARD_STREAK = 10;
 export const AGENT_WAKE_DELAY_MS = 2_000;
 /** And never longer than this after the first of them, however many keep coming. */
 export const AGENT_WAKE_DELAY_MAX_MS = 8_000;
+/** The context kinds a new or compacted session is given again: the project's, then the board's. */
+const SESSION_KINDS: readonly string[] = [...STANDING_KINDS, ...BOARD_KINDS];
+
 /** One named section of what a run is given, and its size in bytes. */
 type WakeSection = { name: string; bytes: number };
 /** One named part of the wake prompt, and its text. */
@@ -779,7 +782,7 @@ export class BoardRuntime {
       if (r.resumeFailed === true) {
         // Its session is gone: start a new one with the whole standing context, not only the changes.
         const wake = thisRun.filter((t) => !t.startsWith("["));
-        const standing = [...latest].filter(([k]) => STANDING_KINDS.includes(k as never)).map(([k, t]) => `[${k}]\n${t}`);
+        const standing = [...latest].filter(([k]) => SESSION_KINDS.includes(k)).map(([k, t]) => `[${k}]\n${t}`);
         r = await once(undefined, [...standing, ...wake].join("\n\n"));
       }
       return { reason: r.reason, ...(r.error !== undefined ? { error: r.error } : {}), ...(r.limited === true ? { hold: true } : {}) };
@@ -1271,16 +1274,20 @@ export class BoardRuntime {
         to_board_seq: to,
         trigger,
       });
-      // Standing context (environment, instructions, skills, memory) is recorded when it first
-      // appears or changes, so the trace holds exactly what the model read.
-      for (const c of this.#changedContext(m, trace)) this.#store.appendTrace(this.id, handle, { type: "context", kind: c.kind, text: c.text });
-      // Each job's end it is owed is a message of its own, before the posts.
+      // Standing context (environment, instructions, skills, memory, the board's threads and
+      // members) is recorded when it first appears or changes, so the trace holds exactly what the
+      // model read. The threads and members are part of what the wake gives; the project's are not.
       const sections: WakeSection[] = [];
+      for (const c of this.#changedContext(m, trace)) {
+        this.#store.appendTrace(this.id, handle, { type: "context", kind: c.kind, text: c.text });
+        if ((BOARD_KINDS as readonly string[]).includes(c.kind)) sections.push({ name: c.kind, bytes: byteSize(c.text) });
+      }
+      // Each job's end it is owed is a message of its own, before the posts.
       for (const end of this.#jobEnds(m, from, to)) {
         this.#store.appendTrace(this.id, handle, { type: "context", kind: JOB_END_KIND, text: end.text });
         sections.push({ name: `job j${end.job}`, bytes: byteSize(end.text) });
       }
-      // They count against the wake's budget before its posts do.
+      // These count against the wake's budget before its posts do.
       const wake = this.#wakeText(m, from, to, resumed, sections.reduce((n, x) => n + x.bytes, 0));
       this.#store.appendTrace(this.id, handle, { type: "context", kind: "wake", text: wake.text });
       // What the wake held, section by section, so a board's wake bytes add up without a model.
@@ -1456,16 +1463,20 @@ export class BoardRuntime {
     return out;
   }
 
-  /** The standing contexts whose text differs from the last one of their kind in the trace. */
+  /**
+   * The standing contexts whose text differs from the last one of their kind in the trace: the
+   * project's, then the board's threads and members.
+   */
   #changedContext(m: FoldMember, trace: readonly TraceEnvelope[]): { kind: string; text: string }[] {
     const last = new Map<string, string>();
     for (const t of trace) if (t.event.type === "context") last.set(t.event.kind, t.event.text);
+    let project: { kind: string; text: string }[] = [];
     try {
-      return standingContext(this.place(m), undefined, m.driver === "claude" ? "claude" : "daemon").filter((c) => last.get(c.kind) !== c.text);
+      project = standingContext(this.place(m), undefined, m.driver === "claude" ? "claude" : "daemon");
     } catch (err) {
       this.#deps.logMessage(`${formatBoardId(this.id)} @${m.handle}: could not read project context: ${describe(err)}`);
-      return [];
     }
+    return [...project, ...boardSections(this.fold, m.handle)].filter((c) => last.get(c.kind) !== c.text);
   }
 
   /**
@@ -1697,7 +1708,8 @@ export class BoardRuntime {
           event: { type: "user_message", from: { kind: "daemon" }, delivery: "auto", hops: 0, content: [{ type: "text", text }] },
         });
         const trace = store.traceEnvelopes(board, handle);
-        // After a compaction the model sees: the standing context it had, the summary, then what came after.
+        // After a compaction the model sees: the standing context it had (the project's, then the
+        // board's threads and members), the summary, then what came after.
         let cut = -1;
         trace.forEach((t, i) => {
           if (t.event.type === "compacted") cut = i;
@@ -1706,9 +1718,9 @@ export class BoardRuntime {
         if (cut >= 0) {
           const standing = new Map<string, string>();
           for (const t of trace.slice(0, cut)) {
-            if (t.event.type === "context" && (STANDING_KINDS as readonly string[]).includes(t.event.kind)) standing.set(t.event.kind, t.event.text);
+            if (t.event.type === "context" && SESSION_KINDS.includes(t.event.kind)) standing.set(t.event.kind, t.event.text);
           }
-          for (const kind of STANDING_KINDS) {
+          for (const kind of SESSION_KINDS) {
             const text = standing.get(kind);
             if (text !== undefined) out.push(say(text));
           }
