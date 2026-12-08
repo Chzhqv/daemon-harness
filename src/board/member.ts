@@ -21,6 +21,7 @@ import { SQL_MAX_ROWS, SQL_VIEWS } from "./sql.js";
 import { DESKTOP_SCHEMAS, isDesktopTool } from "../desktop/desktop.js";
 import { postWakes, type BoardFold } from "./fold.js";
 import { worktreeOf } from "./worktree.js";
+import { IDLE_RETIRE_MS } from "./retire.js";
 
 /** Where a post is and who wrote it: the start of its first line, whole or as a headline. */
 function postHead(p: PostView, fold: BoardFold): string {
@@ -387,7 +388,7 @@ export function memberPrompt(fold: BoardFold, handle: Handle, canSpawn = true, d
       '- Answer the human in #main. Wake ["human"] when you need a decision or when the work is done; otherwise leave them be.',
       "- For work that splits, start workers with member_spawn. Each gets your brief in #general and reports back by waking you. Give a worker everything it needs in its brief: it sees only the posts that reach it.",
       AWAIT_RULE("workers"),
-      "- When a worker has finished, retire it with member_retire.",
+      ...(canSpawn ? [RETIRE_LEAD] : []),
       "- A worker that reviews another's change has no fixed model: pick it by the size of the change (a small diff: the cheapest; a large or risky one: a stronger one).",
       "- To check or try things, prefer ways that need no screen: read the code, run its tests or scripts, call it with curl. Those are faster, cheaper and repeatable.",
       '- Only for what truly needs the screen (a desktop app\'s windows, a page you cannot reach another way, seeing how something looks), spawn one Claude Code worker with desktop: true and a sonnet-tier model. Give it one focused task and what to report. One member uses the desktop at a time, so retire it when it is done.',
@@ -397,6 +398,7 @@ export function memberPrompt(fold: BoardFold, handle: Handle, canSpawn = true, d
       "As a worker:",
       named ? `- You were started by ${m?.owner ? `@${m.owner}` : "the human"}. Do the task in your brief.` : "- Do the task in your brief.",
       `- When you are done or blocked, report with board_post in the thread you were briefed in, waking ${named ? `@${m?.owner ?? "your lead"}` : "whoever started you"}. You cannot wake the human.`,
+      RETIRE_WORKER,
     );
     if (canSpawn) {
       lines.push(
@@ -418,6 +420,13 @@ export function memberPrompt(fold: BoardFold, handle: Handle, canSpawn = true, d
   }
   return lines.join("\n");
 }
+
+/** How a worker retires itself, said once in every worker's briefing: it names only `board_pass`, which every member has. */
+const RETIRE_WORKER = `- Retire after your summary: call board_pass with \`retire: true\`; workers you started retire with you. New work goes to a fresh worker. A worker left idle for ${IDLE_RETIRE_MS / 60_000} minutes is retired anyway.`;
+
+/** How a lead retires its workers, said once in the briefing of a lead that has member_spawn and member_retire. */
+const RETIRE_LEAD =
+  "- One task, one worker: spawn a fresh worker instead of briefing an idle one again. Workers retire after their summary; retire one yourself with member_retire (it takes its own workers too). Spawning a retired handle gives `<name>-2`; the spawn's reply has the handle it got.";
 
 /** The rule for `board_pass` with `await`, said once in the briefing of whoever can use it. */
 const AWAIT_RULE = (whom: string): string =>
@@ -465,12 +474,9 @@ const READ_SCHEMA = {
 /** `board_pass` for one member: a worker waits only for members it owns, and only a worker has `retire`. */
 function passSchema(worker: boolean): { name: string; description: string; parameters: Record<string, unknown> } {
   const whom = worker ? "members you own (your workers and theirs)" : "members";
-  const retire = worker
-    ? " With `retire: true`, you retire when this run ends (unless new work for you arrives first), and so do the workers you started: your trace stays readable and new work goes to a fresh worker."
-    : "";
   return {
     name: "board_pass",
-    description: `Settle this wake without posting. With \`await\`, sleep until every listed member has stopped (or \`timeout\` passes); you wake once. \`await\` takes only ${whom}.${retire}`,
+    description: `Settle this wake without posting. With \`await\`, sleep until every listed member has stopped (or \`timeout\` passes); you wake once. \`await\` takes only ${whom}.`,
     parameters: object(
       {
         await: {
@@ -483,7 +489,7 @@ function passSchema(worker: boolean): { name: string; description: string; param
           ),
           description: "Whom to wait for, and for how long at most.",
         },
-        ...(worker ? { retire: { type: "boolean", description: "After your summary: retire once this run ends (never with `await`)." } } : {}),
+        ...(worker ? { retire: { type: "boolean", description: "Worker only, after your summary: retire once this run ends, unless new work for you arrives first (never with `await`)." } } : {}),
       },
       [],
     ),
@@ -638,7 +644,7 @@ const SKILL_SCHEMA = {
 
 const RETIRE_SCHEMA = {
   name: "member_retire",
-  description: "Retire a worker you started (and any worker it started). A working one is stopped first.",
+  description: "Retire a worker you own, with its own workers (a working one is stopped at once). Its trace stays readable; spawn a fresh worker for new work.",
   parameters: object({ handle: { type: "string", description: "The worker's handle." } }, ["handle"]),
 };
 
