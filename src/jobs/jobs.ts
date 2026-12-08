@@ -359,6 +359,11 @@ export class Job {
     return this.#end === null;
   }
 
+  /** True once someone has begun to stop it: who and why are on record, and the first signal was sent. */
+  get stopping(): boolean {
+    return this.#stopping !== null;
+  }
+
   /** How it ended, once it has. */
   get end(): JobEnded | null {
     return this.#end;

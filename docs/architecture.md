@@ -292,7 +292,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     one `stopTree` on the whole tree: SIGTERM, 2 s, SIGKILL, wait until gone. A second stop joins
     the first. A member's jobs are stopped when it is retired, a board's when it is archived, and
     all of them when the daemon stops.
-  - **The daemon stopping** (`BoardHub.interruptAll`, then `Jobs.close`). Every run is told to
+  - **The daemon stopping** (`BoardHub.interruptAll` and, for milestone-1 threads,
+    `ThreadRegistry.interruptAll`, then `Jobs.close`). Every run is told to
     stop, and in the same turn every job in the background: side by side, so that two commands
     that ignore SIGTERM take one grace and not two (measured: 4.1 s one after the other, 2.1 s
     side by side). A waited job's end names its member ("its run was stopped"), a background

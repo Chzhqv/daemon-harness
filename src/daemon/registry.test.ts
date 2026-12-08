@@ -1,9 +1,11 @@
-import { existsSync, mkdirSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { startFakeModel, type FakeModel } from "../../test/helpers/fake-model.js";
+import { processStartTime } from "../agent/tools/processes.js";
+import { Jobs, looseBook } from "../jobs/jobs.js";
 import { eventsFile, statePaths, threadDir, type StatePaths } from "../paths.js";
 import { EventLog } from "../store/event-log.js";
 import { createThreadDir } from "../store/thread-dir.js";
@@ -14,6 +16,7 @@ import {
   ThreadRegistry,
   UnknownModel,
 } from "./registry.js";
+import { THREAD_OWNER, threadScope } from "./thread.js";
 
 let root: string;
 let paths: StatePaths;
@@ -286,6 +289,33 @@ describe("ThreadRegistry counts and shutdown", () => {
     expect(two.status).toEqual({ state: "interrupted" });
     expect(idle.status).toEqual({ state: "idle" });
     expect(registry.loaded).toBe(3);
+  });
+
+  it("interruptAll stops a thread's run and its background job side by side: both are being stopped in the same turn, though both ignore SIGTERM", async () => {
+    const jobs = new Jobs({ logsDir: paths.jobsDir, recordsDir: paths.processGroupsDir, graceMs: 300 });
+    const registry = new ThreadRegistry({ paths, logMessage: (m) => messages.push(m), jobs });
+    registries.push(registry);
+    const stubborn = (file: string): string => `trap '' TERM; echo $$ > '${file}'; while :; do sleep 0.05; done`;
+    const [waitedFile, behindFile] = [join(root, "pid-waited"), join(root, "pid-behind")];
+    const written = (file: string): boolean => existsSync(file) && readFileSync(file, "utf8").trim() !== "";
+    const alive = (file: string): boolean => processStartTime(Number(readFileSync(file, "utf8"))) !== null;
+
+    // One command the thread's run waits for, and one job of the same thread in the background.
+    fake.enqueue({ toolCalls: [{ id: "c1", name: "shell", arguments: { command: stubborn(waitedFile) } }] });
+    const thread = registry.create({ cwd: work, text: "start" });
+    const scope = threadScope(thread.id);
+    const behind = jobs.start({ scope, book: looseBook(100), owner: THREAD_OWNER, command: stubborn(behindFile), cwd: work, foreground: false }).job;
+    await until(() => written(waitedFile) && written(behindFile));
+    const waited = jobs.running(scope).find((j) => j !== behind)!;
+    expect([waited.foreground, behind.foreground, waited.stopping, behind.stopping]).toEqual([true, false, false, false]);
+
+    const stopped = registry.interruptAll();
+    // Before anything is awaited: the run's stop has reached its command, and the other job is being stopped too.
+    expect([waited.stopping, behind.stopping]).toEqual([true, true]);
+    await stopped;
+    expect([waited.running, behind.running, alive(waitedFile), alive(behindFile)]).toEqual([false, false, false, false]);
+    expect(thread.status).toEqual({ state: "interrupted" });
+    expect(jobs.running()).toEqual([]);
   });
 
   it("closeAll closes the logs and forgets the runtimes", async () => {

@@ -155,11 +155,19 @@ export class ThreadRegistry {
     return this.#threads.size;
   }
 
+  /**
+   * Stops every run and every job of a thread, side by side, as the board hub does. A run's stop
+   * ends the command it waits for; the jobs in the background are ended here. Each thread aborts
+   * its run before it first waits, so the jobs are stopped in the same turn, without waiting for
+   * the runs: two commands that ignore SIGTERM then take one grace, not two.
+   */
   async interruptAll(): Promise<void> {
-    await Promise.all(Array.from(this.#threads.values(), (thread) => thread.interrupt()));
-    // A run's stop ends the command it waited for; one that had moved to the background is ended here.
     const mine = new Set(Array.from(this.#threads.keys(), threadScope));
-    await this.#jobs.stopWhere((job) => mine.has(job.scope), SYSTEM, "every run was stopped");
+    const stopJobs = (): Promise<void> => this.#jobs.stopWhere((job) => mine.has(job.scope), SYSTEM, "every run was stopped");
+    const runs = Promise.all(Array.from(this.#threads.values(), (thread) => thread.interrupt()));
+    await Promise.all([runs, stopJobs()]);
+    // Whatever a run started while it was being stopped.
+    await stopJobs();
   }
 
   /** Closes every log. Call after interruptAll. */
