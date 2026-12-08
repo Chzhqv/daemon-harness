@@ -61,6 +61,63 @@ describe("BoardFold", () => {
 });
 
 describe("deliverable", () => {
+  it("keeps the running jobs and the last job number: spawned, moved, joined, being stopped, ended", () => {
+    const spawned = (job: number, owner: string): BoardEvent => ({
+      type: "job_spawned",
+      job,
+      owner,
+      command: "npm test",
+      cwd: "/w",
+      pid: 100 + job,
+      start: "5",
+      log: `/s/jobs/b1/j${job}.log`,
+      foreground: true,
+      timeout_ms: null,
+    });
+    const { fold } = build([
+      created,
+      member("lead", "orchestrator"),
+      spawned(1, "lead"),
+      spawned(2, "lead"),
+      { type: "job_moved", job: 1, why: "wait_cut", after_ms: 25_000 },
+      { type: "job_joined", job: 1, member: "w1" },
+      { type: "job_joined", job: 1, member: "w1" },
+      { type: "job_stop", job: 1, by: "lead", reason: "not needed", timeout: false },
+      { type: "job_stop", job: 1, by: "system", reason: "the daemon is stopping", timeout: false },
+      {
+        type: "job_ended",
+        job: 2,
+        owner: "lead",
+        command: "npm test",
+        cwd: "/w",
+        ended: "exited",
+        exit_code: 0,
+        signal: null,
+        stopped_by: null,
+        reason: null,
+        ms: 12,
+        tail: "ok\n",
+        log: null,
+        delivered_to: ["lead"],
+        remained: [],
+      },
+    ]);
+    expect(fold.lastJob).toBe(2);
+    expect([...fold.jobs.keys()]).toEqual([1]); // job 2 has ended
+    const job = fold.jobs.get(1);
+    expect(job).toMatchObject({ owner: "lead", pid: 101, start: "5", foreground: false, joined: ["w1"], spawned_ms: 1002 });
+    expect(job?.stop).toEqual({ by: "lead", reason: "not needed", timeout: false }); // the first stop names it
+  });
+
+  it("wakes nobody for a job event", () => {
+    const { fold, envs } = build([
+      created,
+      member("lead", "orchestrator"),
+      { type: "job_spawned", job: 1, owner: "lead", command: "true", cwd: "/w", pid: 9, start: "1", log: "/l", foreground: true, timeout_ms: null },
+    ]);
+    expect(deliverable("lead", envs[2]!, fold)).toBeNull();
+  });
+
   it("delivers a post to whoever it wakes, never to its author", () => {
     const { fold, envs } = build([created, member("lead", "orchestrator"), post(1, "lead", ["lead", "human"])]);
     expect(deliverable("lead", envs[2]!, fold)).toBeNull();

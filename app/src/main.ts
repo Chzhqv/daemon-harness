@@ -352,7 +352,8 @@ function onBoardNote(note: LiveNote): void {
     const post: PostView = { seq: note.seq, thread: Number(e["thread"]), at_ms: note.at_ms, author: String(e["author"]), kind: String(e["kind"]), body: String(e["body"]), wake: (e["wake"] as string[]) ?? [] };
     state.posts.set(post.seq, post);
     if (post.thread === currentThread()?.id) appendPost(post);
-  } else {
+  } else if (!String(e.type).startsWith("job_")) {
+    // A job's start and end change nothing shown here, and a member's commands come many a minute.
     void refresh();
   }
 }

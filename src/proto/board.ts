@@ -120,6 +120,104 @@ const PostedSchema = z.looseObject({
 const ArchivedSchema = z.looseObject({ type: z.literal("archived"), by: HandleSchema });
 const RestoredSchema = z.looseObject({ type: z.literal("restored"), by: HandleSchema });
 
+// ---------------------------------------------------------------- jobs
+
+/**
+ * A job is one command the daemon runs for a member: `j<n>`, numbered per board. Its facts are board
+ * events, so a restart knows which jobs were running and who is owed their end.
+ */
+export type JobId = number;
+
+export function formatJobId(id: JobId): string {
+  return `j${id}`;
+}
+
+const JobIdSchema = z.number().int().positive();
+
+/**
+ * How a job ended. `exited`: it ended by itself, with `exit_code`. `signalled`: a signal that was
+ * not the daemon's killed it. `stopped`: someone stopped it (`stopped_by`, `reason`). `timed_out`:
+ * it ran past its time limit and the daemon stopped it. `lost`: the daemon was not running when it
+ * ended, so how it ended is not known.
+ */
+export const JobEndSchema = z.enum(["exited", "signalled", "stopped", "timed_out", "lost"]);
+export type JobEnd = z.infer<typeof JobEndSchema>;
+
+/** Why a job someone was waiting for went to the background: the wait was cut, or the caller went away. */
+export const JobMoveSchema = z.enum(["wait_cut", "caller_gone"]);
+export type JobMove = z.infer<typeof JobMoveSchema>;
+
+/** Written when the command's process exists and before it may start: the gate opens after the commit. */
+const JobSpawnedSchema = z.looseObject({
+  type: z.literal("job_spawned"),
+  job: JobIdSchema,
+  owner: HandleSchema,
+  /** The command, cut at 1,000 characters. */
+  command: z.string(),
+  cwd: z.string(),
+  /** The leader's pid and start time: together they name one process, whatever reuses the pid later. */
+  pid: z.number().int().positive(),
+  start: z.string(),
+  /** The file its output goes to. */
+  log: z.string(),
+  /** False for a job nobody waits for from its start. */
+  foreground: z.boolean(),
+  /** The time limit the caller asked for; null: only the default one, which a move to the background lifts. */
+  timeout_ms: z.number().int().positive().nullable(),
+});
+
+const JobMovedSchema = z.looseObject({
+  type: z.literal("job_moved"),
+  job: JobIdSchema,
+  why: JobMoveSchema,
+  /** How long it had run when it was moved. */
+  after_ms: z.number().int().nonnegative(),
+});
+
+/** A member ran the same command in the same folder while the job was running, and waits for it too. */
+const JobJoinedSchema = z.looseObject({
+  type: z.literal("job_joined"),
+  job: JobIdSchema,
+  member: HandleSchema,
+});
+
+/** Who is stopping a job and why: written before its first signal, so its end can say so after a crash too. */
+const JobStopSchema = z.looseObject({
+  type: z.literal("job_stop"),
+  job: JobIdSchema,
+  by: HandleSchema,
+  reason: z.string(),
+  /** True when the reason is the job's own time limit. */
+  timeout: z.boolean().default(false),
+});
+
+/** A job's end, readable by itself: no other event is needed to tell its owner what happened. */
+const JobEndedSchema = z.looseObject({
+  type: z.literal("job_ended"),
+  job: JobIdSchema,
+  owner: HandleSchema,
+  command: z.string(),
+  cwd: z.string(),
+  ended: JobEndSchema,
+  /** Null when it did not end by an exit, or the code is not known. */
+  exit_code: z.number().int().nullable(),
+  /** The signal that killed the command, when one did. */
+  signal: z.string().nullable(),
+  /** Who stopped it and why, when someone did. */
+  stopped_by: HandleSchema.nullable(),
+  reason: z.string().nullable(),
+  /** How long it ran; null when that is not known (`lost`). */
+  ms: z.number().int().nonnegative().nullable(),
+  /** The last lines of its output: at most 20, about 4 KiB. */
+  tail: z.string(),
+  /** Its log file; null when a waiter was given the whole output and the file was removed. */
+  log: z.string().nullable(),
+  /** The members whose wait was answered with this result; empty when nobody has been given it. */
+  delivered_to: z.array(HandleSchema).default([]),
+  /** The pids of processes it started that could not be stopped. */
+  remained: z.array(z.number().int().positive()).default([]),
+});
+
 export const BoardEventSchema = z.discriminatedUnion("type", [
   CreatedSchema,
   ThreadCreatedSchema,
@@ -129,10 +227,17 @@ export const BoardEventSchema = z.discriminatedUnion("type", [
   PostedSchema,
   ArchivedSchema,
   RestoredSchema,
+  JobSpawnedSchema,
+  JobMovedSchema,
+  JobJoinedSchema,
+  JobStopSchema,
+  JobEndedSchema,
 ]);
 export type BoardEvent = z.infer<typeof BoardEventSchema>;
 export type PostedEvent = z.infer<typeof PostedSchema>;
 export type MemberAddedEvent = z.infer<typeof MemberAddedSchema>;
+export type JobSpawnedEvent = z.infer<typeof JobSpawnedSchema>;
+export type JobEndedEvent = z.infer<typeof JobEndedSchema>;
 
 export interface BoardEnvelope {
   board: BoardId;

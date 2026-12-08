@@ -57,8 +57,36 @@ export function renderBoardEvent(raw: Raw, slugs: Map<number, string>): string {
       const slug = slugs.get(e["thread"] as number) ?? `t${String(e["thread"])}`;
       return `${at} [#${slug}] @${String(e["author"])}${kind}${to}\n${indent(String(e["body"] ?? ""))}`;
     }
+    case "job_spawned":
+      return `${at} job j${String(e["job"])} started by @${String(e["owner"])}${e["foreground"] === false ? " in the background" : ""}: ${oneLine(String(e["command"] ?? ""), 100)}`;
+    case "job_moved":
+      return `${at} job j${String(e["job"])} moved to the background after ${seconds(Number(e["after_ms"]))} (${e["why"] === "caller_gone" ? "its caller went away" : "the wait was cut"})`;
+    case "job_joined":
+      return `${at} @${String(e["member"])} joined job j${String(e["job"])}`;
+    case "job_stop":
+      return `${at} job j${String(e["job"])} is being stopped by @${String(e["by"])}: ${String(e["reason"])}`;
+    case "job_ended":
+      return `${at} job j${String(e["job"])} ended: ${jobEnd(e)}${e["ms"] === null || e["ms"] === undefined ? "" : ` after ${seconds(Number(e["ms"]))}`}`;
     default:
       return `${at} ${String(e["type"])}`;
+  }
+}
+
+/** How a job ended, in a few words. */
+function jobEnd(e: Raw): string {
+  const who = e["stopped_by"] ? ` by @${String(e["stopped_by"])}` : "";
+  const why = e["reason"] ? ` (${String(e["reason"])})` : "";
+  switch (e["ended"]) {
+    case "exited":
+      return `exit ${String(e["exit_code"])}`;
+    case "signalled":
+      return `killed by ${String(e["signal"])}`;
+    case "stopped":
+      return `stopped${who}${why}`;
+    case "timed_out":
+      return `timed out and was stopped${why}`;
+    default:
+      return `not known${why}`;
   }
 }
 

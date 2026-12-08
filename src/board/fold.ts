@@ -40,6 +40,24 @@ export interface FoldThread {
   joinedAt: Map<Handle, BoardSeq>;
 }
 
+/** A job that has been spawned and has not ended. */
+export interface FoldJob {
+  id: number;
+  owner: Handle;
+  command: string;
+  cwd: string;
+  pid: number;
+  start: string;
+  log: string;
+  spawned_ms: number;
+  /** True while its caller still waits for it. */
+  foreground: boolean;
+  /** Members that joined it by running the same command. */
+  joined: Handle[];
+  /** Who is stopping it, once someone is. */
+  stop: { by: Handle; reason: string; timeout: boolean } | null;
+}
+
 export type Deliverable = { kind: "notified"; seq: BoardSeq; from: Handle; thread: number };
 
 export class BoardFold {
@@ -54,6 +72,10 @@ export class BoardFold {
   readonly threads = new Map<number, FoldThread>();
   readonly members = new Map<Handle, FoldMember>();
   readonly posts: PostView[] = [];
+  /** The jobs that are running: spawned and not ended. */
+  readonly jobs = new Map<number, FoldJob>();
+  /** The highest job number given out; the next job is one more. */
+  lastJob = 0;
 
   constructor(id: BoardId) {
     this.id = id;
@@ -131,6 +153,41 @@ export class BoardFold {
         }
         break;
       }
+      case "job_spawned":
+        this.lastJob = Math.max(this.lastJob, event.job);
+        this.jobs.set(event.job, {
+          id: event.job,
+          owner: event.owner,
+          command: event.command,
+          cwd: event.cwd,
+          pid: event.pid,
+          start: event.start,
+          log: event.log,
+          spawned_ms: env.at_ms,
+          foreground: event.foreground,
+          joined: [],
+          stop: null,
+        });
+        break;
+      case "job_moved": {
+        const job = this.jobs.get(event.job);
+        if (job !== undefined) job.foreground = false;
+        break;
+      }
+      case "job_joined": {
+        const job = this.jobs.get(event.job);
+        if (job !== undefined && !job.joined.includes(event.member)) job.joined.push(event.member);
+        break;
+      }
+      case "job_stop": {
+        const job = this.jobs.get(event.job);
+        // The first stop is the one that is named: a later one only repeats the signals.
+        if (job !== undefined && job.stop === null) job.stop = { by: event.by, reason: event.reason, timeout: event.timeout };
+        break;
+      }
+      case "job_ended":
+        this.jobs.delete(event.job);
+        break;
       case "posted": {
         this.posts.push({
           seq: env.seq,
