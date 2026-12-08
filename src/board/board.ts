@@ -61,7 +61,7 @@ import {
 } from "../proto/board.js";
 import { BoardError } from "./errors.js";
 import { BoardFold, deliverable, heldBy, immediate, type Deliverable, type FoldMember, type FoldThread, type FoldWait } from "./fold.js";
-import { retireNote } from "./retire.js";
+import { IDLE_RETIRE_MS, isIdle, retireNote, type IdleFacts } from "./retire.js";
 import { boardLedger, type LedgerJob } from "./ledger.js";
 import { BOARD_KINDS, boardSections, boardToolSchemas, CLAUDE_SHELL_TOOLS, fitWakePosts, JOB_END_KIND, memberIdentity, memberPrompt, memberTools, renderJobEnd, WAKE_BUDGET, WAKE_POSTS_FLOOR, wakeTier, type SpawnOffer, type WakeTier } from "./member.js";
 import { claudeBriefing, ENV_MEMBER_SOCKET, ENV_MEMBER_TOKEN, ENV_STRICT_TOOLS, memberBaseEnv, writeMemberPlugin } from "./drivers/claude-plugin.js";
@@ -107,6 +107,8 @@ export interface BoardDeps {
   agentWakeDelayMs?: number;
   /** For tests: and at most after the first. Default AGENT_WAKE_DELAY_MAX_MS. */
   agentWakeDelayMaxMs?: number;
+  /** For tests: how long a worker is idle before the system retires it. Default IDLE_RETIRE_MS. */
+  idleRetireMs?: number;
 }
 
 export type Driver = "daemon" | "claude";
@@ -288,6 +290,13 @@ export class BoardRuntime {
   readonly #held = new Map<Handle, number>();
   readonly #working = new Map<Handle, Working>();
   readonly #offAppend: () => void;
+  readonly #offTrace: () => void;
+  /** When this daemon loaded the board: a member's quiet time counts from here at the earliest. */
+  readonly #loadedAt = Date.now();
+  /** When each member was last heard from: an event of its own in the board's log or its trace. */
+  readonly #heard = new Map<Handle, number>();
+  /** How many clients follow each member's trace (`trace.subscribe`). */
+  readonly #followers = new Map<Handle, number>();
   /** Where the job engine writes this board's job facts: board events, numbered from the fold. */
   readonly #jobBook: JobBook;
   #scheduled = false;
@@ -316,6 +325,9 @@ export class BoardRuntime {
       this.#push(env);
       for (const listener of [...this.#listeners]) listener();
     });
+    this.#offTrace = deps.store.onTraceAppend((env) => {
+      if (env.board === id) this.#heard.set(env.handle, env.at_ms);
+    });
     this.#jobBook = {
       next: () => this.fold.lastJob + 1,
       write: (written) => {
@@ -336,6 +348,15 @@ export class BoardRuntime {
   #apply(env: BoardEnvelope): void {
     this.#log.push(env);
     this.fold.apply(env);
+    const e = env.event;
+    const actor =
+      e.type === "posted" ? e.author
+      : e.type === "member_added" ? e.handle
+      : e.type === "job_spawned" || e.type === "job_ended" ? e.owner
+      : e.type === "job_joined" || e.type === "job_delivered" || e.type === "wait_armed" ? e.member
+      : e.type === "job_stop" ? e.by
+      : null;
+    if (actor !== null) this.#heard.set(actor, env.at_ms);
   }
 
   get #store(): BoardStore {
@@ -1067,7 +1088,7 @@ export class BoardRuntime {
     const order = [...children, handle];
     const events: BoardEvent[] = children.map((h) => ({ type: "member_retired", handle: h, by, reason: this.#working.has(h) ? "killed" : "done" }));
     events.push({ type: "member_retired", handle, by, reason });
-    const note = retireNote(handle, by, reason, children.length);
+    const note = retireNote(handle, by, reason, children.length, this.idleWindowMs);
     events.push({ type: "posted", thread: this.#latestThread(handle), author: SYSTEM, kind: "system", body: note, wake: [], refs: parseMentions(note), reply_to: null, origin: "system" });
     this.#commit(events);
     const runs = order.flatMap((h) => {
@@ -1109,6 +1130,96 @@ export class BoardRuntime {
     const boss = this.#activeOwnerOf(e.owner);
     if (boss === null || e.owed.includes(boss)) return e;
     return { ...e, owed: [...e.owed, boss] };
+  }
+
+  /** A client follows `handle`'s trace until the returned function is called: it is not retired for being idle meanwhile. */
+  follow(handle: Handle): () => void {
+    this.#followers.set(handle, (this.#followers.get(handle) ?? 0) + 1);
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      const n = (this.#followers.get(handle) ?? 1) - 1;
+      if (n > 0) this.#followers.set(handle, n);
+      else this.#followers.delete(handle);
+    };
+  }
+
+  /** How long a worker is idle before the system retires it. */
+  get idleWindowMs(): number {
+    return this.#deps.idleRetireMs ?? IDLE_RETIRE_MS;
+  }
+
+  /** Everything for `handle` after its cursor, a hold or not. */
+  #unreadOf(handle: Handle): Deliverable[] {
+    const out: Deliverable[] = [];
+    for (let i = this.#since(this.#store.cursor(this.id, handle)); i < this.#log.length; i++) {
+      const d = deliverable(handle, this.#log[i]!, this.fold);
+      if (d !== null) out.push(d);
+    }
+    return out;
+  }
+
+  /** What `m` is judged by for an idle retire at `now`; `unread` holds what is after each member's cursor. */
+  #idleFacts(m: FoldMember, now: number, unread: (h: Handle) => Deliverable[]): IdleFacts {
+    const h = m.handle;
+    const window = this.idleWindowMs;
+    let topicMs: number | null = null;
+    for (let i = this.fold.posts.length - 1; i >= 0; i--) {
+      const p = this.fold.posts[i]!;
+      if (now - p.at_ms >= window) break; // only the window matters
+      if (p.thread === MAIN_THREAD || p.thread === GENERAL_THREAD) continue;
+      if (p.author === h || p.wake.includes(h)) {
+        topicMs = now - p.at_ms;
+        break;
+      }
+    }
+    const members = [...this.fold.members.values()];
+    return {
+      eligible: m.retired === null && m.permission === "worker" && m.driver !== null,
+      busy: this.#working.has(h),
+      quietMs: now - Math.max(this.#loadedAt, this.#heard.get(h) ?? 0),
+      topicMs,
+      pending: unread(h).length > 0 || this.#delays.has(h),
+      wait: this.fold.waits.has(h) || [...this.fold.waits.values()].some((w) => w.members.includes(h)),
+      liveChild: members.some((c) => c.owner === h && c.retired === null),
+      job: [...this.fold.jobs.values()].some((j) => j.owner === h || j.joined.includes(h)),
+      // A cursor passes a post only when a run settles: a post still after a working reviewer's
+      // cursor is one it has not finished answering.
+      awaitsReply: members.some((x) => x.handle !== h && x.retired === null && x.permission !== "client" && unread(x.handle).some((d) => d.from === h)),
+      openAlert: this.#openAlert(h),
+      followed: (this.#followers.get(h) ?? 0) > 0,
+    };
+  }
+
+  /** Whether a `[wake-guard]` or `[health]` post wakes `handle` in a thread it has not posted in since. */
+  #openAlert(handle: Handle): boolean {
+    const answered = new Set<number>();
+    for (let i = this.fold.posts.length - 1; i >= 0; i--) {
+      const p = this.fold.posts[i]!;
+      if (p.author === handle) answered.add(p.thread);
+      else if (p.author === SYSTEM && !answered.has(p.thread) && /^\[(wake-guard|health)\]/.test(p.body) && p.wake.includes(handle)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Retires, as the system and with reason "idle", every worker that has been idle for the window
+   * with nothing holding it (`isIdle`). Not while the daemon stops, nor on an archived board.
+   * Returns the handles retired.
+   */
+  async retireIdle(now = Date.now()): Promise<Handle[]> {
+    if (this.#stopping || this.fold.archived) return [];
+    const memo = new Map<Handle, Deliverable[]>();
+    const unread = (h: Handle): Deliverable[] => {
+      let d = memo.get(h);
+      if (d === undefined) memo.set(h, (d = this.#unreadOf(h)));
+      return d;
+    };
+    const idle = this.fold.activeMembers().filter((m) => isIdle(this.#idleFacts(m, now, unread), this.idleWindowMs));
+    const out: Handle[] = [];
+    for (const m of idle) out.push(...(await this.#retire(m.handle, SYSTEM, "idle")));
+    return out;
   }
 
   /** The first active member up `handle`'s owner chain, walking through retired ones; null when there is none, or it is a client that cannot be woken. */
@@ -2040,6 +2151,7 @@ export class BoardRuntime {
     this.#stopping = true;
     this.#stopTimer();
     this.#offAppend();
+    this.#offTrace();
   }
 }
 

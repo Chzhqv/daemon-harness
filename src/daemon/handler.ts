@@ -339,7 +339,14 @@ export class DaemonHandler implements RpcHandler {
               }),
           },
         });
-        state.subscriptions.set(id, pump);
+        // A member whose trace a client follows is not retired for being idle while it does.
+        const unfollow = board.follow(handle);
+        state.subscriptions.set(id, {
+          stop: () => {
+            pump.stop();
+            unfollow();
+          },
+        });
         context.afterReply(() => pump.start());
         return { subscription: id, head_seq: store.traceHead(board.id, handle) };
       }

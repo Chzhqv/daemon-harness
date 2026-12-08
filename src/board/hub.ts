@@ -8,6 +8,7 @@ import { ConfigError, loadConfig, modelTier, resolveModel, type ClaudeDriverConf
 import type { StatePaths } from "../paths.js";
 import { HUMAN, MAIN_THREAD, SYSTEM, formatBoardId, type BoardId, type BoardInfo } from "../proto/board.js";
 import { AGENT_WAKE_DELAY_MAX_MS, AGENT_WAKE_DELAY_MS, BoardError, BoardRuntime, type Driver, type MemberAccess, type MemberSocket } from "./board.js";
+import { IDLE_RETIRE_MS } from "./retire.js";
 import { Desktop } from "../desktop/desktop.js";
 import type { SweptJob } from "../daemon/orphans.js";
 import { Jobs } from "../jobs/jobs.js";
@@ -33,7 +34,12 @@ export interface BoardHubOptions {
   agentWakeDelayMs?: number;
   /** For tests: and at most after the first, instead of 8 s. */
   agentWakeDelayMaxMs?: number;
+  /** For tests: how long a worker is idle before the system retires it, instead of 15 minutes. */
+  idleRetireMs?: number;
 }
+
+/** How often every board is checked for idle workers (at most; a shorter idle window checks as often). */
+export const IDLE_CHECK_MS = 30_000;
 
 function describe(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -47,6 +53,11 @@ export class BoardHub {
   readonly #tier: (id: string) => number | null;
   /** How long a wake by agent posts alone waits after the last of them, and at most after the first. */
   readonly agentWakeDelay: { ms: number; maxMs: number };
+  /** How long a worker is idle before the system retires it. */
+  readonly idleRetireMs: number;
+  /** The check for idle workers, every `IDLE_CHECK_MS` once `startAll` has run; the boards it is checking now. */
+  #idleTimer: NodeJS.Timeout | undefined;
+  readonly #idleChecking = new Set<BoardId>();
   readonly #boards = new Map<BoardId, BoardRuntime>();
   readonly #resolveOption: boolean;
   /** The job engine of every board: each command a member runs is one of its jobs. */
@@ -64,6 +75,7 @@ export class BoardHub {
     this.#resolve = options.resolveModel ?? ((id) => this.#resolveFromConfig(id));
     this.#tier = options.modelTier ?? ((id) => this.#tierFromConfig(id));
     this.agentWakeDelay = { ms: options.agentWakeDelayMs ?? AGENT_WAKE_DELAY_MS, maxMs: options.agentWakeDelayMaxMs ?? AGENT_WAKE_DELAY_MAX_MS };
+    this.idleRetireMs = options.idleRetireMs ?? IDLE_RETIRE_MS;
     this.jobs = options.jobs ?? new Jobs({ logsDir: this.#paths.jobsDir, recordsDir: this.#paths.processGroupsDir, log: this.#logMessage });
     this.#claude = options.claude;
     this.#defaultDriverOption = options.defaultDriver;
@@ -174,6 +186,7 @@ export class BoardHub {
       providerIds: () => this.#fromConfig((c) => [...c.providers.keys()]) ?? [],
       agentWakeDelayMs: this.agentWakeDelay.ms,
       agentWakeDelayMaxMs: this.agentWakeDelay.maxMs,
+      idleRetireMs: this.idleRetireMs,
     });
   }
 
@@ -197,10 +210,33 @@ export class BoardHub {
     return { boards: this.#boards.size, interrupted, jobs };
   }
 
-  /** Wakes whoever has something pending on every board. */
+  /** Wakes whoever has something pending on every board, and starts the check for idle workers. */
   startAll(): void {
     for (const b of this.#boards.values()) b.schedule();
     void this.tidyWorktrees();
+    if (this.#idleTimer === undefined) {
+      this.#idleTimer = setInterval(() => this.#retireIdle(), Math.min(IDLE_CHECK_MS, this.idleRetireMs));
+      this.#idleTimer.unref();
+    }
+  }
+
+  /** Retires the idle workers of every board; a board still busy with its last check is left for the next. */
+  #retireIdle(): void {
+    for (const b of this.#boards.values()) {
+      if (this.#idleChecking.has(b.id)) continue;
+      this.#idleChecking.add(b.id);
+      b.retireIdle()
+        .then((gone) => {
+          if (gone.length > 0) this.#logMessage(`${formatBoardId(b.id)}: retired ${gone.map((h) => `@${h}`).join(", ")}: idle for ${b.idleWindowMs / 1000} s`);
+        })
+        .catch((err: unknown) => this.#logMessage(`${formatBoardId(b.id)}: the check for idle workers failed: ${describe(err)}`))
+        .finally(() => this.#idleChecking.delete(b.id));
+    }
+  }
+
+  #stopIdleCheck(): void {
+    clearInterval(this.#idleTimer);
+    this.#idleTimer = undefined;
   }
 
   /** Removes the merged, clean worktrees of members retired while the daemon was down or busy. */
@@ -282,6 +318,7 @@ export class BoardHub {
    * afterwards, so no job does either.
    */
   async interruptAll(): Promise<void> {
+    this.#stopIdleCheck();
     const mine = new Set([...this.#boards.keys()].map(formatBoardId));
     const stopJobs = (): Promise<void> => this.jobs.stopWhere((job) => mine.has(job.scope), SYSTEM, "the daemon is stopping");
     // Each board's `interruptAll` aborts its runs before it first waits, so every waited job is
@@ -293,6 +330,7 @@ export class BoardHub {
   }
 
   closeAll(): void {
+    this.#stopIdleCheck();
     for (const b of this.#boards.values()) b.close();
     this.#boards.clear();
   }
