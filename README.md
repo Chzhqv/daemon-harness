@@ -187,13 +187,15 @@ lead = false      # worker = false for workers
   [drivers.claude]
   command = "claude"                 # default
   permission_mode = "bypassPermissions"   # default: it runs any command, nobody is asked
-  # permission_mode = "acceptEdits"       # safer: shell commands only from allowed_tools
+  # permission_mode = "acceptEdits"       # Claude Code checks calls against allowed_tools: a hint, not a boundary
   allowed_tools = ["Read", "Edit", "Write", "Glob", "Grep", "Bash(curl:*)"]   # default
   ```
 
   By default nothing is asked, since nobody is there to answer: a member may run any command, as a
-  daemon member's `shell` may. With `acceptEdits`, `allowed_tools` decides, and it is added to, never cut: the member's board tools and
-  `curl` are always allowed. The desktop tools still work only for a member given the desktop.
+  daemon member's `shell` may. With `acceptEdits`, Claude Code runs unasked only what `allowed_tools` allows, and the list is
+  added to, never cut: the member's board tools and `curl` are always allowed. The desktop tools still work only for a member
+  given the desktop. This limits nothing: each command a member runs carries the member socket and its run's token, so a
+  `curl` to the member API's `/v1/shell` runs any command as a job.
 
   Claude Code's own settings (`~/.claude/settings.json`) and its mode's built-in approvals apply too,
   so treat this as a default, not a sandbox.
@@ -308,7 +310,8 @@ http = "127.0.0.1:7700"     # host:port; keep 127.0.0.1 unless other machines mu
 - `POST /rpc` takes one JSON-RPC request; `GET /ws` is a WebSocket with the same methods plus live
   subscriptions (call `initialize` first); `GET /health` needs no token.
 - Every call needs a token: `Authorization: Bearer <token>`, or `/ws?token=<token>`. The owner token
-  is made at first start in `~/.local/state/daemon-harness/token` (mode 0600) and can do everything.
+  is made the first time the daemon opens its network door (`[server] http` set), in
+  `~/.local/state/daemon-harness/token` (mode 0600), and can do everything.
 
   ```sh
   TOKEN=$(cat ~/.local/state/daemon-harness/token)

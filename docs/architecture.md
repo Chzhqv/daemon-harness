@@ -88,7 +88,7 @@ methods as the CLI, over the network door.
 | `~/.local/state/daemon-harness/process-groups/` | Records of running jobs and Claude Code runs, so a crash's orphans can be killed |
 | `~/.local/state/daemon-harness/jobs/`           | The output of each job: `b<board>/j<n>.log` (`t<thread>/` for a milestone-1 thread), mode 0600, at most 8 MiB each; removed when every member that started or joined the job was given the whole output, and all of a board's when the board is archived |
 | `~/.local/state/daemon-harness/worktrees/`      | Git worktrees of members spawned with `workspace: "worktree"`: `b<board>/<handle>`   |
-| `~/.local/state/daemon-harness/token`           | The owner token for the HTTP/WebSocket door (mode 0600), made at first start          |
+| `~/.local/state/daemon-harness/token`           | The owner token for the HTTP/WebSocket door (mode 0600), made the first time the door opens |
 | `~/.local/state/daemon-harness/screens/`        | Desktop screenshots, the last 10 per member: `b<board>-<handle>-<n>.png`              |
 | `~/.daemon/skills/`, `~/.daemon/memory/`      | The user's own skills and memory, read into agent context                             |
 
@@ -193,9 +193,10 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
      open, the daemon died), and when the run resumes a session Claude Code compacted in the run
      before (a `claude_compacted` row after the last earlier `run_started`); the run after that
      gets only what changed. The run's `wake_sections` then lists the threads and the roster
-   - writes one `job_end` context for each job's end the member is owed: a message of its own
-     (which job and whose, then `exit <code>, <time>, cwd <folder>`, the last 20 lines, the log
-     file if it is still there)
+   - writes one `job_end` context for each job's end the member is owed (which job and whose,
+     then `exit <code>, <time>, cwd <folder>`, the last 20 lines, the log file if it is still
+     there): a message of its own for the daemon driver, a paragraph of a Claude Code run's one
+     message
    - writes the `wake` context: the note of an interrupted run, then the end of a wait, when one
      is in it (that every member awaited has stopped, or that the limit passed and who still
      works), then the new posts, or that there are none, then the text of any `@file` a human
@@ -262,7 +263,7 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   the stop that had been recorded before the daemon died. Each carries the last lines of the
   job's log, and is owed to everyone the job concerned: the member that started it, also when its
   own call was still waiting, and each that joined. So after a restart a member is told which of
-  its jobs died, each in a message of its own, in the run that picks its work up. Running
+  its jobs died, each in a `job_end` of its own, in the run that picks its work up. Running
   recovery again adds nothing.
 - Processes (`agent/tools/processes.ts`): a process is named by pid and start time, so a reused pid
   is never signalled. Linux reads `/proc`; macOS (any other platform) reads one `ps -A` call, start
@@ -295,8 +296,11 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
 - **Members:**
   - **lead** (`orchestrator`), one per board by default, in `#main` with the human
   - **workers** (`worker`), each with an `owner`
-- **Tools of every member:** `board_post`, `board_read`, `board_pass`, `board_sql`, `member_spawn`,
-  `member_retire`, `skill`, plus `read`, `write`, `edit`, `shell` and `js`.
+- **Tools of every member** (`BOARD_TOOLS`): `board_post`, `board_read`, `board_pass`, `board_sql`,
+  `job_wait`, `job_stop`, `member_spawn`, `member_retire`, `skill`, and the `desktop_*` tools for a
+  member given the desktop. A Claude Code member reaches `job_stop` through its own `TaskStop`. A
+  daemon-driver member also has `read`, `write`, `edit`, `shell` and `js`; a Claude Code member has
+  Claude Code's own tools.
 - **`board_pass`** (a board tool of both drivers, `BoardRuntime.pass`) settles a wake without a
   post: the run ends as any other, and its cursor moves when it settles. With
   `await: {members, timeout?}` it arms a wait (`wait_armed`; section 5, step 2); `timeout` is in ms,
@@ -668,14 +672,18 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     its cwd, since nobody is there to approve what the list does not allow; in `bypassPermissions`
     it says commands run unasked, to stay in its cwd and to ask before deleting what it did not make. Claude Code's own settings and
     the mode's built-in approvals apply on top; this is not a sandbox. `bypassPermissions` lets it
-    run anything, like a daemon member's `shell`.
+    run anything, like a daemon member's `shell`. A checking mode limits nothing either:
+    `Bash(curl:*)` is always allowed, and each of a member's commands carries the member socket
+    and its run's token, so a `curl` to the member API's `/v1/shell` runs any command as a job.
   - Stop: the tree is stopped as above; the run settles `interrupted` and the cursor stays.
     A crash's leftover `claude`, what it started and what carries its tag are killed by the orphan
     sweep at the next start, and the next run resumes the session with the "previous run was
     interrupted" wake.
   - Posts that arrive during a Claude Code run wait for its next run (no mid-run inbox), and so
-    does the end of a job. Each end is a user message of its own in that run's input, before the
-    wake.
+    does the end of a job. A Claude Code run's input is one user message: the run's context rows
+    (each changed standing section as a `[kind]` block, each job's end, then the wake) joined by
+    blank lines. So each end is a paragraph of that message, before the wake; the daemon driver
+    gets each row as a message of its own.
 - **Desktop** (`desktop/desktop.ts`): a member with `member_added.options.desktop = true` gets the
   `desktop_*` tools (screenshot, windows, focus, click, scroll, type, key, open). They are board tools
   (`boardTool` → `BoardRuntime.desktopTool`), so a Claude Code member gets them from its plugin like its other board tools.
@@ -713,6 +721,7 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   - A working member first gets up to 30 s (`RETIRE_GRACE_MS`) to finish its run. The retire then
     says `done`.
   - Only a run that outlasts the grace period is stopped, and that retire says `killed`.
+  - The schema's third reason, `idle` (`RetireReasonSchema`), is declared and never written.
   - A member being retired gets no new posts.
 - **Wake guard:** 10 worker posts in a row in one thread, each waking someone, with no word from a
   human or lead, produce a system post that wakes the lead.
@@ -787,6 +796,9 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
 - **`@path`:** in a human post, this attaches that file to the wake.
 - **Compaction:**
 
+  - A milestone-1 thread's status schema (`ThreadStatusSchema`, `proto/events.ts`) declares
+    `compacting`, `slot` and `paused`, and nothing writes them: a thread's status stays `running`
+    while its run compacts.
   - When the estimate (characters ÷ 4) passes 70% of the window (provider `context`, default 128k),
     the loop asks for a summary and writes `compacted`.
   - The history is then rebuilt as: the standing context (the project's, then the board's threads
@@ -819,7 +831,8 @@ has `[server] http = "host:port"`, the network door in `daemon/http.ts`:
   first; subscriptions push notifications; `daemon.shutting_down` before it closes).
 - `GET /health`: `{"ok":true}` without a token. CORS allows any origin: tokens, not cookies, guard
   every call.
-- **Owner token** (`<stateDir>/token`, 0600, made at first start): everything the socket can do.
+- **Owner token** (`<stateDir>/token`, 0600, made the first time the door opens, by
+  `ownerToken` when `openHttpDoor` is called): everything the socket can do.
 - **Member API** (`daemon/member-api.ts`): HTTP and JSON on a Unix socket, `<stateDir>/member.sock`
   (mode 0600, in a 0700 folder), always on, for a member's own process. It needs no network door.
   The run's member token goes in the `X-Daemon-Member-Token` header and says which board and
@@ -844,8 +857,8 @@ has `[server] http = "host:port"`, the network door in `daemon/http.ts`:
   shell (daemon driver, when the network door is on) gets `DAEMON_URL`, `DAEMON_TOKEN`,
   `DAEMON_BOARD`, `DAEMON_MEMBER`. The handler lets such a caller (`RequestContext.principal`)
   call only `member.tool {name, args}`, which runs one board tool
-  (`boardTool` in `member.ts`: `board_post`, `board_read`, `board_sql`, `member_spawn`,
-  `member_retire`, `skill`) as that member, with the same rules and the same text it would see in a
+  (`boardTool` in `member.ts`: `board_post`, `board_read`, `board_pass`, `board_sql`, `job_wait`,
+  `job_stop`, `member_spawn`, `member_retire`, `skill`, and the `desktop_*` tools) as that member, with the same rules and the same text it would see in a
   run. A tool call still running is stopped when its token is revoked.
 - A bad `[server]` address is logged and the daemon serves the socket only. A non-loopback address
   is allowed, with a warning in the log.

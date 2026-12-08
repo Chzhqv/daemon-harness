@@ -58,9 +58,9 @@ export interface ClaudeDriverConfig {
   effort?: ClaudeEffort;
   /** `worker_effort`: the same for a Claude Code worker. */
   workerEffort?: ClaudeEffort;
-  /** `[drivers.claude.strict_tools]`: whether a lead, and a worker, keep only the short tool list. Unset: a worker yes, a lead no. */
+  /** `[drivers.claude.strict_tools]`: whether a lead, and a worker, keep only the short tool list. Unset: yes for both (`claudeRoleSwitch`). */
   strictTools?: { lead?: boolean; worker?: boolean };
-  /** `[drivers.claude.lean_session]`: whether a lead, and a worker, run without the user's own settings, plugins, skills and hooks (`--setting-sources project`). Unset: a worker yes, a lead no. */
+  /** `[drivers.claude.lean_session]`: whether a lead, and a worker, run without the user's own settings, plugins, skills and hooks (`--setting-sources project`). Unset: yes for both (`claudeRoleSwitch`). */
   leanSession?: { lead?: boolean; worker?: boolean };
   /** `code_mode`: whether members run with Claude Code's Code Mode (tools called from scripts). Default on. */
   codeMode?: boolean;
@@ -72,13 +72,14 @@ export interface ClaudeDriverConfig {
 
 /**
  * How a Claude Code member is asked for permission, by default: never. Nobody is there to approve a
- * prompt, so it runs any command, like a daemon member's `shell`. Set
- * `permission_mode = "acceptEdits"` to limit its shell commands to `allowed_tools`.
+ * prompt, so it runs any command, like a daemon member's `shell`. With
+ * `permission_mode = "acceptEdits"` Claude Code runs unasked only what `allowed_tools` allows: a
+ * hint, not a boundary, since curl is always allowed and reaches the member API's shell route.
  */
 export const CLAUDE_DEFAULT_PERMISSION_MODE = "bypassPermissions";
 
 /**
- * What a Claude Code member may do without asking in a mode that checks: read and edit files, and curl. Any other shell command is refused unless the config allows it.
+ * What a Claude Code member may do without asking in a mode that checks: read and edit files, and curl. Claude Code refuses any other shell command unless the config allows it; curl to the member API's shell route still runs any command.
  */
 export const CLAUDE_DEFAULT_ALLOWED_TOOLS: readonly string[] = ["Read", "Edit", "Write", "Glob", "Grep", "Bash(curl:*)"];
 
