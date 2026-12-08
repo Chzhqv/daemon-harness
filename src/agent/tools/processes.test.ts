@@ -324,6 +324,58 @@ it.runIf(process.platform === "linux")("with a mark of the pid counter, the tag 
   expect(kind({ ...mark, forks: mark.forks + 1_000_000_000 })).toEqual({ pids: both, search: "every" });
 });
 
+it.runIf(process.platform === "linux" && hasSetsid)(
+  "200 short jobs, each leaving a tagged child in a new session: the search of the pids given out since the job began finds what the search of every pid finds, every time",
+  async () => {
+    const jobsRun = 200;
+    const sideBySide = 8;
+    const comm = (pid: number): string => {
+      try {
+        return readFileSync(`/proc/${pid}/comm`, "utf8").trim();
+      } catch {
+        return "";
+      }
+    };
+    let narrow = 0;
+    const one = async (i: number): Promise<void> => {
+      const tag = `s${process.pid}x${i}x${Date.now().toString(16)}`;
+      // As the job engine does: the mark first, then the process, tagged, in a group of its own.
+      const mark = pidMark();
+      expect(mark).not.toBeNull();
+      if (mark === null) return;
+      // The job ends at once. What it leaves has left its group and its session, so only the tag names it.
+      const job = spawn("/bin/sh", ["-c", "setsid sleep 30 >/dev/null 2>&1 & echo $!"], { detached: true, stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, [RUN_TAG_VAR]: tag } });
+      let out = "";
+      job.stdout?.on("data", (d: Buffer) => (out += d.toString()));
+      await new Promise<void>((resolve) => job.once("close", () => resolve()));
+      const child = Number(out.trim());
+      expect(child, `job ${i} printed its child's pid`).toBeGreaterThan(1);
+      pids.push(child);
+      // Both searches must look at the same thing: wait until the child is `sleep` and changes no more.
+      const end = Date.now() + 15_000;
+      while (comm(child) !== "sleep") {
+        if (Date.now() > end) throw new Error(`job ${i}: its child ${child} never became sleep`);
+        await new Promise((r) => setTimeout(r, 1));
+      }
+      const was = tagScans();
+      const sinceMark = taggedProcesses(tag, "proc", undefined, mark);
+      if (tagScans().fresh > was.fresh) narrow += 1;
+      const everyPid = taggedProcesses(tag, "proc");
+      expect(sinceMark, `job ${i}: since the mark, against every pid`).toEqual(everyPid);
+      expect(everyPid.map((t) => t.pid), `job ${i}: the child is found`).toEqual([child]);
+      process.kill(child, "SIGKILL");
+    };
+    // Several at a time, so that pids are given out to others between a job's mark and its search.
+    for (let i = 0; i < jobsRun; i += sideBySide) await Promise.all(Array.from({ length: Math.min(sideBySide, jobsRun - i) }, (_, k) => one(i + k)));
+    // The comparison proves something only where the first search was the narrow one. It is, unless
+    // this machine has so many tasks for its pid_max that a round of the counter cannot be ruled out.
+    const pidMax = Number(readFileSync("/proc/sys/kernel/pid_max", "utf8"));
+    const tasks = pidMark()?.tasks ?? 0;
+    if (3 * tasks + 100_000 < pidMax - 300) expect(narrow).toBe(jobsRun);
+  },
+  120_000,
+);
+
 it.runIf(process.platform === "linux")("a stop looks at what it signalled directly and reads the whole table only now and then", async () => {
   // Ignores SIGTERM, so the stop waits out the whole grace of 600 ms, twelve polls, and then kills it.
   const c = spawn("/bin/sh", ["-c", 'trap "" TERM; echo ready; while :; do sleep 0.05; done'], { detached: true, stdio: ["ignore", "pipe", "ignore"] });

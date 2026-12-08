@@ -149,6 +149,12 @@ export function parsePsEnv(text: string, needle: string): number[] {
  * it has ever created, and how many exist. Linux gives pids out in rising order, passes over the
  * ones in use, and starts again low when it reaches pid_max, so two marks tell which pids can
  * have been given out between them.
+ *
+ * Checked against the source of Linux 6.12 (`alloc_pid` in kernel/pid.c, `copy_process` in
+ * kernel/fork.c, fs/proc/loadavg.c and fs/proc/stat.c): a pid comes from a cyclic allocation
+ * between 300 (RESERVED_PIDS) and pid_max; the last field of /proc/loadavg is that allocation's
+ * cursor less one, and the number after the slash is the count of tasks; the `processes` line of
+ * /proc/stat is counted at the very end of a fork that succeeded.
  */
 export interface PidMark {
   pid: number;
@@ -158,7 +164,11 @@ export interface PidMark {
 
 /** The lowest pid the kernel gives out again after it has gone round (RESERVED_PIDS in the kernel). */
 const FIRST_REUSED_PID = 300;
-/** A task keeps at most three pid numbers in use: its own, its group's and its session's, whose leaders may be gone. */
+/**
+ * A task keeps at most three pid numbers in use: its own, its group's and its session's, whose
+ * leaders may be gone. (The kernel frees a number when no task has it in any of those roles:
+ * `__change_pid` in kernel/pid.c.)
+ */
 const PIDS_PER_TASK = 3;
 
 /** Reads the mark; null where the kernel does not tell (anything but Linux). */
@@ -185,9 +195,12 @@ export function pidMark(): PidMark | null {
  * created since, plus every pid that was in use at the mark, are fewer than a round.
  *
  * This trusts the kernel's count of processes created. Two things move the counter without it: a
- * privileged write to `ns_last_pid` (a checkpoint restore does one), and forks that fail late, at
- * a cgroup's process limit. A caller that cannot rule a whole round of those out (a search long
- * after the mark) must search every pid.
+ * privileged write to `ns_last_pid` (a checkpoint restore does one), and a fork that fails after
+ * its pid was taken (at a cgroup's process limit, or because its parent was being killed). A
+ * caller that cannot rule a whole round of those out (a search long after the mark) must search
+ * every pid. One thing is outside the range whatever the count says: a process that a privileged
+ * program gave a pid of its choice (`clone3` with `set_tid`, which needs CAP_CHECKPOINT_RESTORE
+ * over the pid namespace). Nothing a member runs as the user can do that.
  *
  * Call it after listing the pids, so that every pid listed was given out before this reads the counter.
  */

@@ -273,7 +273,10 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     every pid is read when the counter may have gone all the way round, counting the pids in use
     that it passes over. A job that ran for longer has every pid read: the short search trusts the
     kernel's count of processes created, which a privileged write to the counter or forks that
-    fail at a cgroup's limit escape, and over a second that cannot add up to a round. A job costs
+    fail after their pid was taken (at a cgroup's limit, or in a parent that is being killed)
+    escape, and over a second that cannot add up to a round. This was checked against the
+    source of Linux 6.12 (`alloc_pid`, `copy_process`). Outside the range whatever the count
+    says: a process given a pid of its choice by a privileged program (`clone3` with `set_tid`). A job costs
     about 6 ms where a bare `sh -c` costs 3 (29 ms and 15 ms under 32 busy loops); reading every
     process's environment at each end had made that 13 ms (68 ms).
     The record goes only when nothing remained. `job_ended` is committed, then the waiters are told.
