@@ -5,6 +5,7 @@
  * Each query runs in a worker thread with its own read-only connection, so a slow query can be cut
  * off without blocking the daemon. That connection sees only TEMP views limited to the member's board,
  * and an authorizer refuses everything else: direct table reads, PRAGMA, ATTACH, and any write.
+ * The connection waits up to `SQL_BUSY_MS` for a database another connection holds.
  */
 import { Worker } from "node:worker_threads";
 
@@ -12,6 +13,13 @@ import { Worker } from "node:worker_threads";
 export const SQL_MAX_ROWS = 200;
 /** A query running longer than this is stopped. */
 export const SQL_TIMEOUT_MS = 5000;
+/**
+ * How long a query waits for the database while another connection holds a lock that keeps it out;
+ * then it fails as busy. In WAL mode a writer does not keep a reader out, so this is rare.
+ */
+export const SQL_BUSY_MS = 500;
+/** SQLite's result code for a database another connection holds (its extended codes share the low byte). */
+const SQLITE_BUSY = 5;
 /** A longer cell is cut, so one big json or body cannot fill the result. */
 const CELL_MAX = 300;
 
@@ -45,10 +53,10 @@ export const SQL_VIEWS: Record<string, string> = {
 const WORKER_SOURCE = String.raw`
 const { parentPort, workerData } = require("node:worker_threads");
 const { DatabaseSync, constants: C } = require("node:sqlite");
-const { file, board, handle, query, maxRows, cellMax } = workerData;
+const { file, board, handle, query, maxRows, cellMax, busyMs } = workerData;
 const q = (s) => "'" + String(s).replace(/'/g, "''") + "'";
 try {
-  const db = new DatabaseSync(file, { readOnly: true });
+  const db = new DatabaseSync(file, { readOnly: true, timeout: busyMs });
   const B = Number(board);
   db.exec([
     "CREATE TEMP VIEW posts AS SELECT p.seq, p.thread_id AS thread, t.slug AS thread_slug, p.author, p.kind, p.body, p.wake_json AS wake, p.reply_to, p.at_ms FROM main.posts p JOIN main.threads t ON t.board_id = p.board_id AND t.id = p.thread_id WHERE p.board_id = " + B,
@@ -82,7 +90,7 @@ try {
   }
   parentPort.postMessage({ ok: true, columns, rows, more });
 } catch (err) {
-  parentPort.postMessage({ ok: false, message: err && err.message ? err.message : String(err) });
+  parentPort.postMessage({ ok: false, message: err && err.message ? err.message : String(err), errcode: err && typeof err.errcode === "number" ? err.errcode : null });
 }
 `;
 
@@ -104,7 +112,7 @@ export function boardSql(o: SqlOptions): Promise<SqlOutcome> {
   return new Promise((resolve) => {
     const worker = new Worker(WORKER_SOURCE, {
       eval: true,
-      workerData: { file: o.file, board: o.board, handle: o.handle, query: o.query, maxRows, cellMax: CELL_MAX },
+      workerData: { file: o.file, board: o.board, handle: o.handle, query: o.query, maxRows, cellMax: CELL_MAX, busyMs: SQL_BUSY_MS },
     });
     let done = false;
     const finish = (out: SqlOutcome): void => {
@@ -121,9 +129,11 @@ export function boardSql(o: SqlOptions): Promise<SqlOutcome> {
     );
     const onAbort = (): void => finish({ text: "EINTERRUPTED: the run was stopped", isError: true });
     o.signal?.addEventListener("abort", onAbort, { once: true });
-    worker.on("message", (m: { ok: true; columns: string[]; rows: string[][]; more: boolean } | { ok: false; message: string }) => {
+    worker.on("message", (m: { ok: true; columns: string[]; rows: string[][]; more: boolean } | { ok: false; message: string; errcode: number | null }) => {
       if (m.ok) finish({ text: render(m.columns, m.rows, m.more, maxRows), isError: false });
-      else {
+      else if (m.errcode !== null && (m.errcode & 0xff) === SQLITE_BUSY) {
+        finish({ text: `EBUSY: the database was busy for ${SQL_BUSY_MS} ms (${m.message}); run the query again`, isError: true });
+      } else {
         const refused = /not authorized|prohibited/i.test(m.message);
         const hint = refused ? ` (only SELECT over the views ${Object.keys(SQL_VIEWS).join(", ")} is allowed)` : "";
         finish({ text: `${refused ? "EPERM" : "ESQL"}: ${m.message}${hint}`, isError: true });
