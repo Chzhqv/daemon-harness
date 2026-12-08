@@ -60,6 +60,16 @@ const alive = (pid: number): boolean => processStartTime(pid) !== null;
 const records = (): string[] => (existsSync(recordsDir) ? readdirSync(recordsDir) : []);
 /** The numbers a command has printed so far. */
 const printed = (path: string): number[] => (existsSync(path) ? readFileSync(path, "utf8").split("\n").filter((l) => /^\d+$/.test(l)).map(Number) : []);
+/**
+ * The pids written as "<name> <pid>" lines, by name. Processes that run at the same time write
+ * their lines in either order, so a line's place in the file says nothing about who wrote it.
+ */
+const named = (path: string): Record<string, number> =>
+  Object.fromEntries(
+    (existsSync(path) ? readFileSync(path, "utf8").split("\n") : [])
+      .filter((l) => /^[a-z]+ \d+$/.test(l))
+      .map((l) => [l.split(" ")[0] as string, Number(l.split(" ")[1])]),
+  );
 
 describe("the job engine", () => {
   it("1. every command is a job: one spawn path and one wait path for foreground and background, under bash -o pipefail, with a cwd, in its own process group", async () => {
@@ -456,19 +466,21 @@ describe("the job engine", () => {
     const jobs = engine({ graceMs: 300 });
     const out = join(root, "pids");
     const command = [
-      `sleep 300 & echo $! >> '${out}'`,
-      `setsid sleep 301 & echo $! >> '${out}'`,
-      `(setsid sh -c 'echo $$ >> "${out}"; exec sleep 302' &)`, // double fork: its parent is gone at once
-      `env -u DAEMON_RUN_TAG setsid sh -c 'echo $$ >> "${out}"; exec sleep 303' &`, // seen below the leader, without the tag
+      `sleep 300 & echo "group $!" >> '${out}'`,
+      `setsid sleep 301 & echo "session $!" >> '${out}'`,
+      `(setsid sh -c 'echo "double $$" >> "${out}"; exec sleep 302' &)`, // double fork: its parent is gone at once
+      `env -u DAEMON_RUN_TAG setsid sh -c 'echo "untagged $$" >> "${out}"; exec sleep 303' &`, // seen below the leader, without the tag
       `while [ "$(wc -l < '${out}')" -lt 4 ]; do sleep 0.01; done; echo ready; wait`,
     ].join("\n");
     for (const how of ["stop", "kill", "close"] as const) {
       rmSync(out, { force: true });
       const { job } = jobs.start(spec(command, { foreground: false, fresh: true }));
       await until(() => job.excerpt().text.includes("ready"), "the tree");
-      const pids = printed(out);
-      expect(pids.length).toBe(4);
-      const [inGroup, ownSession, doubleFork, untagged] = pids as [number, number, number, number];
+      // By name: the last two write their lines at the same time, in either order.
+      const by = named(out);
+      expect(Object.keys(by).sort()).toEqual(["double", "group", "session", "untagged"]);
+      const { group: inGroup, session: ownSession, double: doubleFork, untagged } = by as { group: number; session: number; double: number; untagged: number };
+      const pids = [inGroup, ownSession, doubleFork, untagged];
       // Two ways a process is known. Seen below the leader: the untagged one has only that. The
       // tag: the double-forked one has only that, since its parent was gone before any look.
       await until(() => [inGroup, ownSession, untagged].every((p) => job.known.some((m) => m.pid === p)), "the children in the record");

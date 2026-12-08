@@ -60,6 +60,14 @@ async function tree(script: string, n: number): Promise<{ root: ChildProcess; pi
   return { root, pids: found };
 }
 
+/**
+ * Whether a tree of four with one `setsid` child has stopped changing: all four are there, and the
+ * `setsid` child has left its parent's group. Until then two reads of the tree, one after the
+ * other, can differ in that child's group, and a test that compares two reads must wait for this.
+ */
+const settled = (members: { pid: number; pgid: number }[], root: number): boolean =>
+  members.length >= 4 && members.some((m) => m.pid !== root && m.pgid === m.pid);
+
 describe("parsePs", () => {
   it("reads pid, parent, group, zombie state and the start as epoch seconds", () => {
     const text = [
@@ -251,7 +259,7 @@ describe.each(sources)("the process table from %s", (source) => {
 it.runIf(process.platform === "linux" && hasSetsid)("the tree read from the kernel's child lists is the tree read from the whole table", async () => {
   const { root } = await tree(`sleep 30 & echo $!; setsid sleep 30 & echo $!; (sleep 30 & echo $!; wait) & wait`, 3);
   const shape = (members: { pid: number; pgid: number; start: string }[]) => members.map((d) => `${d.pid}:${d.pgid}:${d.start}`).sort();
-  await until(() => treeBelow(root.pid as number).length >= 4, "the tree");
+  await until(() => settled(treeBelow(root.pid as number), root.pid as number), "the tree, with the setsid child in a group of its own");
   expect(shape(treeBelow(root.pid as number))).toEqual(shape(descendants(root.pid as number, processTable("proc"))));
   expect(treeBelow(root.pid as number, "ps").length).toBe(4); // any other source reads the table
 });
@@ -333,6 +341,6 @@ it.runIf(process.platform === "linux" && hasPs && hasSetsid)("ps and /proc agree
     descendants(root.pid as number, processTable(s))
       .map((d) => `${d.pid}:${d.pgid}`)
       .sort();
-  await until(() => shape("proc").length >= 4, "the tree");
+  await until(() => settled(descendants(root.pid as number, processTable("proc")), root.pid as number), "the tree, with the setsid child in a group of its own");
   expect(shape("ps")).toEqual(shape("proc"));
 });
