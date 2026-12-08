@@ -229,6 +229,8 @@ if (!existsSync(config)) {
   if (opt.driver !== "claude") fail(`the daemon driver needs a provider and its key: write ${config} yourself (with [server] http = "127.0.0.1:${opt.port}")`);
   writeFileSync(config, `default_driver = "claude"\n\n[server]\nhttp = "127.0.0.1:${opt.port}"\n\n[drivers.claude]\ncommand = "${wrapper}"\n${opt.claude !== undefined ? `${opt.claude}\n` : ""}`, { mode: 0o600 });
 }
+// A member's commands are jobs of this daemon and run with this home, so git needs an identity here.
+writeFileSync(join(home, ".gitconfig"), "[user]\n    name = Baseline\n    email = baseline@example.invalid\n");
 
 // The project the board works on, new each time.
 const project = mkdtempSync(join(home, `${task}-`));

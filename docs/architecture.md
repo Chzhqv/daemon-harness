@@ -805,7 +805,9 @@ daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     
   [--home <dir>] [--out <file>]`: runs one fixed board on a scratch daemon with its own home and
   port (7711), checks that the work was done, and prints the ledger with its shell line, then per
   member its runs, its failed tool calls by kind (and by tool), its failed spawns and how often it
-  ran a test suite. Token totals
+  ran a test suite. Its home gets a `.gitconfig` with a neutral identity (`Baseline`,
+  `baseline@example.invalid`): a member's commands are jobs of that daemon and run with its home,
+  so without it `git commit` would find no identity. Token totals
   wander about 20% between runs, so take the median of three, and prove a small change with those
   fixed counts. `trivial`: two one-word files.
   `real`: two small modules with tests (`scripts/baseline/real-task`). Run it before and after a
