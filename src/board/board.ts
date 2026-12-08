@@ -59,7 +59,7 @@ import {
 } from "../proto/board.js";
 import { BoardError } from "./errors.js";
 import { BoardFold, deliverable, type Deliverable, type FoldMember, type FoldThread } from "./fold.js";
-import { boardLedger } from "./ledger.js";
+import { boardLedger, type LedgerJob } from "./ledger.js";
 import { boardToolSchemas, JOB_END_KIND, memberIdentity, memberPrompt, memberTools, renderJobEnd, renderPost, type SpawnOffer } from "./member.js";
 import { claudeBriefing, ENV_MEMBER_SOCKET, ENV_MEMBER_TOKEN, ENV_STRICT_TOOLS, memberBaseEnv, writeMemberPlugin } from "./drivers/claude-plugin.js";
 import { boardSql, type SqlOutcome } from "./sql.js";
@@ -288,10 +288,27 @@ export class BoardRuntime {
   }
 
   /** Where the board's tokens, money and time went: every run of every member, read from the traces. */
-  ledger(): BoardLedger {
+  ledger(now = Date.now()): BoardLedger {
+    // A shell command's time is its job's, read from the board's log.
+    const jobs = new Map<number, LedgerJob & { owner: Handle }>();
+    for (const env of this.#log) {
+      const e = env.event;
+      if (e.type === "job_spawned") jobs.set(e.job, { owner: e.owner, command: e.command, spawned_ms: env.at_ms, ended: false, ms: null });
+      else if (e.type === "job_ended") {
+        const job = jobs.get(e.job);
+        if (job !== undefined) Object.assign(job, { ended: true, ms: e.ms });
+      }
+    }
+    const started = [...jobs.values()];
     return boardLedger(
       this.id,
-      [...this.fold.members.values()].map((m) => ({ handle: m.handle, driver: m.driver, trace: this.#store.traceEnvelopes(this.id, m.handle) })),
+      [...this.fold.members.values()].map((m) => ({
+        handle: m.handle,
+        driver: m.driver,
+        trace: this.#store.traceEnvelopes(this.id, m.handle),
+        jobs: started.filter((j) => j.owner === m.handle),
+      })),
+      now,
     );
   }
 

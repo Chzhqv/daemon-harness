@@ -573,10 +573,14 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     every part between `&&`, `||`, `;` and `|` starts with cat, sed, head, tail, rg, grep, find or
     ls, and nothing is written); `shell_cd`, commands that start with `cd <dir> &&`; `shell_long`,
     commands that ran longer than 60 s; `shell_repeats`, commands identical to an earlier one on
-    the same board, by any member. A Claude Code member's calls made from one Code Mode script are
-    recorded together when the script ends, with no time of their own: for those, `shell_long`
-    gives the whole script's time to its first shell command, so a script over 60 s counts once,
-    whichever of its commands was the slow one.
+    the same board, by any member. A command's time is its job's, from `job_spawned` to
+    `job_ended` in the board's log, the time in the background included (to now for one that
+    still runs): each shell call takes its member's first job with the same command that had
+    started when the call's result was recorded. So `shell_long` is right for a command the
+    daemon moved to the background after 25 s, and for each command of a Claude Code member's
+    Code Mode script, whose calls are recorded together when the script ends. A call with no job
+    (one that joined a job, or a row written before commands were jobs) is timed from the trace
+    as before, a script's calls getting the whole script's time on its first shell command.
   - A model call is a row with input tokens. A Claude Code row written before rows carried
     `message_id` may repeat the call before it (same input, cache-read and cache-write tokens in
     the same run): its tokens are left out and its cost kept, so old boards read right too.
@@ -822,3 +826,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-07 | The end of a job that ran under a second looks for its tag only among the pids given out since it began (a longer job's among every pid), and a stop looks at what it signalled directly and reads the whole process table at every fifth poll, not at every one: 50 commands through the engine under 32 busy loops took 3.5 s before and 1.5 s after (0.8 s for bare spawns), and 0.68 s and 0.32 s on the idle machine (0.13 s) |
 | 2026-12-07 | Four corrections to the job engine. Only a job that has moved to the background is joined; the same command while its starter still waits starts a job of its own. A job's log is removed only when every member that started or joined the job was given the whole output, and all of a board's logs when the board is archived. The search of the new pids for a short job's tag is tested against the search of every pid over 200 jobs, and what it assumes of the kernel was read in the source of Linux 6.12. A stopping daemon stops runs and background jobs side by side, and its cap on that is the grace plus the wait after SIGKILL plus one second |
 | 2026-12-07 | A job's end is a message: `job_ended` names the members it is owed to (its starter and those that joined, less those a wait had given it), each is sent it in a message of its own with exit code, time, folder, last 20 lines and log file, at its next wake or inside its run, and after a restart a member is told which of its jobs died. `job_wait` (both drivers) waits for jobs by id, for any or all, at most 25 s; `job_stop` (daemon driver) stops one, for its starter, a member up the starter's owner chain, or the human; `job_delivered` records an end given by asking. Each member has a temp folder of its own, `TMPDIR` of its commands and named in its environment text. The member API has a shell route that runs a Claude Code member's Bash arguments as a job |
+| 2026-12-07 | The ledger takes a shell command's time from its job, so "ran over 60 s" counts a command that went on in the background and each slow command of a Code Mode script. A baseline prints the share of shell commands that start with `cd` and the board's job counts: started, moved to the background, `job_joined` events, calls that joined, ends sent as a message |

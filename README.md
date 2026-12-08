@@ -227,7 +227,7 @@ Always put the pinned Node first: `export PATH=$PWD/.tools/node/bin:$PATH` (Node
 | `npm run build`           | builds `dist/`; the binary is `dist/cli/main.js` |
 | `npm run test:escape`     | the escape tests: what a member's process can outlive (known holes are marked) |
 | `npm run release-check`   | all of the above except the real-Claude suite, one line per stage and a final PASS or FAIL; add `-- --real` for the real-Claude suite and `-- --baselines` for the fixed boards (a few cents each); a stage that leaves a process behind fails |
-| `node scripts/baseline.mjs trivial\|real\|accuracy\|accuracy-easy` | runs one fixed board on a scratch daemon (its own home, port 7711) and prints its ledger, with failed tool calls by kind and how the shell was used (`accuracy`: three workers in worktrees, checked by hidden tests, with the cause of a failure); compare before and after a change (a few cents) |
+| `node scripts/baseline.mjs trivial\|real\|accuracy\|accuracy-easy` | runs one fixed board on a scratch daemon (its own home, port 7711) and prints its ledger, with the share of shell commands that start with `cd`, the board's job counts (started, moved to the background, `job_joined` events, calls that joined, ends sent as a message), failed tool calls by kind and how the shell was used (`accuracy`: three workers in worktrees, checked by hidden tests, with the cause of a failure); compare before and after a change (a few cents) |
 
 ### Desktop app
 

@@ -314,6 +314,23 @@ try {
   // failed tool calls (with the tool's name), and how often it ran a test suite.
   const TEST_RUN = /\b(npm (run )?test|node --test|npx (vitest|jest)|vitest run|pytest|cargo test|go test)\b/;
   const members = {};
+  // The board's job events: how many commands there were, how many the daemon moved to the
+  // background, how often a member joined another member's job (`job_joined`), and how many ends
+  // were sent as a message. A member that runs its own background job's command again joins it
+  // with no event (it is on record as its starter), so the calls that joined are counted from
+  // the results too.
+  const jobs = { spawned: 0, moved: 0, joined: 0, ended: 0, ends_sent: 0, joined_calls: 0 };
+  for (const line of daemon("board", "watch", board, "--json", "--no-follow").split("\n")) {
+    if (line === "") continue;
+    const e = JSON.parse(line).event ?? JSON.parse(line);
+    if (e.type === "job_spawned") jobs.spawned += 1;
+    else if (e.type === "job_moved") jobs.moved += 1;
+    else if (e.type === "job_joined") jobs.joined += 1;
+    else if (e.type === "job_ended") {
+      jobs.ended += 1;
+      jobs.ends_sent += (e.owed ?? []).length;
+    }
+  }
   for (const m of ledger.members) {
     const events = daemon("trace", board, m.handle, "--json").split("\n").filter((l) => l !== "").map((l) => JSON.parse(l).event ?? JSON.parse(l));
     const calls = new Map();
@@ -328,20 +345,26 @@ try {
           const command = typeof call.args?.command === "string" ? call.args.command : typeof call.args?.code === "string" ? call.args.code : "";
           if (TEST_RUN.test(command)) testRuns += 1;
         }
-      } else if (e.type === "tool_result" && e.is_error) {
-        failed.push(calls.get(e.call_id) ?? "?");
+      } else if (e.type === "tool_result") {
+        if (e.is_error) failed.push(calls.get(e.call_id) ?? "?");
+        if ((e.content ?? []).some((c) => c.type === "text" && /^\[joined job j\d+:/m.test(c.text))) jobs.joined_calls += 1;
       }
     }
     // The kinds of failure come from the ledger: a command that exited non-zero, one that could not
     // run or was killed or timed out, and a board or file tool that was refused or called wrongly.
     members[m.handle] = { runs: m.runs, failed_calls: failed, failed_exit: m.failed_exit, failed_killed: m.failed_killed, failed_refused: m.failed_refused, failed_spawns: failed.filter((n) => n.endsWith("member_spawn")).length, test_runs: testRuns };
   }
-  writeFileSync(out, `${JSON.stringify({ task, driver: opt.driver, model: opt.model, check, posts, members, ledger }, null, 2)}\n`);
+  const cdShare = ledger.total.shell_calls > 0 ? Math.round((100 * ledger.total.shell_cd) / ledger.total.shell_calls) : null;
+  writeFileSync(out, `${JSON.stringify({ task, driver: opt.driver, model: opt.model, check, posts, members, jobs, shell_cd_percent: cdShare, ledger }, null, 2)}\n`);
 
   process.stdout.write(`${daemon("board", "cost", board)}\n`);
   for (const [handle, m] of Object.entries(members)) {
     process.stdout.write(`@${handle}: ${m.runs} run${m.runs === 1 ? "" : "s"}, failed tool calls: ${m.failed_exit} exited non-zero, ${m.failed_killed} killed or not run, ${m.failed_refused} refused${m.failed_calls.length > 0 ? ` (${m.failed_calls.join(", ")})` : ""}, ${m.failed_spawns} failed spawn${m.failed_spawns === 1 ? "" : "s"}, ${m.test_runs} test-suite run${m.test_runs === 1 ? "" : "s"}\n`);
   }
+  process.stdout.write(
+    `shell commands that start with cd: ${ledger.total.shell_cd} of ${ledger.total.shell_calls}${cdShare === null ? "" : ` (${cdShare}%)`}\n` +
+      `jobs: ${jobs.spawned} started, ${jobs.moved} moved to the background, ${jobs.joined} job_joined events, ${jobs.joined_calls} calls that joined a job (a member's own included), ${jobs.ends_sent} ends sent as a message\n`,
+  );
   process.stdout.write(`task check: ${check.ok ? "ok" : "FAILED"} (${check.detail})\nledger: ${out}\n`);
   code = check.ok ? 0 : 1;
 } finally {

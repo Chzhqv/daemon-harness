@@ -12,10 +12,21 @@
  */
 import type { BoardId, BoardLedger, Handle, LedgerRun, LedgerTotals, TraceEnvelope } from "../proto/board.js";
 
+/** One command a member started, as the board's log has it: its job's start, and its time once it has ended. */
+export interface LedgerJob {
+  command: string;
+  spawned_ms: number;
+  ended: boolean;
+  /** From its start to its end, in the background too. Null: not ended, or how long it ran is not known. */
+  ms: number | null;
+}
+
 export interface LedgerMember {
   handle: Handle;
   driver: string | null;
   trace: readonly TraceEnvelope[];
+  /** The jobs this member started. Without them a command's time is read from the trace alone. */
+  jobs?: readonly LedgerJob[];
 }
 
 const SHELL_COUNTS = ["failed_exit", "failed_killed", "failed_refused", "shell_calls", "shell_reads", "shell_cd", "shell_long", "shell_repeats"] as const;
@@ -100,8 +111,8 @@ function addRun(t: LedgerTotals, r: LedgerRun, now: number): void {
  * The runs of one member, oldest first. `shell_repeats` counts a command the same member ran before;
  * `boardLedger` counts it over the whole board.
  */
-export function memberRuns(member: LedgerMember): LedgerRun[] {
-  const { runs, shell } = readMember(member);
+export function memberRuns(member: LedgerMember, now = Date.now()): LedgerRun[] {
+  const { runs, shell } = readMember(member, now);
   countRepeats(shell);
   return runs;
 }
@@ -116,8 +127,17 @@ function countRepeats(shell: ShellUse[]): void {
   }
 }
 
-function readMember(member: LedgerMember): { runs: LedgerRun[]; shell: ShellUse[] } {
+function readMember(member: LedgerMember, now: number): { runs: LedgerRun[]; shell: ShellUse[] } {
   const shell: ShellUse[] = [];
+  // Each shell call takes the first job of its member with its command that no earlier call took
+  // and that had started when the result was recorded. A call that joined a job finds none.
+  const jobs = [...(member.jobs ?? [])].sort((a, b) => a.spawned_ms - b.spawned_ms);
+  const taken = new Set<LedgerJob>();
+  const jobOf = (command: string, at_ms: number): LedgerJob | undefined => {
+    const job = jobs.find((j) => !taken.has(j) && j.command === command && j.spawned_ms <= at_ms);
+    if (job !== undefined) taken.add(job);
+    return job;
+  };
   /** Each recorded call by id: its tool, its shell command, and when it was recorded. */
   const calls = new Map<string, { name: string; command: string | null; at_ms: number; before: number }>();
   let lastAt = 0;
@@ -163,12 +183,17 @@ function readMember(member: LedgerMember): { runs: LedgerRun[]; shell: ShellUse[
             open.shell_calls += 1;
             if (onlyReads(call.command)) open.shell_reads += 1;
             if (startsWithCd(call.command)) open.shell_cd += 1;
-            // The tool's own time where it is measured, or the time between the call and its
-            // result. A Claude Code member's calls made from a script are recorded together when
-            // the script ends, with no time of their own: then the time since the row before the
-            // call, which for the script's first call is the script's.
+            // The command's time is its job's: from its start to its end, however the call was
+            // recorded and whether or not the call waited for all of it. A job that still runs has
+            // run until now; one whose end nobody saw has no time.
+            const job = jobOf(call.command, at_ms);
+            // A call with no job (a board from before commands were jobs): the tool's own time
+            // where it is measured, or the time between the call and its result. A Claude Code
+            // member's calls made from a script were recorded together when the script ended, with
+            // no time of their own: then the time since the row before the call.
             const together = e.ms === 0 && at_ms - call.at_ms <= 1 && call.before > 0;
-            const took = Math.max(e.ms, at_ms - call.at_ms, together ? call.at_ms - call.before : 0);
+            const took =
+              job !== undefined ? (job.ended ? (job.ms ?? 0) : Math.max(0, now - job.spawned_ms)) : Math.max(e.ms, at_ms - call.at_ms, together ? call.at_ms - call.before : 0);
             if (took > LONG_COMMAND_MS) open.shell_long += 1;
             shell.push({ at_ms, run: open, command: call.command });
           }
@@ -236,7 +261,7 @@ function readMember(member: LedgerMember): { runs: LedgerRun[]; shell: ShellUse[
 
 /** The whole board: every run in the order it started, each member's sum, and the board's. */
 export function boardLedger(board: BoardId, members: readonly LedgerMember[], now = Date.now()): BoardLedger {
-  const read = members.map(readMember);
+  const read = members.map((m) => readMember(m, now));
   countRepeats(read.flatMap((m) => m.shell)); // over the whole board: one member repeating another's command counts
   const runs = read.flatMap((m) => m.runs).sort((a, b) => a.started_ms - b.started_ms || a.handle.localeCompare(b.handle) || a.run - b.run);
   const total = { ...emptyTotals(), errors: 0, interrupted: 0, held: 0, running: 0, resumed: 0 };

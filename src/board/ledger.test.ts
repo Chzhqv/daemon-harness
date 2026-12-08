@@ -106,6 +106,50 @@ describe("the board ledger", () => {
     expect(renderLedger(l).at(-1)).toBe("shell: 7 commands; 2 only read or search; 1 start with cd; 2 ran over 60 s; 2 repeat an earlier one");
   });
 
+  it("10. takes a shell command's time from its job: a script's commands each have their own, and one that went on in the background counts by how long it ran", () => {
+    const call = (id: string, command: string): TraceEvent => ({
+      type: "assistant_message",
+      run: 1,
+      model: "claude/haiku",
+      content: [{ type: "tool_call", id, code: `$daemon-native ${JSON.stringify({ name: "Bash", args: { command } })}` }],
+      usage: usage(0, 0, 0, 0),
+      stop: "tool_use",
+    });
+    const result = (id: string, text: string): TraceEvent => ({ type: "tool_result", call_id: id, cell: 0, content: [{ type: "text", text }], is_error: false, ms: 0 });
+    // One Code Mode script with four commands: its calls are recorded together when it ends, 90 s after the row before.
+    const t = trace("w1", [
+      [1000, started(1)],
+      [91_000, call("a", "ls src")],
+      [91_000, result("a", "exit 0, 0.0s, cwd /w\nsrc")],
+      [91_000, call("b", "npm test")],
+      [91_000, result("b", "exit none (still running), 25.0s, cwd /w\n[the daemon moved this command to the background as job j2 after waiting 25.0s")],
+      [91_000, call("c", "npm run build")],
+      [91_000, result("c", "exit none (still running), 0.0s, cwd /w\n[job j3 was started in the background")],
+      [91_000, call("d", "npm test")],
+      [91_000, result("d", "exit none (still running), 25.0s, cwd /w\n[joined job j2")],
+      [92_000, { type: "run_settled", run: 1, reason: "done", cursor: 1 }],
+    ]);
+    const jobs = [
+      { command: "ls src", spawned_ms: 1100, ended: true, ms: 12 },
+      { command: "npm test", spawned_ms: 1200, ended: true, ms: 75_000 }, // moved at 25 s, ended in the background at 75 s
+      { command: "npm run build", spawned_ms: 80_000, ended: false, ms: null }, // still running
+    ];
+    const long = (m: Parameters<typeof memberRuns>[0], now: number): number[] => memberRuns(m, now).map((r) => r.shell_long);
+    const w1 = { handle: "w1", driver: "claude", trace: t };
+    // Read from the trace alone, the script's 90 s go to its first command, the quick `ls`.
+    expect(long(w1, 95_000)).toEqual([1]);
+    // From the jobs: `npm test` ran 75 s; the build has run 15 s; the second `npm test` joined and started nothing.
+    expect(memberRuns({ ...w1, jobs }, 95_000)[0]).toMatchObject({ shell_calls: 4, shell_long: 1, shell_repeats: 1 });
+    // The build is still running a minute later: it counts now.
+    expect(long({ ...w1, jobs }, 141_000)).toEqual([2]);
+    // A job whose end nobody saw has no time, and one that started after the result is another call's.
+    const lost = jobs.map((j) => (j.command === "ls src" ? j : { ...j, ended: true, ms: null }));
+    expect(long({ ...w1, jobs: lost }, 500_000)).toEqual([0]);
+    // A call with no job keeps the trace's measure: here the first call, whose job started only after its result.
+    expect(long({ ...w1, jobs: [{ command: "ls src", spawned_ms: 91_001, ended: true, ms: 70_000 }] }, 95_000)).toEqual([1]);
+    expect(boardLedger(1, [{ ...w1, jobs }], 95_000).total.shell_long).toBe(1);
+  });
+
   it("knows a command that only reads, one that starts with cd, and how a call failed", () => {
     for (const c of ["cat a", "cd src && rg -n foo . | head -20", "ls -la; find . -name '*.ts'", "sed -n 1,20p a.ts", "grep -rn x src 2>/dev/null", "tail -5 log > /dev/null"]) expect(onlyReads(c), c).toBe(true);
     for (const c of ["npm test", "cat a > b", "sed -i s/a/b/ f", "find . -delete", "ls && rm -rf x", "cd src", "echo hi | cat", "find . -exec rm {} ;"]) expect(onlyReads(c), c).toBe(false);
