@@ -268,7 +268,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     same ways around them. Workers are really kept out only once they run in containers.
 - **Jobs** (`jobs/jobs.ts`, `jobs/log.ts`): every command the daemon runs for a member is a job of
   one engine, shared by all boards and milestone-1 threads. The daemon driver's `shell` tool runs
-  on it. Claude Code's own Bash does not yet.
+  on it, and so does a Claude Code member's `Bash`, which the member plugin answers from the
+  daemon: no command of a member runs in Claude Code's own shell.
   - **Start** (`Jobs.start`): `bash -o pipefail -c <command>` (`/bin/sh -c` on a machine without
     bash), in the `cwd` asked for (by its real path), in a session and process group of its own,
     with the member's environment and a tag (`DAEMON_RUN_TAG`). The process is created behind a
@@ -418,15 +419,16 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     `session_cost_usd_micros` since the session's `claude_session` row, or for messages recorded
     before that field, the last non-zero `cost_usd_micros` (which then was the session total). A run
     with several results adds only what each adds to the one before.
-  - End of a run: `claude -p` stays up while a background command of its runs. If no new turn starts
+  - End of a run: `claude -p` stays up while a background task of its own runs. If no new turn starts
     within 10 s of a `result`, the driver stops the tree, and settles by that result. A new turn
-    (Claude Code reacting to a background command that ended) cancels the timer and its result is
+    (Claude Code reacting to a background task that ended) cancels the timer and its result is
     waited for. Every end (that timer, a stop, Claude Code exiting or failing) stops the tree:
     `stopTree` on Claude Code, the processes seen below it, and the tagged ones, with SIGTERM and
-    then SIGKILL after 2 s. The run settles after that grace, then its record goes. So nothing a
-    member leaves running outlasts its run, even a `setsid nohup ... &` that left the tree before
-    anyone looked; the board help tells it so. Still missed: a process that clears its environment
-    (`env -i`) and was never seen below Claude Code.
+    then SIGKILL after 2 s. The run settles after that grace, then its record goes. So nothing
+    Claude Code starts itself outlasts its run, even a `setsid nohup ... &` that left the tree
+    before anyone looked. Still missed: a process that clears its environment
+    (`env -i`) and was never seen below Claude Code. A member's commands are not in that tree:
+    they are jobs of the daemon (below), and one in the background goes on after the run.
   - Tokens: Claude Code prints one `assistant` line per content block of a model call, each with
     the call's message id and the same usage. Only the first row of a message id carries the usage
     (later rows of that call have zeros), and each row records the id as `message_id`. That usage is
@@ -454,7 +456,34 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     - Tool list: every member loses Claude Code's team tools (`REMOVED_TOOLS`: subagents,
       messaging, scheduling, goals, worktrees). With `DAEMON_STRICT_TOOLS=1` only `KEPT_TOOLS`
       stay (Read, Edit, Write, NotebookEdit, Glob, Grep, LSP, WebFetch, WebSearch, Skill, REPL,
-      Bash, TaskStop, GetTask, as far as the session has them) plus the board tools.
+      Bash, TaskStop, as far as the session has them) plus the board tools.
+    - **Bash** is answered by the daemon. A `tool.run` hook on `Bash` takes every call, the ones
+      a Code Mode script makes and the ones with `run_in_background` included, and never passes
+      one on to Claude Code's shell: it sends `command`, `timeout` and `run_in_background`
+      (`BASH_ARGUMENTS`; `description` and `dangerouslyDisableSandbox` are accepted and dropped)
+      to the member API's shell route, and the command runs as a job of the member. Claude Code
+      checks a call against Bash's own schema before any hook, so `cwd`, `fresh` or any other
+      argument is refused whole, and the member's text names none of them. The result is the
+      engine's text (`exit <code>, <time>, cwd <folder>`, then the output), given in the shape
+      Bash's own result has (`{stdout, stderr, interrupted, isImage}`, the text in `stdout`: a
+      bare string is refused by Claude Code); anything but exit 0 is given as a deny, which the
+      model reads as an error result with the same text. A command still running after 25 s is
+      moved to the background by the daemon and the result says so with the job id; a
+      `run_in_background` call returns the job's line at once. No result holds a task id of
+      Claude Code's own: its shell never ran.
+    - **TaskStop** with a job id (`j3`) is answered from a `tool.call` hook, by the daemon's
+      `job_stop` route, in the shape TaskStop's own result has (`{message, task_id,
+      task_type}`): the same rule for who may stop whose job. Any other id is refused: the
+      session has no background tasks of Claude Code's own. The wait is the board tool
+      `job_wait`; no result names a `GetTask`, which this Claude Code does not have.
+    - Every request of the plugin to the daemon has a time limit of its own, 35 s
+      (`MEMBER_FETCH_LIMIT_MS`: the 25 s wait and 10 s more), so the margin over the daemon's cut
+      does not rest on the 30 s default of Claude Code's fetch. A request that fails or is cut
+      is answered "the daemon did not answer": the daemon sees the connection close, takes it
+      as the caller gone and moves the job to the background (`job_moved`, `caller_gone`), so
+      the command is a tracked job whose end the member is sent. A hook that throws refuses
+      the call. `Monitor` and `PowerShell`, which would run a command in Claude Code's own
+      tree, are refused (`REFUSED_SHELL_TOOLS`; they are not on the strict list either).
     - Every subagent spawn is denied, the slash commands `agents`, `subtask`, `fork` and `tasks`
       are blocked from running, and prompt sections about teammates, subagents, worktrees and
       scheduling are dropped; one `daemon:files` line names the file and search tools the session
@@ -468,13 +497,17 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
       `--print`).
     - Environment (`memberBaseEnv`): the daemon's own, less the session markers and tokens of
       whatever started the daemon (`isInheritedSessionVar`), plus the socket, the token,
-      `DAEMON_BOARD`, `DAEMON_MEMBER` and a `TMPDIR` outside home
-      (`<tmp>/daemon-harness-<uid>/b<id>-<handle>`, 0700).
+      `DAEMON_BOARD`, `DAEMON_MEMBER` and the member's temp folder as `TMPDIR`. A member's
+      commands get the same environment, since the daemon starts them: the display, session-bus
+      and ssh-agent variables the daemon has, and no sandbox.
     - System prompt, the same every run: `memberPrompt(..., "claude")`, which names no member, no
       board and no folder, then `claudeBriefing`, from the same schemas: each board tool as
       `name {arg, arg?}` with its whole description and a line per argument (under Code Mode the
       model reads no tool description and no schema; with one sentence each, in either mode, a
-      lead told its workers to report in `#main`); then how to call them, and the shell rules. Members with the same tools share it word for word.
+      lead told its workers to report in `#main`); then how to call them; then `Bash` and
+      `TaskStop` in the same form (`CLAUDE_SHELL_TOOLS`, from the text the daemon driver's
+      `shell` has in the catalog), as tools the daemon answers and that do what is said there,
+      not what their own descriptions say; and the shell rules. Members with the same tools share it word for word.
       Who the member is (`memberIdentity`: handle, board, folder, owner) goes at the top of the
       first message of a new session, and is not sent again on resume.
     - `AGENTS.md`: Claude Code reads `CLAUDE.md` itself and never `AGENTS.md`, so the member's
@@ -508,7 +541,9 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     A crash's leftover `claude`, what it started and what carries its tag are killed by the orphan
     sweep at the next start, and the next run resumes the session with the "previous run was
     interrupted" wake.
-  - Posts that arrive during a Claude Code run wait for its next run (no mid-run inbox).
+  - Posts that arrive during a Claude Code run wait for its next run (no mid-run inbox), and so
+    does the end of a job. Each end is a user message of its own in that run's input, before the
+    wake.
 - **Desktop** (`desktop/desktop.ts`): a member with `member_added.options.desktop = true` gets the
   `desktop_*` tools (screenshot, windows, focus, click, scroll, type, key, open). They are board tools
   (`boardTool` → `BoardRuntime.desktopTool`), so a Claude Code member gets them from its plugin like its other board tools.
@@ -716,16 +751,25 @@ daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     
   (a tmux server that already ran, `systemd-run`, dockerd), and anything without cgroup v2.
 - `npm run test:escape` (`test/escape/`): the oracle's own test, and the escape probes. Each probe
   states what should hold for something a member starts; a confirmed hole is marked `it.fails`,
-  so the suite passes today and the case is reported the day a fix closes it. Known holes: `env
-  -i` in a new session (H1), a child forked by a TERM trap during the grace (H2), tmux sessions
-  shared with someone else (H4a, H4b; skipped with a message where tmux is not installed), a
-  replaced run tag in a new session (H5), and S2: with the daemon driver's shell, a double-forked
-  child in a new session that cleared the job's tag, which is never below the command when the
-  engine looks and carries nothing that names it. S1, a `setsid` child of a command that has
-  already exited, was a hole until the shell moved onto the job engine and is a plain test now:
-  the child was seen below the command and carries the job's tag (S1b: the tag alone, when the
-  command exits at once). A `nohup ... &` child, which stays in the group, is stopped by both
-  drivers.
+  so the suite passes today and the case is reported the day a fix closes it. They are run three
+  ways. For what Claude Code starts itself (the driver alone, no plugin; no command of a member
+  runs there any more) the known holes stand: `env -i` in a new session (H1), a child forked by
+  a TERM trap during the grace (H2), tmux sessions shared with someone else (H4a, H4b; skipped
+  with a message where tmux is not installed) and a replaced run tag in a new session (H5). For
+  the daemon driver's shell: S2, a double-forked child in a new session that cleared the job's
+  tag, which is never below the command when the engine looks and carries nothing that names
+  it; S1, a `setsid` child of a command that has already exited, is a plain test (the child was
+  seen below the command and carries the job's tag; S1b: the tag alone, when the command exits
+  at once). For a Claude Code member's Bash, on a scratch board through the plugin's route
+  (`M-` cases), what holds is what holds for a job: closed, as plain tests, are H2 (what a TERM
+  trap forks when the job is stopped carries the job's tag), S1 and S1b, and `env -i` in a new
+  session while it is still a child of the command (M-H1a). Still holes: a child that left the
+  command first and then has no tag (M-H1 with `env -i`, M-H5 with a replaced tag, M-S2 with
+  the tag cleared), a session added to a tmux server that already ran (M-H4b), and the other
+  side of H4a: a tmux server a job starts carries the job's tag and ends with the job, and with
+  it a session someone else added. H1 and H5 as first written (the command exits at once) are
+  a race between the child's `exec` and the engine's sweep, so the member probes use the form
+  that is not. A `nohup ... &` child, which stays in the group, is stopped by both drivers.
 - `npm run release-check [-- --real] [-- --baselines] [-- --verbose]` (`scripts/release-check.mjs`):
   the typecheck, `npm test`, acceptance and the escape tests, then with `--real` the real-Claude
   suite and with `--baselines` the fixed boards (`trivial`, `real` and `accuracy-easy` must pass;
@@ -742,7 +786,11 @@ daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     
   passing, when it is started without `DAEMON_REAL_CLAUDE=1` (`test/setup/real-enabled.ts`).
 - `DAEMON_REAL_CLAUDE=1 npx vitest run --config vitest.real.config.ts`: the Claude Code driver
   against the real `claude` CLI (haiku, a few cents): a background server, a long background
-  command, a stop, a `setsid nohup` escape, a later turn and a resume with the cost check. A failed
+  command, a stop, a `setsid nohup` escape, a later turn and a resume with the cost check (the
+  driver alone, so Claude Code's own shell), and the member plugin on a real board: board tools,
+  no team tools, `AGENTS.md`, Code Mode off, and a member's Bash as a job of the daemon (the
+  command's process is the daemon's child with nothing of Claude Code's above it, exit 0 reads
+  as a result and exit 3 as an error that starts with the engine's first line). A failed
   case keeps its directory with `stream-*.json`.
 - `node scripts/baseline.mjs trivial|real|accuracy|accuracy-easy [--driver claude|daemon] [--model <m>]
   [--home <dir>] [--out <file>]`: runs one fixed board on a scratch daemon with its own home and
@@ -827,3 +875,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-07 | Four corrections to the job engine. Only a job that has moved to the background is joined; the same command while its starter still waits starts a job of its own. A job's log is removed only when every member that started or joined the job was given the whole output, and all of a board's logs when the board is archived. The search of the new pids for a short job's tag is tested against the search of every pid over 200 jobs, and what it assumes of the kernel was read in the source of Linux 6.12. A stopping daemon stops runs and background jobs side by side, and its cap on that is the grace plus the wait after SIGKILL plus one second |
 | 2026-12-07 | A job's end is a message: `job_ended` names the members it is owed to (its starter and those that joined, less those a wait had given it), each is sent it in a message of its own with exit code, time, folder, last 20 lines and log file, at its next wake or inside its run, and after a restart a member is told which of its jobs died. `job_wait` (both drivers) waits for jobs by id, for any or all, at most 25 s; `job_stop` (daemon driver) stops one, for its starter, a member up the starter's owner chain, or the human; `job_delivered` records an end given by asking. Each member has a temp folder of its own, `TMPDIR` of its commands and named in its environment text. The member API has a shell route that runs a Claude Code member's Bash arguments as a job |
 | 2026-12-07 | The ledger takes a shell command's time from its job, so "ran over 60 s" counts a command that went on in the background and each slow command of a Code Mode script. A baseline prints the share of shell commands that start with `cd` and the board's job counts: started, moved to the background, `job_joined` events, calls that joined, ends sent as a message |
+| 2026-12-07 | A Claude Code member's Bash runs on the job engine: the member plugin answers every Bash call from the daemon (`tool.run`), with Bash's own arguments and the engine's result, and TaskStop with a job id (`tool.call`); no command of a member reaches Claude Code's own shell, and no result holds a task id of Claude Code's. The plugin's requests have a 35 s limit of their own, and a cut or dropped request moves the job to the background. The briefing describes Bash and TaskStop from the tool catalog, and the line that said a run's leftovers are stopped is gone. `GetTask` is off the strict list. The escape probes run for a member's Bash too: H2, S1 and S1b are closed there; a child that left the command without its tag, and tmux, are not |

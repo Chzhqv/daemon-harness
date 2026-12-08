@@ -122,7 +122,7 @@ lead = false      # worker = false for workers
   (`board_post` and so on), takes away Claude Code's own subagent, messaging and scheduling tools,
   and sends each board call to the daemon over a local socket with a token for that run.
 - The lead and workers get the same short tool list (Read, Edit, Write, NotebookEdit, Glob, Grep,
-  LSP, WebFetch, WebSearch, Skill, REPL, Bash, TaskStop, GetTask, as far as the session has them,
+  LSP, WebFetch, WebSearch, Skill, REPL, Bash, TaskStop, as far as the session has them,
   plus their board tools) and a lean session: only the project's settings, so the project's
   `CLAUDE.md`, skills and hooks stay and the Skill tool works. What a member loses with the lean
   session is everything from your own Claude Code setup: your plugins and their skills, your own
@@ -147,9 +147,12 @@ lead = false      # worker = false for workers
   first message, and again only when they change. `CLAUDE.md` is left to Claude Code, which reads
   it itself; an `AGENTS.md` that a `CLAUDE.md` imports with `@AGENTS.md`, or is a link to, is not
   sent a second time.
-- A server or background command a member leaves running is stopped about 10 s after its run's
-  final reply, and at once when you stop the run. That includes one it detached with
-  `setsid nohup ... &`. Start servers you want to keep in your own terminal. Linux and macOS.
+- A member's `Bash` is answered by the daemon, not by Claude Code's own shell: each command is a
+  job of the daemon, in the member's folder, with a result that starts with its exit code, time
+  and folder. A command still running after 25 s, or started with `run_in_background`, goes on
+  as a job after the run's final reply, until it ends, is stopped (`TaskStop` with the job id)
+  or reaches its time limit, and the member is sent its end as a message. A command the member
+  is still waiting for is stopped at once when you stop its run. Linux and macOS.
 - Each run is one `claude -p` in the member's folder; the next run resumes the same Claude Code
   session. Its steps and cost show up in `daemon trace` like any member's. Claude Code reports the
   whole session's cost; the daemon records each run's own share.
@@ -298,7 +301,8 @@ http = "127.0.0.1:7700"     # host:port; keep 127.0.0.1 unless other machines mu
   that, or at once on a quota error, the rest of the run uses the fallback, and the trace gets a
   `model_switched` row. A worker may spawn helpers only on a lower tier than its own model. Leads may
   spawn any tier. OpenRouter calls ask for the real cost, so `usage.cost_usd_micros` is filled in.
-- Every command a daemon-driver agent runs with `shell` is a **job** of the daemon: it runs under
+- Every command an agent runs, with the daemon driver's `shell` or a Claude Code agent's `Bash`
+  (which the daemon answers in place of Claude Code's own shell), is a **job** of the daemon: it runs under
   `bash -o pipefail` in a process group of its own, and its output is written to
   `~/.local/state/daemon-harness/jobs/b<board>/j<n>.log` (at most 8 MiB a job; removed once every
   agent that started or joined the job was given all of its output, and with its board when that
@@ -306,12 +310,12 @@ http = "127.0.0.1:7700"     # host:port; keep 127.0.0.1 unless other machines mu
   told its job id and log file; running the same command again in the same folder joins it.
   When such a job ends, the agent that started it (and any that joined it) is sent a message with
   its exit code, time, folder and last lines. An agent waits for jobs by id with `job_wait` (at
-  most 25 s a call) and a daemon-driver agent stops one with `job_stop`: its own, or one of a
-  worker below it. Each agent has a temp folder of its own, the `TMPDIR` of its commands.
+  most 25 s a call) and stops one with `job_stop` (a Claude Code agent: `TaskStop` with the job
+  id): its own, or one of a worker below it. Each agent has a temp folder of its own, the `TMPDIR` of its commands.
   `daemon board watch` shows each job's start and end. Jobs are stopped when their member is
   retired, their board is archived or the daemon stops. A daemon killed while a job runs stops
   what is left of it at its next start and records the job's end on the board. A job in the
   background keeps the member token of the run that started it, which stops working when that
-  run ends. Claude Code members' own Bash is not a job yet.
+  run ends. A job in the background goes on after the run that started it.
 - The daemon is started by hand (`daemon daemon run`) and does not come back after a reboot.
 - State lives in `~/.local/state/daemon-harness/`.

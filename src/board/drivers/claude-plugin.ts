@@ -7,6 +7,11 @@
  *   the module when it is generated: nothing is fetched at run time), and sends each call to the
  *   member API on the daemon's Unix socket with the run's token, forwarding exactly the arguments
  *   the schema declares;
+ * - answers Claude Code's own `Bash` from the daemon: every command, a background start and a
+ *   command of a Code Mode script included, is sent to the member API and runs as a job of the
+ *   daemon. The hook never passes a call on, so nothing reaches Claude Code's own shell, and when
+ *   the daemon cannot be asked the call is refused;
+ * - answers `TaskStop` with a job id from the daemon too, in the shape TaskStop's own result has;
  * - removes Claude Code's own subagent, messaging, scheduling, goal and worktree tools, denies every
  *   subagent spawn, and blocks the slash commands that start them;
  * - with the strict list on, keeps only the file, search, web, skill, script and shell tools;
@@ -18,6 +23,8 @@
  */
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { BASH_ARGUMENTS } from "../../agent/tools/shell.js";
+import { FOREGROUND_WAIT_MS } from "../../jobs/jobs.js";
 
 export const MEMBER_PLUGIN_NAME = "daemon-member";
 
@@ -41,8 +48,15 @@ export const KEPT_TOOLS: readonly string[] = [
   "REPL",
   "Bash",
   "TaskStop",
-  "GetTask",
 ];
+
+/**
+ * How long a hook waits for the member API's answer. Set on every request, so that it does not
+ * rest on Claude Code's default (30 s): the longest the daemon holds a call is the foreground wait,
+ * and this is 10 s more. A request cut here closes its connection, which the daemon sees: the
+ * command it was waiting for goes on as a job.
+ */
+export const MEMBER_FETCH_LIMIT_MS = FOREGROUND_WAIT_MS + 10_000;
 
 /** Removed from every member, strict list or not: the board does these jobs. */
 export const REMOVED_TOOLS: readonly string[] = [
@@ -67,6 +81,9 @@ export const REMOVED_TOOLS: readonly string[] = [
   "SendToProjectContext",
 ];
 
+/** Claude Code tools that start a process of Claude Code's own, other than Bash: refused if ever called. */
+export const REFUSED_SHELL_TOOLS: readonly string[] = ["Monitor", "PowerShell"];
+
 export const BLOCKED_COMMANDS: readonly string[] = ["agents", "subtask", "fork", "tasks"];
 
 export interface PluginTool {
@@ -86,6 +103,12 @@ const STRIPPED_PROMPT_SECTIONS = /teammate|agent_team|subagent|worktree|cron|rem
  * the arguments its schema declares. */
 const BOARD_TOOLS: ToolInfo[] = __DAEMON_BOARD_TOOLS__;
 const BOARD_TOOL_NAMES = new RegExp('^(' + BOARD_TOOLS.map((t) => t.name).join('|') + ')$');
+
+/** The arguments of Bash that the daemon reads. */
+const BASH_ARGUMENTS: string[] = __DAEMON_BASH_ARGUMENTS__;
+const REFUSED_SHELL_TOOLS = new RegExp('^(' + (__DAEMON_REFUSED_SHELL_TOOLS__ as string[]).join('|') + ')$');
+/** How long a request to the daemon may take, in ms. */
+const FETCH_LIMIT_MS: number = __DAEMON_FETCH_LIMIT_MS__;
 
 /** The argument names a board tool's schema declares. */
 function declared(tool: ToolInfo): string[] {
@@ -132,6 +155,7 @@ async function memberFetch<T>(
     method: init.method ?? 'GET',
     headers,
     body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
+    timeoutMs: FETCH_LIMIT_MS,
   });
   let parsed: unknown = null;
   try {
@@ -185,6 +209,57 @@ export const register: Register = (on) => {
       return { deny: err instanceof Error ? err.message : String(err) };
     }
   }).catch(() => ({ deny: 'the board tool handler failed' }));
+
+  // Bash: every command is a job of the daemon. This hook answers every call itself and never
+  // passes one on, so no command reaches Claude Code's own shell; if the daemon cannot be asked,
+  // the call is refused.
+  on('tool.run', { tool: 'Bash' }, async ($, e) => {
+    try {
+      const env = await readMemberEnv($);
+      const raw = e as unknown as Record<string, unknown>;
+      const res = await memberFetch<{ text?: string; is_error?: boolean }>($, env, '/v1/shell', {
+        method: 'POST',
+        body: pick(raw, BASH_ARGUMENTS),
+      });
+      const text = String(res?.text ?? '');
+      // Anything but exit 0 is a failed call, and a deny is what the model reads as an error result.
+      if (res?.is_error) return { deny: text };
+      // A result for Bash must be an object in Bash's own output shape; a string is refused.
+      return { result: { stdout: text, stderr: '', interrupted: false, isImage: false } as never };
+    } catch (err) {
+      const why = err instanceof Error ? err.message : String(err);
+      return {
+        deny:
+          'The daemon did not answer this command (' + why + '). If the command had started, it goes on as a job of the board, and its end is sent to you as a message: do not run it again before that.',
+      };
+    }
+  }).catch(() => ({ deny: 'The command was not run: the shell hook of this session failed.' }));
+
+  // TaskStop with a job id stops that job, answered in the shape TaskStop's own result has. There
+  // is nothing else to stop: this session has no background tasks of Claude Code's own.
+  on('tool.call', { tool: 'TaskStop' }, async ($, e) => {
+    try {
+      const env = await readMemberEnv($);
+      const raw = e as unknown as Record<string, unknown>;
+      const id = String(raw.task_id ?? raw.shell_id ?? '').trim();
+      if (!/^j?[0-9]+$/.test(id)) {
+        return { deny: 'TaskStop stops a job of the board by its job id, for example j3; ' + JSON.stringify(id) + ' is not a job id.' };
+      }
+      const res = await memberFetch<{ text?: string; is_error?: boolean }>($, env, '/v1/tools/job_stop', { method: 'POST', body: { job: id } });
+      const text = String(res?.text ?? '');
+      if (res?.is_error) return { deny: text };
+      return { result: { message: text, task_id: id.startsWith('j') ? id : 'j' + id, task_type: 'local_bash' } as never };
+    } catch (err) {
+      return { deny: err instanceof Error ? err.message : String(err) };
+    }
+  }).catch(() => ({ deny: 'The job was not stopped: the stop hook of this session failed.' }));
+
+  // The other tools that would start a process of Claude Code's own.
+  on('tool.call', { tool: REFUSED_SHELL_TOOLS }, () => ({
+    deny: 'This tool is off for board members: run commands with Bash, which the daemon runs as jobs.',
+  })).catch(() => ({
+    deny: 'This tool is off for board members.',
+  }));
 
   // No Claude Code subagents: a member starts workers on the board.
   on('agent.spawn', () => ({
@@ -251,6 +326,9 @@ export function memberPluginFiles(tools: readonly PluginTool[]): [path: string, 
   const module = MODULE.replace("__DAEMON_KEPT_TOOLS__", () => JSON.stringify(KEPT_TOOLS))
     .replace("__DAEMON_REMOVED_TOOLS__", () => JSON.stringify(REMOVED_TOOLS))
     .replace("__DAEMON_BLOCKED_COMMANDS__", () => JSON.stringify(BLOCKED_COMMANDS))
+    .replace("__DAEMON_BASH_ARGUMENTS__", () => JSON.stringify(BASH_ARGUMENTS))
+    .replace("__DAEMON_REFUSED_SHELL_TOOLS__", () => JSON.stringify(REFUSED_SHELL_TOOLS))
+    .replace("__DAEMON_FETCH_LIMIT_MS__", () => String(MEMBER_FETCH_LIMIT_MS))
     .replace("__DAEMON_BOARD_TOOLS__", () => JSON.stringify(baked));
   return [
     [".claude-plugin/plugin.json", `${JSON.stringify(manifest, null, 2)}\n`],
@@ -323,7 +401,7 @@ function signature(t: PluginTool): string {
  * Under Code Mode the model is not shown tool descriptions, so what each board tool is for is said
  * here. It names no member: every member with the same tools gets the same text.
  */
-export function claudeBriefing(tools: readonly PluginTool[], o: { codeMode: boolean; checked: boolean }): string {
+export function claudeBriefing(tools: readonly PluginTool[], o: { codeMode: boolean; checked: boolean; shell: readonly PluginTool[] }): string {
   const board = tools.filter((t) => !t.name.startsWith("desktop_"));
   const desktop = tools.filter((t) => t.name.startsWith("desktop_"));
   // Under Code Mode the model reads neither a tool's description nor its schema, so all of both is
@@ -344,7 +422,9 @@ export function claudeBriefing(tools: readonly PluginTool[], o: { codeMode: bool
       : "Call them directly; a long, multi-line body is fine.",
     "Claude Code's own subagents, schedules and worktrees are off: start a worker with member_spawn instead, if you have it.",
     "Nobody reads your final reply: anything the board should know, post it with board_post, and wake whoever must act on it.",
-    "Your run ends with your final reply, and anything you left running (a server, a background command) is stopped soon after. So wait for the commands you need before you reply, and never say a server of yours is still running.",
+    "Two of Claude Code's own tools are answered by the daemon in this session, and do what is said here, not what their own descriptions say:",
+    ...o.shell.flatMap(whole),
+    "A job you leave running goes on after your run ends, until it ends, is stopped or reaches its time limit. So before you reply, stop the jobs you no longer need.",
     o.checked
       ? "Shell commands: some are allowed without asking and the rest are refused, since nobody is there to approve them. So run one simple command per call from your working directory: no `cd other/dir && ...`, no `(...)` subshells, no `;` chains, and use relative paths like `.venv/bin/pytest`. Write files only inside your working directory."
       : "Shell commands run without asking anyone, so take care: work inside your working directory, and ask on the board before deleting anything you did not create.",

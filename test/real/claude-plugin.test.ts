@@ -5,7 +5,7 @@
  *
  *   DAEMON_REAL_CLAUDE=1 npx vitest run --config vitest.real.config.ts
  */
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -34,6 +34,26 @@ const toolNames = (b: BoardRuntime, handle: string): string[] =>
   store
     .traceEnvelopes(b.id, handle)
     .flatMap((t) => (t.event.type === "assistant_message" ? t.event.content.flatMap((c) => (c.type === "tool_call" ? [String((JSON.parse(c.code.replace(/^\$daemon-native /, "")) as { name: string }).name)] : [])) : []));
+
+/** Every Bash call of a member, in or out of a script, with what the model was given for it. */
+function bashCalls(b: BoardRuntime, handle: string): { command: string; text: string; isError: boolean }[] {
+  const trace = store.traceEnvelopes(b.id, handle);
+  const commands = new Map<string, string>();
+  for (const t of trace) {
+    if (t.event.type !== "assistant_message") continue;
+    for (const c of t.event.content) {
+      if (c.type !== "tool_call") continue;
+      const call = JSON.parse(c.code.replace(/^\$daemon-native /, "")) as { name: string; args?: { command?: unknown } };
+      if (call.name === "Bash" && typeof call.args?.command === "string") commands.set(c.id, call.args.command);
+    }
+  }
+  return trace.flatMap((t) => {
+    if (t.event.type !== "tool_result") return [];
+    const command = commands.get(t.event.call_id);
+    if (command === undefined) return [];
+    return [{ command, text: t.event.content.map((c) => (c.type === "text" ? c.text : "")).join(""), isError: t.event.is_error }];
+  });
+}
 
 async function until(cond: () => boolean, what: string, ms = 180_000): Promise<void> {
   const end = Date.now() + ms;
@@ -69,6 +89,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await hub.interruptAll();
+  await hub.jobs.close("system", "the test is over");
   await api.close();
   hub.closeAll();
   store.close();
@@ -106,6 +127,73 @@ describe.runIf(enabled && process.platform === "linux")("real Claude Code: the m
     const ledger = b.ledger();
     expect(ledger.total.cost_usd_micros).toBeGreaterThan(0);
     expect(ledger.total.cache_read + ledger.total.cache_write).toBeGreaterThan(5000);
+  });
+
+  // The member's Bash is answered by the plugin's hook from the daemon: the command is a job of
+  // the engine, so its process is a child of the daemon (this process, here) and nothing of
+  // Claude Code's is above it; and its result is the engine's, read as a result or as an error.
+  it("runs a member's Bash as a job of the daemon: the command's process is the daemon's child and not Claude Code's, exit 0 reads as a result and exit 3 as an error with the engine's first line", async () => {
+    // The script writes its own line of ancestors: each pid with its name, up to pid 1.
+    writeFileSync(
+      join(work, "who.sh"),
+      [
+        "p=$$",
+        ": > chain.txt",
+        'while [ -n "$p" ] && [ "$p" -gt 1 ]; do',
+        '  echo "$p $(cat /proc/$p/comm)" >> chain.txt',
+        "  p=$(sed -n 's/^PPid:[[:space:]]*//p' /proc/$p/status)",
+        "done",
+        "echo who-ok",
+        "",
+      ].join("\n"),
+    );
+    const b = hub.create({ cwd: work, lead: false });
+    b.addMember({ handle: "w1", permission: "worker", driver: "claude", model: MODEL });
+    b.post({
+      author: "human",
+      thread: "general",
+      body:
+        "Test task, three steps, in this order. 1) Run the shell command `sh who.sh` with Bash, unchanged. " +
+        "2) Run the shell command `echo second-out; exit 3` with Bash, unchanged. It fails on purpose: do not run it again and do not repair it. " +
+        "3) Post one message in #general with board_post, wake [], whose body is exactly: shell-done",
+      wake: ["w1"],
+    });
+    await until(() => settles(b, "w1").length === 1, "the worker's run");
+    expect(settles(b, "w1")).toEqual(["done"]);
+    expect(b.posts().some((p) => p.author === "w1" && /shell-done/.test(p.body))).toBe(true);
+
+    const calls = bashCalls(b, "w1");
+    const who = calls.find((c) => c.command.includes("who.sh"));
+    const failing = calls.find((c) => c.command.includes("exit 3"));
+    expect(who, "the call that ran who.sh").toBeDefined();
+    expect(failing, "the call that exits 3").toBeDefined();
+    // Exit 0 reads as a result, with the engine's first line: exit code, time, folder.
+    expect(who!.isError).toBe(false);
+    expect(who!.text).toMatch(/^exit 0, \d+(\.\d+)?s, cwd \S*work\n/);
+    expect(who!.text).toContain("who-ok");
+    // Exit 3 reads as an error, and starts with the same line.
+    expect(failing!.isError).toBe(true);
+    expect(failing!.text).toMatch(/^exit 3, \d+(\.\d+)?s, cwd \S*work\n/);
+    expect(failing!.text).toContain("second-out");
+    // No result gives a task id of Claude Code's own.
+    for (const c of calls) expect(c.text).not.toMatch(/Command running in background with ID|backgroundTaskId|GetTask|TaskOutput/);
+
+    // Each command was a job of the board, started by the member.
+    const spawned = store.boardEnvelopes(b.id).flatMap((e) => (e.event.type === "job_spawned" ? [e.event] : []));
+    const job = spawned.find((j) => j.command.includes("who.sh"));
+    expect(job, "the job of who.sh").toBeDefined();
+    expect(job!.owner).toBe("w1");
+    expect(spawned.some((j) => j.command.includes("exit 3"))).toBe(true);
+    // The script's ancestors: the job's leader is directly below the daemon, and nothing between
+    // the script and the daemon is Claude Code.
+    const chain = readFileSync(join(work, "chain.txt"), "utf8")
+      .split("\n")
+      .filter((l) => l !== "")
+      .map((l) => ({ pid: Number(l.slice(0, l.indexOf(" "))), name: l.slice(l.indexOf(" ") + 1) }));
+    const daemon = chain.findIndex((p) => p.pid === process.pid);
+    expect(daemon, `the daemon (pid ${process.pid}) among the script's ancestors: ${JSON.stringify(chain)}`).toBeGreaterThanOrEqual(1);
+    expect(chain[daemon - 1]!.pid).toBe(job!.pid);
+    expect(chain.slice(0, daemon).map((p) => p.name)).not.toContain("claude");
   });
 
   it("follows a rule written only in AGENTS.md, which the daemon delivers", async () => {

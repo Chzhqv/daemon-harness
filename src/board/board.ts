@@ -60,7 +60,7 @@ import {
 import { BoardError } from "./errors.js";
 import { BoardFold, deliverable, type Deliverable, type FoldMember, type FoldThread } from "./fold.js";
 import { boardLedger, type LedgerJob } from "./ledger.js";
-import { boardToolSchemas, JOB_END_KIND, memberIdentity, memberPrompt, memberTools, renderJobEnd, renderPost, type SpawnOffer } from "./member.js";
+import { boardToolSchemas, CLAUDE_SHELL_TOOLS, JOB_END_KIND, memberIdentity, memberPrompt, memberTools, renderJobEnd, renderPost, type SpawnOffer } from "./member.js";
 import { claudeBriefing, ENV_MEMBER_SOCKET, ENV_MEMBER_TOKEN, ENV_STRICT_TOOLS, memberBaseEnv, writeMemberPlugin } from "./drivers/claude-plugin.js";
 import { boardSql, type SqlOutcome } from "./sql.js";
 import { cleanupWorktree, createWorktree, worktreeOf, WorktreeError, type WorktreeInfo } from "./worktree.js";
@@ -698,7 +698,7 @@ export class BoardRuntime {
         ...(alias !== "default" ? { model: alias } : {}),
         ...(typeof m.options["effort"] === "string" ? { effort: m.options["effort"] } : {}),
         ...(resume !== undefined ? { sessionId: resume, sessionCostMicros: sessionCost } : {}),
-        systemPrompt: `${memberPrompt(this.fold, handle, toolNames.includes("member_spawn"), "claude")}\n\n${claudeBriefing(tools, { codeMode, checked })}`,
+        systemPrompt: `${memberPrompt(this.fold, handle, toolNames.includes("member_spawn"), "claude")}\n\n${claudeBriefing(tools, { codeMode, checked, shell: CLAUDE_SHELL_TOOLS })}`,
         input: resume === undefined ? `${identity}\n\n${input}` : input,
         processGroupsDir: this.#deps.paths.processGroupsDir,
         ...(cfg.resultGraceMs !== undefined ? { resultGraceMs: cfg.resultGraceMs } : {}),

@@ -209,7 +209,11 @@ describe("a Claude Code member", () => {
     expect(calls[1]).toMatchObject({ model: "claude/claude-fake-1", usage: { input: 10, output: 5, cost_usd_micros: 12300 } });
     expect(events.find((e) => e.type === "tool_result")).toMatchObject({ is_error: false });
     expect(b.members().find((m) => m.handle === "w1")!.status.state).toBe("waiting");
-    expect(store.cursor(b.id, "w1")).toBe(b.fold.head - 1); // its own post came after the run's posts
+    // Its cursor is at the post that woke it. What came after is its own: the command it ran, as
+    // a job of the daemon, and the post that command made with the run's token.
+    const asked = store.boardEnvelopes(b.id).find((e) => e.event.type === "posted" && e.event.author === "human")!.seq;
+    expect(store.cursor(b.id, "w1")).toBe(asked);
+    expect(store.boardEnvelopes(b.id).filter((e) => e.seq > asked).map((e) => e.event.type)).toEqual(["job_spawned", "posted", "job_ended"]);
   });
 
   it("resumes its session on the next wake and sends only what is new", async () => {
@@ -270,7 +274,7 @@ describe("a Claude Code member", () => {
   });
 
   it("is stopped with its whole process group, and the cursor stays for the next run", async () => {
-    await script({ w1: [[{ bash: "sleep 30 & echo started; wait" }]] });
+    await script({ w1: [[{ own: "sleep 30 & echo started; wait" }]] });
     b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
     const cursor = store.cursor(b.id, "w1");
     b.post({ author: "human", thread: "general", body: "long job", wake: ["w1"] });
@@ -284,7 +288,7 @@ describe("a Claude Code member", () => {
 
   it("settles after its result though a command it left running keeps Claude Code up, and stops that command", async () => {
     const pidFile = join(root, "server.pid");
-    await script({ w1: [[{ background: `echo $$ > '${pidFile}'; exec sleep 20` }, { text: "the server is running" }], [{ text: "next" }]] });
+    await script({ w1: [[{ ownBackground: `echo $$ > '${pidFile}'; exec sleep 20` }, { text: "the server is running" }], [{ text: "next" }]] });
     b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
     b.post({ author: "human", thread: "general", body: "start the server", wake: ["w1"] });
     await until(() => settles(b, "w1").length === 1, "the run to settle", 5000);
@@ -298,7 +302,7 @@ describe("a Claude Code member", () => {
 
   it("stops a server Claude Code started in its own group when the run is stopped", async () => {
     const pidFile = join(root, "server.pid");
-    await script({ w1: [[{ background: `echo $$ > '${pidFile}'; exec sleep 30` }, { sleep: 30_000 }]] });
+    await script({ w1: [[{ ownBackground: `echo $$ > '${pidFile}'; exec sleep 30` }, { sleep: 30_000 }]] });
     b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
     b.post({ author: "human", thread: "general", body: "start the server", wake: ["w1"] });
     await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim() !== "", "the server to start", 5000);
@@ -310,7 +314,7 @@ describe("a Claude Code member", () => {
 
   it("stops what Claude Code left running when it exits without an answer", async () => {
     const pidFile = join(root, "server.pid");
-    await script({ w1: [[{ background: `echo $$ > '${pidFile}'; exec sleep 30` }, { sleep: 200 }, { exit: 3 }]] });
+    await script({ w1: [[{ ownBackground: `echo $$ > '${pidFile}'; exec sleep 30` }, { sleep: 200 }, { exit: 3 }]] });
     b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
     b.post({ author: "human", thread: "general", body: "go", wake: ["w1"] });
     await until(() => settles(b, "w1").length === 1, "the run to settle", 5000);
@@ -320,7 +324,7 @@ describe("a Claude Code member", () => {
 
   it("names its background commands in its process-group record, so a crashed daemon's sweep ends them", async () => {
     const pidFile = join(root, "server.pid");
-    await script({ w1: [[{ background: `echo $$ > '${pidFile}'; exec sleep 30` }, { sleep: 30_000 }]] });
+    await script({ w1: [[{ ownBackground: `echo $$ > '${pidFile}'; exec sleep 30` }, { sleep: 30_000 }]] });
     b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
     b.post({ author: "human", thread: "general", body: "start the server", wake: ["w1"] });
     await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim() !== "", "the server to start", 5000);
@@ -342,7 +346,7 @@ describe("a Claude Code member", () => {
   it("stops a process that left Claude Code's tree, once it was seen below it", async () => {
     const pidFile = join(root, "escaped.pid");
     // setsid: a session and group of its own; when the shell exits, it is no longer below Claude Code.
-    await script({ w1: [[{ background: `setsid sleep 30 & echo $! > '${pidFile}'; sleep 2` }, { sleep: 3000 }, { text: "done" }]] });
+    await script({ w1: [[{ ownBackground: `setsid sleep 30 & echo $! > '${pidFile}'; sleep 2` }, { sleep: 3000 }, { text: "done" }]] });
     b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
     b.post({ author: "human", thread: "general", body: "go", wake: ["w1"] });
     await until(() => settles(b, "w1").length === 1, "the run to settle", 10_000);
@@ -353,7 +357,7 @@ describe("a Claude Code member", () => {
 
   it("stops a process that left Claude Code's tree at once, by the run's tag", async () => {
     const pidFile = join(root, "escaped.pid");
-    await script({ w1: [[{ bash: `setsid sleep 30 > /dev/null 2>&1 & echo $! > '${pidFile}'` }, { text: "done" }]] });
+    await script({ w1: [[{ own: `setsid sleep 30 > /dev/null 2>&1 & echo $! > '${pidFile}'` }, { text: "done" }]] });
     b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
     b.post({ author: "human", thread: "general", body: "go", wake: ["w1"] });
     await until(() => settles(b, "w1").length === 1, "the run to settle", 10_000);
@@ -372,12 +376,12 @@ describe("a Claude Code member", () => {
       w1: [
         [
           // 0.2 s of work after SIGTERM: well inside the 2 s grace, even on a loaded machine.
-          { background: `trap 'sleep 0.2; echo bye > "${marker}"; exit 0' TERM; : > '${ready}'; while :; do sleep 0.1; done` },
-          { bash: waitFor(ready) },
+          { ownBackground: `trap 'sleep 0.2; echo bye > "${marker}"; exit 0' TERM; : > '${ready}'; while :; do sleep 0.1; done` },
+          { own: waitFor(ready) },
           { text: "polite" },
         ],
       ],
-      w2: [[{ background: `trap '' TERM; echo $$ > '${stubborn}'; while :; do sleep 0.1; done` }, { bash: waitFor(stubborn) }, { text: "stubborn" }]],
+      w2: [[{ ownBackground: `trap '' TERM; echo $$ > '${stubborn}'; while :; do sleep 0.1; done` }, { own: waitFor(stubborn) }, { text: "stubborn" }]],
     });
     b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
     b.addMember({ handle: "w2", permission: "worker", driver: "claude" });
@@ -388,7 +392,7 @@ describe("a Claude Code member", () => {
   });
 
   it("records the cost of a result that has no message of its own, so the next run does not count it again", async () => {
-    await script({ w1: [[{ total: 0.5 }, { background: "sleep 0.1" }, { afterBackground: { text: "", total: 0.8, bare: true } }, { text: "waiting" }], [{ total: 1.0 }, { text: "second" }]] });
+    await script({ w1: [[{ total: 0.5 }, { ownBackground: "sleep 0.1" }, { afterBackground: { text: "", total: 0.8, bare: true } }, { text: "waiting" }], [{ total: 1.0 }, { text: "second" }]] });
     b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
     b.post({ author: "human", thread: "general", body: "go", wake: ["w1"] });
     await until(() => settles(b, "w1").length === 1, "the run");
@@ -432,7 +436,7 @@ describe("a Claude Code member", () => {
   });
 
   it("keeps a turn Claude Code starts after its result, and counts its cost once", async () => {
-    await script({ w1: [[{ total: 0.5 }, { background: "sleep 0.1" }, { afterBackground: { text: "it finished", total: 0.8 } }, { text: "waiting for it" }]] });
+    await script({ w1: [[{ total: 0.5 }, { ownBackground: "sleep 0.1" }, { afterBackground: { text: "it finished", total: 0.8 } }, { text: "waiting for it" }]] });
     b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
     b.post({ author: "human", thread: "general", body: "go", wake: ["w1"] });
     await until(() => settles(b, "w1").length === 1, "the run");
