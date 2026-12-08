@@ -38,6 +38,10 @@ export function renderBoardEvent(raw: Raw, slugs: Map<number, string>): string {
       return `${at} thread #${String(e["slug"])} created by @${String(e["created_by"])}`;
     case "thread_participants_added":
       return `${at} ${(e["handles"] as string[]).map((h) => `@${h}`).join(" ")} joined #${slugs.get(e["thread"] as number) ?? e["thread"]}`;
+    case "thread_archived":
+      return `${at} thread #${slugs.get(e["thread"] as number) ?? e["thread"]} archived: its workers are retired and nothing in it waits on the human`;
+    case "thread_reopened":
+      return `${at} thread #${slugs.get(e["thread"] as number) ?? e["thread"]} reopened by a post`;
     case "member_added": {
       const opts = (e["options"] ?? {}) as Raw;
       const owner = e["owner"] ? `, owner @${String(e["owner"])}` : "";

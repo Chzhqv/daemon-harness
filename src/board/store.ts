@@ -133,6 +133,8 @@ function threadOf(event: BoardEvent): number | null {
     case "posted":
     case "thread_created":
     case "thread_participants_added":
+    case "thread_archived":
+    case "thread_reopened":
       return event.thread;
     default:
       return null;

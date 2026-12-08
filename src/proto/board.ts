@@ -85,6 +85,21 @@ const ThreadParticipantsAddedSchema = z.looseObject({
   handles: z.array(HandleSchema),
 });
 
+/**
+ * A topic thread put away: every worker in it is retired, and nothing in it waits on the human. It
+ * leaves the threads members are told of. Never `#main` or `#general`.
+ */
+const ThreadArchivedSchema = z.looseObject({
+  type: z.literal("thread_archived"),
+  thread: z.number().int().positive(),
+});
+
+/** An archived thread opened again, by a post into it (written just before that post). */
+const ThreadReopenedSchema = z.looseObject({
+  type: z.literal("thread_reopened"),
+  thread: z.number().int().positive(),
+});
+
 const MemberAddedSchema = z.looseObject({
   type: z.literal("member_added"),
   handle: HandleSchema,
@@ -274,6 +289,8 @@ export const BoardEventSchema = z.discriminatedUnion("type", [
   CreatedSchema,
   ThreadCreatedSchema,
   ThreadParticipantsAddedSchema,
+  ThreadArchivedSchema,
+  ThreadReopenedSchema,
   MemberAddedSchema,
   MemberRetiredSchema,
   PostedSchema,
@@ -480,6 +497,8 @@ export interface ThreadInfo {
   title: string | null;
   created_by: Handle;
   participants: Participants;
+  /** Put away once its workers are retired and nothing waits on the human; a post opens it again. */
+  archived: boolean;
 }
 
 export interface PostView {

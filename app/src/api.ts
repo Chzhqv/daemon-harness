@@ -57,6 +57,8 @@ export interface ThreadInfo {
   slug: string;
   title: string | null;
   participants: "all" | string[];
+  /** Put away once its workers are retired and nothing waits on the human; a post opens it again. */
+  archived?: boolean;
 }
 
 export interface PostView {

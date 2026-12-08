@@ -75,7 +75,8 @@ export type BoardKind = (typeof BOARD_KINDS)[number];
 /**
  * The board's threads and members as `me` is told them, each a context of its own. They hold static
  * facts only (no state, no time), so an unchanged board gives the same text, and a member is sent
- * each again only when it changed. A retired member leaves the roster and the threads' lists.
+ * each again only when it changed. A retired member leaves the roster and the threads' lists, and an
+ * archived thread leaves the threads.
  */
 export function boardSections(fold: BoardFold, me: Handle): { kind: BoardKind; text: string }[] {
   const b = formatBoardId(fold.id);
@@ -83,7 +84,7 @@ export function boardSections(fold: BoardFold, me: Handle): { kind: BoardKind; t
     const m = fold.members.get(h);
     return m !== undefined && m.retired !== null;
   };
-  const threads = [...fold.threads.values()].map((t) => {
+  const threads = [...fold.threads.values()].filter((t) => !t.archived).map((t) => {
     const title = t.title !== null && t.title.trim() !== "" ? ` — ${t.title.trim()}` : "";
     const who = t.participants === ALL ? "everyone" : t.participants.filter((h) => !retired(h)).map((h) => `@${h}`).join(" ") || "nobody";
     return `- #${t.slug} (t${t.id})${title} · ${who}`;

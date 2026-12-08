@@ -61,7 +61,7 @@ import {
 } from "../proto/board.js";
 import { BoardError } from "./errors.js";
 import { BoardFold, deliverable, heldBy, immediate, type Deliverable, type FoldMember, type FoldThread, type FoldWait } from "./fold.js";
-import { IDLE_RETIRE_MS, isIdle, nextFreeHandle, retireNote, successor, type IdleFacts } from "./retire.js";
+import { IDLE_RETIRE_MS, isIdle, nextFreeHandle, retireNote, successor, threadSettled, type IdleFacts } from "./retire.js";
 import { boardLedger, type LedgerJob } from "./ledger.js";
 import { BOARD_KINDS, boardSections, boardToolSchemas, CLAUDE_SHELL_TOOLS, fitWakePosts, JOB_END_KIND, memberIdentity, memberPrompt, memberTools, renderJobEnd, WAKE_BUDGET, WAKE_POSTS_FLOOR, wakeTier, type SpawnOffer, type WakeTier } from "./member.js";
 import { claudeBriefing, ENV_MEMBER_SOCKET, ENV_MEMBER_TOKEN, ENV_STRICT_TOOLS, memberBaseEnv, writeMemberPlugin } from "./drivers/claude-plugin.js";
@@ -418,6 +418,7 @@ export class BoardRuntime {
       title: t.title,
       created_by: t.created_by,
       participants: t.participants === ALL ? ALL : [...t.participants],
+      archived: t.archived,
     }));
   }
 
@@ -1030,7 +1031,12 @@ export class BoardRuntime {
     }
 
     const added = wake.filter((h) => h !== ALL && h !== HUMAN && !this.fold.participates(thread.id, h));
-    const [env] = this.#commit([
+    // A post into an archived thread opens it again first. A post of the human's (or a client's)
+    // into a thread that is open and not settled may be the answer that settles it: checked after.
+    const reopens = thread.archived;
+    const recheck = !reopens && (author === HUMAN || authorMember?.permission === "client") && !threadSettled(this.fold, thread.id);
+    const env = this.#commit([
+      ...(reopens ? [{ type: "thread_reopened", thread: thread.id } as const] : []),
       {
         type: "posted",
         thread: thread.id,
@@ -1042,9 +1048,10 @@ export class BoardRuntime {
         reply_to: params.replyTo ?? null,
         origin: author === SYSTEM ? "system" : "explicit",
       },
-    ]);
+    ]).at(-1)!;
+    if (recheck) this.#archiveIfSettled(thread.id);
     if (authorMember?.permission === "worker" && wake.length > 0) this.#wakeGuard(thread.id, author);
-    return { seq: env!.seq, thread: thread.id, woke: wake, added };
+    return { seq: env.seq, thread: thread.id, woke: wake, added };
   }
 
   /**
@@ -1122,6 +1129,9 @@ export class BoardRuntime {
     const note = retireNote(handle, by, reason, children.length, this.idleWindowMs);
     events.push({ type: "posted", thread: this.#latestThread(handle), author: SYSTEM, kind: "system", body: note, wake: [], refs: parseMentions(note), reply_to: null, origin: "system" });
     this.#commit(events);
+    // The topic threads they were in are put away once nothing in them is open.
+    const threads = [...this.fold.threads.values()].filter((t) => t.participants !== ALL && order.some((h) => t.participants.includes(h)));
+    for (const t of threads) this.#archiveIfSettled(t.id);
     const runs = order.flatMap((h) => {
       const w = this.#working.get(h);
       return w === undefined ? [] : [w];
@@ -1251,6 +1261,11 @@ export class BoardRuntime {
     const out: Handle[] = [];
     for (const m of idle) out.push(...(await this.#retire(m.handle, SYSTEM, "idle")));
     return out;
+  }
+
+  /** Archives topic thread `thread` once `threadSettled` holds: its workers are retired and nothing in it waits on the human. */
+  #archiveIfSettled(thread: number): void {
+    if (threadSettled(this.fold, thread)) this.#commit([{ type: "thread_archived", thread }]);
   }
 
   /** The first active member up `handle`'s owner chain, walking through retired ones; null when there is none, or it is a client that cannot be woken. */

@@ -155,6 +155,12 @@ export class BoardFold {
         if (thread !== undefined) this.#addParticipants(thread, event.handles, env.seq);
         break;
       }
+      case "thread_archived":
+      case "thread_reopened": {
+        const thread = this.threads.get(event.thread);
+        if (thread !== undefined) thread.archived = event.type === "thread_archived";
+        break;
+      }
       case "member_added":
         this.members.set(event.handle, {
           handle: event.handle,

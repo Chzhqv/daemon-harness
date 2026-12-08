@@ -382,8 +382,9 @@ function renderThreads(): void {
       h(
         "button",
         {
-          class: `thread-item ${t.slug === state.thread ? "active" : ""}`,
+          class: `thread-item ${t.slug === state.thread ? "active" : ""} ${t.archived === true ? "archived" : ""}`,
           dataset: { thread: t.slug },
+          ...(t.archived === true ? { title: "Archived: its workers are retired and nothing in it waits on you. A post here opens it again." } : {}),
           onclick: () => {
             state.thread = t.slug;
             resetWake();
