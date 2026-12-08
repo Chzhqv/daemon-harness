@@ -163,8 +163,12 @@ describe.runIf(enabled && process.platform === "linux")("real Claude Code: the m
     expect(b.posts().some((p) => p.author === "w1" && /shell-done/.test(p.body))).toBe(true);
 
     const calls = bashCalls(b, "w1");
-    const who = calls.find((c) => c.command.includes("who.sh"));
-    const failing = calls.find((c) => c.command.includes("exit 3"));
+    // Under Code Mode, Claude Code itself refuses a Bash call made outside the script tool, before
+    // any hook runs ("Bash is only available inside REPL"), and the model then runs the command in
+    // a script. Such a call started no job: the engine's results are those of the other calls.
+    const ran = calls.filter((c) => !/^<tool_use_error>.*only available inside REPL/s.test(c.text));
+    const who = ran.find((c) => c.command.includes("who.sh"));
+    const failing = ran.find((c) => c.command.includes("exit 3"));
     expect(who, "the call that ran who.sh").toBeDefined();
     expect(failing, "the call that exits 3").toBeDefined();
     // Exit 0 reads as a result, with the engine's first line: exit code, time, folder.
