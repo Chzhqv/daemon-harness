@@ -313,13 +313,13 @@ describe("sleep in a daemon-driver member's script (G)", () => {
   const inbox = (b: BoardRuntime): string[] => store.traceEnvelopes(b.id, "lead").flatMap((t) => (t.event.type === "inbox" ? [t.event.text] : []));
   const sleepFor = (id: string, code: string) => ({ toolCalls: [{ id, name: "js", arguments: { code } }] });
 
-  it("a post that wakes the member ends a script asleep in js with the error that a message is waiting, and the post comes next in the same run", async () => {
+  it("a human's post that wakes the member ends a script asleep in js with the error that a message is waiting, and the post comes next in the same run", async () => {
     await open();
     fake.enqueueFor("You are @lead", sleepFor("s1", "await sleep(60000); return 'slept'"), { text: "read the post" });
     const b = hub.create({ cwd: work, text: "go" });
-    b.addMember({ handle: "w1", permission: "worker", owner: "lead" });
     await until(() => b.asleep === 1, "the script's sleep");
-    b.post({ author: "w1", thread: "general", body: "REPORT: done", wake: ["lead"] });
+    // A post by an agent would not: it waits for the run to settle (I in src/board/inbox.test.ts).
+    b.post({ author: "human", thread: "main", body: "REPORT: done", wake: ["lead"] });
     await until(() => b.working === 0 && fake.requests.length === 2, "the run");
     expect(results(b)).toEqual([{ text: `error: Error: ${SLEEP_WOKEN}`, isError: true }]);
     expect(inbox(b)).toEqual([expect.stringContaining("REPORT: done")]);

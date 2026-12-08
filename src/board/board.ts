@@ -202,11 +202,19 @@ interface Working {
   since: number;
   controller: AbortController;
   settled: Promise<void>;
-  /** The last board seq this run has delivered; posts after it reach the run through its inbox. */
+  /** The last board seq this run has been given and has read: its settle moves the cursor here. */
   to: BoardSeq;
+  /**
+   * The last board seq the daemon told this run of while it worked (`#pushRange`); `to` until then.
+   * What is in (to, sent] was told and not yet read: the daemon driver's loop takes it at its next step.
+   */
+  sent: BoardSeq;
   /** A Claude Code run: what its commands get in their environment, as Claude Code's own shell had it. */
   env?: Readonly<Record<string, string>>;
 }
+
+/** What a run is told while it works: the texts it is given, and their sections and posts for `wake_sections`. */
+type MidRun = { texts: string[]; sections: WakeSection[]; posts: WakeText["posts"] };
 
 /** How long a stop's own call waits for the job's end: the grace, the wait after SIGKILL, and the drain, with room. */
 const STOP_ANSWER_MS = 10_000;
@@ -281,6 +289,8 @@ export class BoardRuntime {
     this.#offAppend = deps.store.onBoardAppend((env) => {
       if (env.board !== id) return;
       this.#apply(env);
+      // Before the listeners: a script asleep in a run then finds what it was told waiting.
+      this.#push(env);
       for (const listener of [...this.#listeners]) listener();
     });
     this.#jobBook = {
@@ -1307,7 +1317,7 @@ export class BoardRuntime {
     const trigger: WakeReason = { kind: resumed ? "resumed" : "notified", seq: first.seq, from: first.from };
 
     const controller = new AbortController();
-    const working: Working = { run, since: Date.now(), controller, settled: Promise.resolve(), to };
+    const working: Working = { run, since: Date.now(), controller, settled: Promise.resolve(), to, sent: to };
     this.#working.set(handle, working);
     try {
       this.#store.appendTrace(this.id, handle, {
@@ -1597,46 +1607,73 @@ export class BoardRuntime {
   }
 
   /**
-   * Delivers posts that arrived during a run: when one after the run's `to` is deliverable to the
-   * member, records an `inbox` trace event with every post since `to` and moves the run's `to` to the
-   * head. The cursor itself moves only when the run settles, so a crash delivers them again.
+   * What a run is told of (from, to] while it works: each job's end it is owed as a text of its
+   * own, then the end of its wait and the posts as one more. The posts are given as at the start of
+   * a run, by the same rules and under the same budget.
    */
-  #inbox(m: FoldMember, working: Working): boolean {
-    if (this.#stopping || this.#retiring.has(m.handle) || !this.#unread(m.handle, working.to)) return false;
-    const from = working.to;
-    const to = this.fold.head;
-    // Each job's end is a message of its own; the end of a wait and the posts, when there are any, are one more.
+  #midRun(m: FoldMember, from: BoardSeq, to: BoardSeq): MidRun {
     const ends = this.#jobEnds(m, from, to);
     const texts = ends.map((e) => e.text);
     const sections: WakeSection[] = ends.map((e) => ({ name: `job j${e.job}`, bytes: byteSize(e.text) }));
     const wait = this.#waitNotes(m, from, to);
     const notes: WakePart[] = wait.length > 0 ? [{ name: "wait", text: wait.join("\n") }] : [];
-    // The posts are given as at the start of a run, by the same rules and under the same budget.
     const header = `New posts arrived on ${formatBoardId(this.id)} while you were working:`;
     const said = this.#givePosts(m, from, to, notes, { some: header, none: null }, sections.reduce((n, x) => n + x.bytes, 0));
     if (said.text !== "") {
       texts.push(said.text);
       sections.push(...said.sections);
     }
-    for (const text of texts) this.#store.appendTrace(this.id, m.handle, { type: "inbox", run: working.run, from_board_seq: from, to_board_seq: to, text });
-    if (texts.length > 0) this.#store.appendTrace(this.id, m.handle, wakeSections(working.run, "inbox", sections, said.posts));
-    working.to = to;
-    // The run goes on only for something it was given to read.
-    return texts.length > 0;
+    return { texts, sections, posts: said.posts };
+  }
+
+  /** Records what a run was given mid-run, once it has it: an `inbox` row per text, and their sections. */
+  #given(handle: Handle, run: number, from: BoardSeq, to: BoardSeq, given: MidRun): void {
+    for (const text of given.texts) this.#store.appendTrace(this.id, handle, { type: "inbox", run, from_board_seq: from, to_board_seq: to, text });
+    if (given.texts.length > 0) this.#store.appendTrace(this.id, handle, wakeSections(run, "inbox", given.sections, given.posts));
   }
 
   /**
-   * True when something after `to` is waiting for `handle` that its inbox would give it: a post that
-   * wakes it, a job's end it is owed or the end of its wait. A post by a member it waits for is held
-   * in a run too: it comes with the wake that ends the wait.
+   * The daemon driver's inbox, taken by its loop between model calls: what the daemon told the run
+   * of since it last took it (`#pushRange`), recorded as `inbox` rows. The cursor itself moves only
+   * when the run settles, so a crash delivers it again.
    */
-  #unread(handle: Handle, to: BoardSeq): boolean {
-    const wait = this.fold.waits.get(handle);
-    for (let i = this.#since(to); i < this.#log.length; i++) {
-      const d = deliverable(handle, this.#log[i]!, this.fold);
-      if (d !== null && !heldBy(wait, d, this.fold)) return true;
+  #inbox(m: FoldMember, working: Working): boolean {
+    if (this.#stopping || this.#retiring.has(m.handle) || working.sent <= working.to) return false;
+    const from = working.to;
+    const to = working.sent;
+    const given = this.#midRun(m, from, to);
+    this.#given(m.handle, working.run, from, to, given);
+    working.to = to;
+    // The run goes on only for something it was given to read.
+    return given.texts.length > 0;
+  }
+
+  /**
+   * The daemon's rule for a member at work, for both drivers: an event that is for it at once (a
+   * post that wakes it by a human, the system or a client, the end of a job it is owed, the end of
+   * its wait) tells the run of the log since what it was last told, up to that event. A post by
+   * an agent tells it nothing: it waits for the settle, and then for the delay of agent posts.
+   */
+  #push(env: BoardEnvelope): void {
+    if (this.#stopping) return;
+    for (const [handle, working] of this.#working) {
+      const d = deliverable(handle, env, this.fold);
+      if (d !== null && immediate(d, this.fold)) this.#pushRange(handle, working, env.seq);
     }
-    return false;
+  }
+
+  /**
+   * Tells a working member of (from, upto], `from` being the last seq it was told of or given. The
+   * daemon driver's loop takes it at its next step (`#inbox`). A Claude Code run takes no input
+   * while it works: what is for it waits for its next run.
+   */
+  #pushRange(handle: Handle, working: Working, upto: BoardSeq): void {
+    if (this.#stopping || this.#retiring.has(handle)) return;
+    const from = Math.max(working.sent, working.to);
+    if (upto <= from) return;
+    const m = this.fold.members.get(handle);
+    if (m === undefined || m.driver === "claude") return;
+    working.sent = upto;
   }
 
   /**
@@ -1647,7 +1684,7 @@ export class BoardRuntime {
     return {
       waiting: () => {
         const w = this.#working.get(handle);
-        return w !== undefined && !this.#stopping && this.#unread(handle, w.to);
+        return w !== undefined && !this.#stopping && !this.#retiring.has(handle) && w.sent > w.to;
       },
       onChange: (listener) => {
         this.#listeners.add(listener);
