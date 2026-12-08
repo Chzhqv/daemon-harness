@@ -13,8 +13,13 @@ type LineResult = { frame: string | null; error: FrameError | null };
 export class LineDecoder {
   readonly #max: number;
   readonly #decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-  /** Bytes of the line being read; never more than max + 1 (one slack byte for a CR). */
-  #pending: Buffer = Buffer.alloc(0);
+  /**
+   * The line being read, as the pieces it arrived in: together never more than max + 1 bytes (one
+   * slack byte for a CR). They are joined once, when the line ends. Joining at every chunk copied
+   * the whole line each time: 8 GiB for one 16 MiB frame that arrives in 16 KiB chunks.
+   */
+  #parts: Buffer[] = [];
+  #held = 0;
   #error: FrameError | null = null;
 
   constructor(maxFrame: number = MAX_FRAME) {
@@ -55,7 +60,7 @@ export class LineDecoder {
     if (this.#error !== null) {
       return { frames: [], error: this.#error };
     }
-    if (this.#pending.length === 0) {
+    if (this.#held === 0) {
       return { frames: [], error: null };
     }
     const line = this.#takeLine();
@@ -65,18 +70,30 @@ export class LineDecoder {
     return { frames: line.frame === null ? [] : [line.frame], error: null };
   }
 
+  /** The bytes held for the line being read: never more than the limit plus one. */
+  get buffered(): number {
+    return this.#held;
+  }
+
+  /** Adds to the line being read. The limit is checked first, so nothing over it is ever held. */
   #append(bytes: Buffer): FrameError | null {
-    if (this.#pending.length + bytes.length > this.#max + 1) {
+    if (this.#held + bytes.length > this.#max + 1) {
       return new FrameError(`frame exceeds ${this.#max} bytes`);
     }
-    this.#pending = Buffer.concat([this.#pending, bytes]);
+    if (bytes.length > 0) {
+      // A copy: the caller may reuse its chunk, and a slice would keep the whole chunk alive.
+      this.#parts.push(Buffer.from(bytes));
+      this.#held += bytes.length;
+    }
     return null;
   }
 
   /** Turns the pending bytes into a frame, clearing them; frame is null for an empty line. */
   #takeLine(): LineResult {
-    let bytes = this.#pending;
-    this.#pending = Buffer.alloc(0);
+    const only = this.#parts.length === 1 ? this.#parts[0] : undefined;
+    let bytes = only ?? Buffer.concat(this.#parts, this.#held);
+    this.#parts = [];
+    this.#held = 0;
     if (bytes.length > 0 && bytes[bytes.length - 1] === CR) {
       bytes = bytes.subarray(0, -1);
     }
@@ -95,7 +112,8 @@ export class LineDecoder {
 
   #die(frames: string[], error: FrameError): { frames: string[]; error: FrameError } {
     this.#error = error;
-    this.#pending = Buffer.alloc(0);
+    this.#parts = [];
+    this.#held = 0;
     return { frames, error };
   }
 }
