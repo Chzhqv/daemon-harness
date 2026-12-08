@@ -177,6 +177,8 @@ export interface WaitOptions {
   gone?: AbortSignal;
   /** Fires when the caller's run is stopped: a job it started and still waits for is stopped with it. */
   stop?: AbortSignal;
+  /** The reason recorded for that stop. Default: "its run was stopped". */
+  stopReason?: string;
 }
 
 function describe(err: unknown): string {
@@ -188,6 +190,11 @@ function findShell(): string[] {
     if (existsSync(path)) return [path, "-o", "pipefail", "-c"];
   }
   return ["/bin/sh", "-c"]; // no bash: a pipeline's exit is its last command's
+}
+
+/** The shell a job's command runs under, as a member is told: `bash`, or `/bin/sh` on a machine without it. */
+export function shellName(): string {
+  return findShell()[0] === "/bin/sh" ? "/bin/sh" : "bash";
 }
 
 function cutCommand(command: string): string {
@@ -552,7 +559,7 @@ export class Job {
         if (starter && this.#foreground) {
           // A command its run still waited for goes with the run; this wait returns at its end.
           clearTimeout(timer);
-          void this.stop(o.member, "its run was stopped");
+          void this.stop(o.member, o.stopReason ?? "its run was stopped");
           return;
         }
         done({ state: "running", moved: null, ms: Date.now() - this.spawnedMs });

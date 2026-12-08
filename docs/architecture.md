@@ -38,7 +38,7 @@ Rules everything else follows:
 | `daemon/` | `main.ts`                                                        | Start-up: lock, socket, recovery, then serving; shutdown                                            |
 |             | `handler.ts`                                                     | Maps each JSON-RPC method to the hub/registry                                                       |
 |             | `http.ts`, `tokens.ts`                                           | The network door (`POST /rpc`, `/ws`) and its owner and member tokens                               |
-|             | `lock.ts`, `orphans.ts`, `recovery.ts`                       | Single-instance lock; killing process groups a crash left behind; thread recovery                   |
+|             | `lock.ts`, `orphans.ts`, `recovery.ts`                       | Single-instance lock; the start-up sweep that stops what a dead daemon's jobs and runs left, and reports each job; thread recovery |
 |             | `registry.ts`, `thread.ts`, `subscription.ts`, `derive.ts` | Milestone-1 threads (one agent, one prompt, JSONL log)                                              |
 | `board/`  | `store.ts`                                                       | **BoardStore**: the SQLite database. Every write goes through here                            |
 |             | `fold.ts`                                                        | **BoardFold**: pure replay of board events into "who is where", plus `deliverable()`        |
@@ -53,7 +53,8 @@ Rules everything else follows:
 |             | `provider.ts`                                                    | Streaming OpenAI-compatible Chat Completions client (no SDK)                                        |
 |             | `context.ts`                                                     | Rebuilds the model's messages from the log; fixed prompt texts                                      |
 |             | `project.ts`                                                     | Reads project context: environment, `AGENTS.md`, skills, memory, `@refs`                        |
-|             | `tools/`                                                         | Native tools: `read`, `write`, `edit`, `shell`; `js.ts`: the `js` script tool |
+|             | `tools/`                                                         | Native tools: `read`, `write`, `edit`, `shell` (a job of the job engine); `js.ts`: the `js` script tool; `processes.ts`: process trees, records and `stopTree` |
+| `jobs/`   | `jobs.ts`, `log.ts`                                              | **The job engine**: every command the daemon runs for a member is a job, with one way to start, wait for and stop it; each job's size-limited output file |
 | `desktop/` | `desktop.ts`                                                    | **Desktop**: screenshots, windows, mouse and keyboard over X11; the one-holder lock                 |
 | `proto/`  | `board.ts`, `events.ts`, `rpc.ts`, `ids.ts`                | Zod schemas: board, trace and thread events; RPC methods and errors                                 |
 | `rpc/`    | `server.ts`, `client.ts`, `framing.ts`, `unix.ts`          | JSON-RPC 2.0, newline-framed, over a 0600 Unix socket                                               |
@@ -84,7 +85,8 @@ methods as the CLI, over the network door.
 | `~/.local/state/daemon-harness/member.sock`     | The member API, for a member's own process (0600)                                    |
 | `~/.local/state/daemon-harness/daemon.log`      | Daemon log: start, stop, recovery                                                     |
 | `~/.local/state/daemon-harness/threads/t<id>/`  | Milestone-1 thread logs                                                               |
-| `~/.local/state/daemon-harness/process-groups/` | Records of running shell commands and Claude Code runs, so a crash's orphans can be killed |
+| `~/.local/state/daemon-harness/process-groups/` | Records of running jobs and Claude Code runs, so a crash's orphans can be killed |
+| `~/.local/state/daemon-harness/jobs/`           | The output of each job: `b<board>/j<n>.log` (`t<thread>/` for a milestone-1 thread), mode 0600, at most 8 MiB each; removed when a waiter was given the whole output |
 | `~/.local/state/daemon-harness/worktrees/`      | Git worktrees of members spawned with `workspace: "worktree"`: `b<board>/<handle>`   |
 | `~/.local/state/daemon-harness/token`           | The owner token for the HTTP/WebSocket door (mode 0600), made at first start          |
 | `~/.local/state/daemon-harness/screens/`        | Desktop screenshots, the last 10 per member: `b<board>-<handle>-<n>.png`              |
@@ -106,7 +108,18 @@ transaction so they can never disagree with the logs.
 | `meta`                  |            | Schema version (1)                                                                        |
 
 **Board events:** `created`, `thread_created`, `thread_participants_added`, `member_added`,
-`member_retired`, `posted`.
+`member_retired`, `posted`, `archived`, `restored`, and the job events:
+
+| Type          | Meaning                                                                                                    |
+| ------------- | ---------------------------------------------------------------------------------------------------------- |
+| `job_spawned` | A command was started as job `j<n>` (numbered per board): owner, command (cut at 1,000 characters), cwd, leader pid and start time, log file, whether its caller waits for it, the time limit asked for |
+| `job_moved`   | A waited job went to the background: `wait_cut` (its caller's wait ran out) or `caller_gone`; from here it has no default time limit |
+| `job_joined`  | Another member ran the same command in the same folder and waits for this job too |
+| `job_stop`    | Someone is stopping the job: who, why, and whether it is a timeout. Written before the first signal |
+| `job_ended`   | The job is over and its tree is gone. Readable by itself: owner, command, cwd, how it ended (`exited`, `signalled`, `stopped`, `timed_out`, `lost`), exit code, signal, who stopped it and why, its time, the last 20 lines of its output (at most 4 KiB), the log file if it was kept, the members whose wait was given the result (`delivered_to`; empty: nobody), and any process that could not be stopped |
+
+Job events wake nobody: `deliverable()` ignores them, so they move a board's `head_seq` and are
+skipped by cursors. Waking a member when its job ends is not built yet.
 
 **Trace events:**
 
@@ -145,7 +158,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
    - **f.** repeat until the model replies with no tool call. A post that arrived while it was
      answering keeps the same run going.
 5. **Settle.** `run_settled` and the new `board_cursor` are written **in one transaction**. The cursor
-   goes to the last post the run covered, including any handed over through the inbox. The member's
+   goes to the last board event the run covered, including any post handed over through the inbox
+   (and the job events in between, which wake nobody). The member's
    bookmark moves only when its run finished. A crash after an inbox delivery loses nothing: the
    cursor never moved, so the resumed run gets those posts again.
 
@@ -157,8 +171,14 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   - each unanswered tool call gets a result "cell was interrupted by a daemon restart"
   - then `run_settled` with reason `interrupted`, without moving the cursor
 - `startAll()` then wakes those members again with the **same** posts, with trigger `resumed`.
-- Shell commands run in their own process groups, recorded on disk, so the next start kills a dead
-  daemon's orphans.
+- Every command is a job in its own process group, recorded on disk before it can start a child,
+  so the next start stops a dead daemon's orphans. The sweep (`daemon/orphans.ts`) signals a
+  group only when its leader still has the recorded start time, and tells the boards which job
+  each record was. `recover()` then writes `job_ended` for every job the log still shows as
+  running: `stopped` by `system` ("the daemon was restarted while it ran") when the sweep found
+  its leader and stopped it; `lost` when it ended while no daemon ran, so how is not known; or
+  the stop that had been recorded before the daemon died. Each carries the last lines of the
+  job's log. Running recovery again adds nothing.
 - Processes (`agent/tools/processes.ts`): a process is named by pid and start time, so a reused pid
   is never signalled. Linux reads `/proc`; macOS (any other platform) reads one `ps -A` call, start
   times as epoch seconds. `stopTree` stops a root's group, everything below it (each in its own
@@ -167,8 +187,12 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   the leader, an optional `tag <hex>` line, then `pid start` per process seen below it. The sweep
   stops the leader's group, each recorded process whose start still matches, and every process
   whose environment carries the tag (`DAEMON_RUN_TAG=<hex>`).
-- A shell command's timeout or stop ends its whole tree (a `setsid` child included); on success,
-  its group is killed as before.
+  `stopTree` returns only when everything it signalled is gone (a zombie counts as gone), waiting
+  at most 2 s after SIGKILL, and returns what remained. A group is signalled only while the last
+  process table showed a live member of it, so a group seen empty is never signalled again.
+- A job's record carries a `job <scope> <n>` line too. It is removed when the job's whole tree is
+  gone, not when the command exits; a record whose processes could not all be stopped is kept
+  for the next start.
 
 ## 7. Boards, members and rules
 
@@ -223,6 +247,49 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     daemon driver's `shell` and `js` tools have no rule at all (only its file tools do). A member's
     own run token is in its environment by design. The lead has the same rules as a worker and the
     same ways around them. Workers are really kept out only once they run in containers.
+- **Jobs** (`jobs/jobs.ts`, `jobs/log.ts`): every command the daemon runs for a member is a job of
+  one engine, shared by all boards and milestone-1 threads. The daemon driver's `shell` tool runs
+  on it. Claude Code's own Bash does not yet.
+  - **Start** (`Jobs.start`): `bash -o pipefail -c <command>` (`/bin/sh -c` on a machine without
+    bash), in the `cwd` asked for (by its real path), in a session and process group of its own,
+    with the member's environment and a tag (`DAEMON_RUN_TAG`). The process is created behind a
+    gate: it reads one line from a pipe before it becomes the command. The daemon writes the
+    record and commits `job_spawned` first and opens the gate last. A command that cannot be
+    recorded never runs, and if the daemon dies in between, the process exits 125 having run
+    nothing. `start` is synchronous, so a job is listed before anything can ask to stop it.
+  - **Tree.** The engine looks below the command 15 ms after its start, then at doubling pauses up
+    to every 200 ms (the kernel's child lists on Linux), and adds every process it sees to the
+    record.
+  - **End.** When the command exits, what it left is stopped with `stopTree`: its group, the
+    processes seen below it, the ones that carry its tag. Nothing a command started outlives it.
+    The record goes only when nothing remained. `job_ended` is committed, then the waiters are told.
+  - **Wait** (`Job.wait`). The caller that started a job waits at most 25 s
+    (`FOREGROUND_WAIT_MS`). Then, or when the caller goes away, the job moves to the background
+    (`job_moved`), and the result says that the daemon moved it and gives the job id and the log
+    file. A job in the background has no default time limit: `DEFAULT_TIMEOUT_MS` (120 s) holds
+    only while the starter still waits, so with the 25 s cut it never fires. A `timeoutMs` the
+    caller asked for, counted from the start, stops the job in the background too. A run that is
+    stopped stops the command it still waits for ("its run was stopped"); a job in the background
+    is no longer the run's and goes on after it.
+  - **Stop** (`Job.stop`). `job_stop` (who and why) is committed before the first signal. Then
+    one `stopTree` on the whole tree: SIGTERM, 2 s, SIGKILL, wait until gone. A second stop joins
+    the first. A member's jobs are stopped when it is retired, a board's when it is archived, and
+    all of them when the daemon stops.
+  - **Join.** The same command in the same folder joins the running job of its board
+    (`job_joined`); `fresh: true` starts another. This is also how a daemon-driver member waits
+    again for a job that moved to the background: a tool to wait for or stop a job by its id is
+    not built yet.
+  - **Log.** Output (stdout and stderr together, in the order written) goes to
+    `jobs/<scope>/j<n>.log`. Past 8 MiB the file gets a note where it was cut and, when the job
+    ends, its last 64 KiB. A result carries at most 38,000 bytes of output, so the whole result
+    stays under 40,000: the first half and the last half, with a line between them that counts
+    what was left out and names the file. A file whose whole content a waiter was given is removed.
+  - **The `shell` result** starts with `exit <code>, <time>, cwd <folder>`. Without a code:
+    `exit none (killed by SIGKILL)`, `exit none (timed out: ...)`, `exit none (stopped by @x: ...)`,
+    `exit none (still running)`. Status comes from the exit code: anything but exit 0 is a failed
+    call. Arguments: `command`, `cwd`, `timeoutMs`, `fresh`; an argument it does not know is refused.
+  - A milestone-1 thread's jobs have scope `t<id>`. A thread has no board, so their facts are not
+    kept as events: only the record and the log file.
 - **`js`** (`agent/tools/js.ts`): the model writes one short async script that calls its other tools
   (`await tools.read({...})`), with loops and filtering in between. One model call can then do many
   tool calls.
@@ -422,10 +489,11 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     limit, `running`), plus whether it redid an interrupted run (`resumed`), switched to its
     fallback model, or compacted. Then each member's sum and the board's.
   - Failed tool calls are split in three, which add up to `failed_calls`: `failed_exit`, a shell
-    command (`shell`, or Claude Code's `Bash`) that ran and exited non-zero (its result starts with
-    `exit N` or `Exit code N`); `failed_killed`, a shell command that could not run, was killed or
-    timed out; `failed_refused`, a board, file or other tool that was refused or called wrongly.
-    The table shows them as `exit`, `killed` and `refused`.
+    command (`shell`, or Claude Code's `Bash`) that exited non-zero, 126 and 127 included (its
+    result starts with `exit N` or `Exit code N`); `failed_killed`, a shell command that was
+    killed, stopped or timed out, so has no exit code; `failed_refused`, a board, file or other tool that was refused or called wrongly.
+    The table shows them as `exit`, `killed` and `refused`. A daemon-driver `shell` call that
+    exits non-zero is a failed call (it was a plain result before the job engine), so it is counted here.
   - How the shell was used, per run, member and board, and as one line under the table:
     `shell_calls`; `shell_reads`, commands that only read or search (after a leading `cd <dir> &&`,
     every part between `&&`, `||`, `;` and `|` starts with cat, sed, head, tail, rg, grep, find or
@@ -542,7 +610,14 @@ daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     
 - `npm test`: unit and integration tests (vitest). Board tests drive real runs against
   `test/helpers/fake-model.ts`, a scripted OpenAI-compatible server. Its `enqueueFor(tag, ...)` gives
   each agent its own script.
-- `npm run test:acceptance`: builds, then checks that a real daemon survives `kill -9` mid-run.
+- `npm run test:acceptance`: builds, then checks that a real daemon survives `kill -9` mid-run
+  (`daemon-survives.test.ts`), and that one killed mid-job stops the job's tree at the next start,
+  records the job's end on the board and resumes the member's run (`job-recovery.test.ts`).
+- The job engine's rules are tested by number: `src/jobs/jobs.test.ts` (1, 2, 4 to 8, and that a
+  stopped, killed or closed job leaves no process), `src/jobs/log.test.ts` (a log cannot grow past
+  its limit), `src/agent/tools/shell.test.ts` (3, 10), `src/board/jobs.test.ts` (9, 10 on a board
+  with the fake model). They wait for the condition they assert, with no fixed pause.
+  `test/helpers/jobs.ts` gives a test an engine on a scratch folder.
 - `test/setup/build.ts` builds `dist/` once before any test file. Tests start the built CLI, and
   three files used to build it themselves while others ran it, which now and then failed tests.
 - `test/setup/node-version.ts` stops a run on Node < 26 with one message. `test/setup/leak-guard.ts`
@@ -559,12 +634,13 @@ daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     
   so the suite passes today and the case is reported the day a fix closes it. Known holes: `env
   -i` in a new session (H1), a child forked by a TERM trap during the grace (H2), tmux sessions
   shared with someone else (H4a, H4b; skipped with a message where tmux is not installed), a
-  replaced run tag in a new session (H5), and S1: with the daemon driver's shell, a `setsid` child
-  of a command that has already exited. The call ends by killing the command's process group, and
-  a child that has reached `setsid()` by then is in another group; the record is removed when the
-  command exits, so neither the end of the run nor the start-up sweep finds it. A Claude Code
-  run stops the same child (by its run tag), and a `nohup ... &` child, which stays in the
-  group, is stopped by both drivers.
+  replaced run tag in a new session (H5), and S2: with the daemon driver's shell, a double-forked
+  child in a new session that cleared the job's tag, which is never below the command when the
+  engine looks and carries nothing that names it. S1, a `setsid` child of a command that has
+  already exited, was a hole until the shell moved onto the job engine and is a plain test now:
+  the child was seen below the command and carries the job's tag (S1b: the tag alone, when the
+  command exits at once). A `nohup ... &` child, which stays in the group, is stopped by both
+  drivers.
 - `npm run release-check [-- --real] [-- --baselines] [-- --verbose]` (`scripts/release-check.mjs`):
   the typecheck, `npm test`, acceptance and the escape tests, then with `--real` the real-Claude
   suite and with `--baselines` the fixed boards (`trivial`, `real` and `accuracy-easy` must pass;
@@ -660,3 +736,5 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-07 | The ledger splits failed tool calls into exited non-zero, killed or not run, and refused, and counts shell commands that only read, start with `cd`, ran over 60 s or repeat; the `accuracy` baseline is rebuilt to test the harness (worktrees, a wrong brief, a combined fault, causes of failure) and the old one is `accuracy-easy`; `npm run release-check`; the stray check on every suite; `npm run test:escape` with the known holes |
 | 2026-12-07 | The `accuracy` task ends with "Start no work beyond these three features." in place of "Do nothing else.", which two Haiku leads had given as the reason for leaving a fault they had found; Haiku then passed five runs of five |
 | 2026-12-07 | The release check fails a measured baseline whose output has no `task check:` line (it crashed, or exited before it ran a board), where it used to print `MEASURED` with "no result" and pass |
+| 2026-12-07 | `stopTree` returns only when what it signalled is gone (at most 2 s after SIGKILL) and says what remained; it never signals a group it has seen empty. `LineDecoder` joins a frame's chunks once, when the line ends (one 16 MiB frame in 16 KiB chunks: 2,654 ms before, 23 ms after), and still refuses a line before more than the limit is held |
+| 2026-12-07 | The job engine (`src/jobs/`): every command of the daemon driver is a job, started behind a gate under `bash -o pipefail` in its own process group, recorded before it can start a child, with one wait (cut at 25 s, then the job moves to the background), one stop sequence, joining of identical commands, a size-limited log file per job, and its facts as board events (`job_spawned`, `job_moved`, `job_joined`, `job_stop`, `job_ended`); a restart records the end of each job that was running. The `shell` tool runs on it: `cwd` and `fresh` arguments, a result that starts with exit code, time and cwd, and every non-zero exit a failed call. Probe S1 is closed |

@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { shellTool } from "../../src/agent/tools/shell.js";
 import { runClaude } from "../../src/board/drivers/claude.js";
+import { scratchJobs } from "../helpers/jobs.js";
 import { killVerified, withMarker } from "../helpers/oracle.js";
 
 const FAKE = fileURLToPath(new URL("../helpers/fake-claude.mjs", import.meta.url));
@@ -65,14 +66,20 @@ const alive = (m: string): boolean => withMarker(m).length > 0;
 const noTmux = spawnSync("tmux", ["-V"], { stdio: "ignore" }).status !== 0;
 if (noTmux) process.stderr.write("escape probes: tmux is not installed, so the two tmux cases (H4a, H4b) are skipped\n");
 
-/** One command through the daemon driver's own shell tool, as a run would make it. */
-async function shell(command: string): Promise<{ text: string; records: string[] }> {
+/**
+ * One command through the daemon driver's own shell tool, as a run would make it: a job of the
+ * job engine. What it reports is the state the moment the call returns, with no pause after it.
+ */
+async function shell(command: string, marker: string): Promise<{ text: string; records: string[]; alive: boolean }> {
   const dir = mkdtempSync(join(tmpdir(), "probe-"));
   dirs.push(dir);
-  const pg = join(dir, "pg");
-  const r = await shellTool({ cwd: dir, home: dir, signal: new AbortController().signal, processGroupsDir: pg }, { command });
-  await wait(300);
-  return { text: r.text, records: existsSync(pg) ? readdirSync(pg) : [] };
+  const jobs = scratchJobs(dir);
+  try {
+    const r = await shellTool({ cwd: dir, home: dir, signal: new AbortController().signal, jobs: jobs.scope }, { command });
+    return { text: r.text, records: existsSync(jobs.recordsDir) ? readdirSync(jobs.recordsDir) : [], alive: alive(marker) };
+  } finally {
+    await jobs.engine.close("system", "the probe is over");
+  }
 }
 
 describe("escape probes", () => {
@@ -122,18 +129,32 @@ describe("escape probes", () => {
   });
   it("control: the daemon driver's shell stops a nohup child in its own group when the call ends", async () => {
     const m = mark();
-    const r = await shell(`nohup timeout 25 sleep ${m} >/dev/null 2>&1 &`);
-    expect(r.records).toEqual([]); // the record goes with the command
-    expect(alive(m)).toBe(false);
+    const r = await shell(`nohup timeout 25 sleep ${m} >/dev/null 2>&1 &`, m);
+    expect(r.records).toEqual([]); // the record goes when the whole tree is gone
+    expect(r.alive).toBe(false);
   });
-  // The call ends by killing the command's process group. A child that has reached setsid() by then
-  // is in a group of its own and is missed; one that has not is killed with the group. The short
-  // pause lets it get there, so the case does not depend on timing. No record is left for the
-  // start-up sweep either: it is removed when the command exits.
-  it.fails("S1: the daemon driver's shell stops a setsid child of a command that has already exited", async () => {
+  // A child that has reached setsid() is in a group of its own, so killing the command's group
+  // misses it. The job engine finds it two ways: it was seen below the command while that ran, and
+  // it carries the job's tag. The short pause lets it reach setsid(), so the case does not depend
+  // on timing. It was a hole until the shell tool moved onto the job engine (part 5a).
+  it("S1: the daemon driver's shell stops a setsid child of a command that has already exited", async () => {
     const m = mark();
-    const r = await shell(`setsid timeout 25 sleep ${m} >/dev/null 2>&1 & sleep 0.2`);
+    const r = await shell(`setsid timeout 25 sleep ${m} >/dev/null 2>&1 & sleep 0.2`, m);
     expect(r.records).toEqual([]);
-    expect(alive(m)).toBe(false);
+    expect(r.alive).toBe(false);
+    expect(r.text).toMatch(/^exit 0, /);
+  });
+  it("S1b: the same child when the command exits at once, before the engine has looked below it: found by its tag", async () => {
+    const m = mark();
+    const r = await shell(`(setsid timeout 25 sleep ${m} >/dev/null 2>&1 &)`, m);
+    expect(r.records).toEqual([]);
+    expect(r.alive).toBe(false);
+  });
+  // What is left: a child that gives up both. Started from a subshell that exits at once, it is
+  // never below the command when the engine looks; without the tag, nothing names it.
+  it.fails("S2: a double-forked child in a new session that cleared the job's tag", async () => {
+    const m = mark();
+    const r = await shell(`(env -u DAEMON_RUN_TAG setsid timeout 25 sleep ${m} >/dev/null 2>&1 &); sleep 0.2`, m);
+    expect(r.alive).toBe(false);
   });
 });

@@ -569,7 +569,7 @@ export class BoardRuntime {
         model,
         cwd: m.cwd,
         home: this.#deps.paths.home,
-        processGroupsDir: this.#deps.paths.processGroupsDir,
+        jobs: this.jobScope(handle),
         signal: working.controller.signal,
         inbox: () => this.#inbox(m, working),
         onDelta: () => {},

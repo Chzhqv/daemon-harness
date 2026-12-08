@@ -10,6 +10,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { release } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { shellName } from "../jobs/jobs.js";
 
 /** A file read into context is cut at this many bytes, so one large file cannot fill the window. */
 export const FILE_CAP_BYTES = 20_000;
@@ -70,7 +71,7 @@ export function environmentText(place: ProjectPlace, now = new Date()): string {
     `- project root: ${place.projectRoot}`,
     `- git branch: ${branch ?? "(not a git repository)"}`,
     `- platform: ${process.platform} ${release()}`,
-    `- shell: /bin/sh`,
+    `- shell: ${shellName()}`,
     `- today: ${now.toISOString().slice(0, 10)}`,
   ].join("\n");
 }

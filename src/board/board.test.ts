@@ -182,7 +182,9 @@ describe("recovery", () => {
     // shell call has no result and the run never settled.
     const oldHub = hub;
     hub = openHub();
-    expect(hub.loadAll()).toEqual({ boards: 1, interrupted: 1, jobs: 0 });
+    // The open run is closed, and so is the job of its shell call: no daemon is left to watch it.
+    expect(hub.loadAll()).toEqual({ boards: 1, interrupted: 1, jobs: 1 });
+    expect(store.boardEnvelopes(b.id).map((e) => e.event).find((e) => e.type === "job_ended")).toMatchObject({ job: 1, owner: "lead", command: "sleep 60", ended: "lost", ms: null });
     const trace = store.traceEnvelopes(b.id, "lead").map((t) => t.event);
     expect(trace.map((e) => e.type)).toEqual(["run_started", "context", "context", "assistant_message", "tool_result", "run_settled"]);
     expect(trace[1]).toMatchObject({ kind: "environment" });

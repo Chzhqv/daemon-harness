@@ -21,6 +21,7 @@ import { acquireDaemonLock, type DaemonLock } from "./lock.js";
 import { sweepOrphans, type SweptJob } from "./orphans.js";
 import { ThreadRegistry } from "./registry.js";
 import { BoardHub } from "../board/hub.js";
+import { Jobs } from "../jobs/jobs.js";
 import { BoardStore } from "../board/store.js";
 
 export interface RunDaemonOptions {
@@ -98,6 +99,7 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
   let listener: UnixServer | null = null;
   let lock: DaemonLock | null = null;
   let registry: ThreadRegistry | null = null;
+  let jobs: Jobs | null = null;
   let boardStore: BoardStore | null = null;
   let hub: BoardHub | null = null;
   let door: HttpDoor | null = null;
@@ -162,6 +164,8 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
           }, INTERRUPT_CAP_MS);
           Promise.resolve()
             .then(() => Promise.all([activeRegistry.interruptAll(), hub?.interruptAll()]))
+            // Whatever is left, and nothing new from here on.
+            .then(() => jobs?.close())
             .catch((err: unknown) => log(`interrupting runs failed: ${describe(err)}`))
             .finally(() => {
               clearTimeout(timer);
@@ -269,7 +273,10 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
     log(`daemon starting: pid ${process.pid}, build ${buildString()}`);
 
     // 4. orphans
-    const threads = new ThreadRegistry({ paths, logMessage: log });
+    // One job engine for the daemon: every command of a board member or a thread is one of its jobs.
+    const engine = new Jobs({ logsDir: paths.jobsDir, recordsDir: paths.processGroupsDir, log });
+    jobs = engine;
+    const threads = new ThreadRegistry({ paths, logMessage: log, jobs: engine });
     registry = threads;
     // What the sweep finds of each job a dead daemon left; the boards record those jobs' ends.
     const swept: SweptJob[] = [];
@@ -288,7 +295,7 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
       }
       // Boards: a store that cannot open is a startup error, so it never runs half-loaded.
       boardStore = BoardStore.open(paths.db);
-      hub = new BoardHub({ store: boardStore, paths, logMessage: log });
+      hub = new BoardHub({ store: boardStore, paths, logMessage: log, jobs: engine });
       const loaded = hub.loadAll(swept);
       log(`loaded ${loaded.boards} board(s), closed ${loaded.interrupted} interrupted run(s), recorded the end of ${loaded.jobs} job(s)`);
     }

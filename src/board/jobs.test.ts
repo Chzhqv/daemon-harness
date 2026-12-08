@@ -7,9 +7,11 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { startFakeModel, type FakeModel } from "../../test/helpers/fake-model.js";
 import { processStartTime, recordText } from "../agent/tools/processes.js";
 import type { ResolvedModel } from "../config.js";
 import { sweepOrphans, type SweptJob } from "../daemon/orphans.js";
+import { Jobs } from "../jobs/jobs.js";
 import { statePaths, type StatePaths } from "../paths.js";
 import { BoardEventSchema, type BoardEvent } from "../proto/board.js";
 import type { BoardRuntime } from "./board.js";
@@ -219,13 +221,124 @@ describe("jobs on a board", () => {
     expect(alive(leads.pid)).toBe(false);
     expect(events(store, b.id).find((e) => e.type === "job_ended" && e.job === leads.id)).toMatchObject({ ended: "stopped", stopped_by: "human", reason: "the board was archived" });
 
-    // The daemon stopping: every board's jobs, and no new one afterwards.
+    // The daemon stopping: every board's jobs; once the engine is closed it starts nothing.
     const other = hub.create({ cwd: work, lead: false });
     const last = background(other, "w9", "sleep 303");
     await hub.interruptAll();
     expect(alive(last.pid)).toBe(false);
     expect(events(store, other.id).find((e) => e.type === "job_ended")).toMatchObject({ ended: "stopped", stopped_by: "system", reason: "the daemon is stopping" });
+    await hub.jobs.close();
     expect(() => background(other, "w9", "true")).toThrow(/the daemon is stopping/);
     expect(readdirSync(paths.processGroupsDir)).toEqual([]);
+  });
+});
+
+describe("a member's shell tool on a board", () => {
+  let fake: FakeModel;
+
+  beforeEach(async () => {
+    fake = await startFakeModel();
+  });
+
+  afterEach(async () => {
+    for (const hub of hubs) await hub.interruptAll();
+    await fake.close();
+  });
+
+  /** A hub whose members call the fake model, on an engine that cuts a wait after `foregroundWaitMs`. */
+  function fakeHub(foregroundWaitMs?: number): { hub: BoardHub; store: BoardStore } {
+    const store = BoardStore.open(paths.db);
+    const jobs = new Jobs({ logsDir: paths.jobsDir, recordsDir: paths.processGroupsDir, graceMs: 300, ...(foregroundWaitMs !== undefined ? { foregroundWaitMs } : {}) });
+    const hub = new BoardHub({ store, paths, jobs, logMessage: (m) => logs.push(m), resolveModel: () => ({ ...model, provider: { id: "fake", url: fake.url } }) });
+    stores.push(store);
+    hubs.push(hub);
+    return { hub, store };
+  }
+
+  const call = (id: string, args: unknown): { id: string; name: string; arguments: unknown } => ({ id, name: "shell", arguments: args });
+  const results = (store: BoardStore, board: number, handle: string): { call_id: string; text: string; is_error: boolean }[] =>
+    store
+      .traceEnvelopes(board, handle)
+      .map((t) => t.event)
+      .flatMap((e) => (e.type === "tool_result" ? [{ call_id: e.call_id, text: e.content.map((c) => (c.type === "text" ? c.text : "")).join(""), is_error: e.is_error }] : []));
+  const settled = (store: BoardStore, board: number, handle: string): boolean => store.traceEnvelopes(board, handle).some((t) => t.event.type === "run_settled");
+
+  it("10. the daemon driver's shell tool runs on the engine: each call of a member is a job on its board, and its result is the job's", async () => {
+    const { hub, store } = fakeHub();
+    mkdirSync(join(work, "sub"));
+    fake.enqueueFor(
+      "You are @lead",
+      { toolCalls: [call("ok", { command: "echo from the member; pwd", cwd: "sub" }), call("bad", { command: "echo broken >&2; exit 2" })] },
+      { text: "done" },
+    );
+    const b = hub.create({ cwd: work, text: "run two commands" });
+    await until(() => settled(store, b.id, "lead") && b.working === 0, "the run to settle");
+
+    // What the model was given: exit code, time and folder first; a non-zero exit is a failed call.
+    const [ok, bad] = results(store, b.id, "lead");
+    expect(ok?.text).toMatch(new RegExp(`^exit 0, \\d+\\.\\ds, cwd ${join(work, "sub")}\nfrom the member\n${join(work, "sub")}\n$`));
+    expect(ok?.is_error).toBe(false);
+    expect(bad?.text).toMatch(new RegExp(`^exit 2, \\d+\\.\\ds, cwd ${work}\nbroken\n$`));
+    expect(bad?.is_error).toBe(true);
+
+    // The same two commands as jobs on the board, each with its start and its end.
+    const all = jobEvents(store, b.id);
+    expect(all.map((e) => `${e.type} ${String(e["job"])}`)).toEqual(["job_spawned 1", "job_ended 1", "job_spawned 2", "job_ended 2"]);
+    expect(all[0]).toMatchObject({ owner: "lead", command: "echo from the member; pwd", cwd: join(work, "sub"), foreground: true, timeout_ms: null });
+    expect(all[1]).toMatchObject({ ended: "exited", exit_code: 0, delivered_to: ["lead"], log: null, tail: `from the member\n${join(work, "sub")}\n` });
+    expect(all[3]).toMatchObject({ owner: "lead", ended: "exited", exit_code: 2, delivered_to: ["lead"], tail: "broken\n" });
+    for (const e of all) expect(BoardEventSchema.parse(e).type).toBe(e.type);
+    // The member's own environment reached the command through the engine, and nothing is left running.
+    expect(hub.jobs.running()).toEqual([]);
+    expect(existsSync(paths.processGroupsDir) ? readdirSync(paths.processGroupsDir) : []).toEqual([]);
+    // The ledger counts the failed call by its exit code, as before.
+    const totals = b.ledger().total;
+    expect([totals.tool_calls, totals.failed_calls, totals.failed_exit, totals.shell_calls]).toEqual([2, 1, 1, 2]);
+  });
+
+  it("4. a member's command that outlasts the wait moves to the background: the result says so and gives the job id, the run goes on, and the job ends by itself later", async () => {
+    const { hub, store } = fakeHub(200);
+    const go = join(root, "go");
+    const command = `echo working; while [ ! -e '${go}' ]; do sleep 0.01; done; echo built`;
+    fake.enqueueFor("You are @lead", { toolCalls: [call("long", { command })] }, { text: "it is still building; I will look again later" });
+    const b = hub.create({ cwd: work, text: "build it" });
+    await until(() => settled(store, b.id, "lead") && b.working === 0, "the run to settle");
+
+    const [long] = results(store, b.id, "lead");
+    const log = join(paths.jobsDir, `b${b.id}`, "j1.log");
+    expect(long?.text).toMatch(new RegExp(`^exit none \\(still running\\), 0\\.\\ds, cwd ${work}\n\\[the daemon moved this command to the background as job j1 after waiting 0\\.\\ds: it is still running, and it has no time limit\\. Its output is written to ${log}\\.`));
+    expect(long?.text.endsWith("]\nworking\n")).toBe(true);
+    expect(long?.is_error).toBe(false);
+    // The run settled `done` while the job runs on: it is the daemon's now, not the run's.
+    expect(store.traceEnvelopes(b.id, "lead").at(-1)?.event).toMatchObject({ type: "run_settled", reason: "done" });
+    expect(jobEvents(store, b.id).map((e) => e.type)).toEqual(["job_spawned", "job_moved"]);
+    expect(jobEvents(store, b.id)[1]).toMatchObject({ job: 1, why: "wait_cut" });
+    const job = hub.jobs.get(`b${b.id}`, 1)!;
+    expect([job.running, job.foreground, alive(job.pid)]).toEqual([true, false, true]);
+
+    // It ends by itself: its end is on the board, nobody was given it, and the log is kept.
+    mkdirSync(go);
+    const end = await job.ended();
+    expect(end.exitCode).toBe(0);
+    expect(jobEvents(store, b.id).at(-1)).toMatchObject({ type: "job_ended", job: 1, ended: "exited", exit_code: 0, delivered_to: [], tail: "working\nbuilt\n", log });
+    expect(readFileSync(log, "utf8")).toBe("working\nbuilt\n");
+    // In this part a job's end wakes nobody: the member did not run again.
+    expect(store.traceEnvelopes(b.id, "lead").filter((t) => t.event.type === "run_started").length).toBe(1);
+  });
+
+  it("5. a run that is stopped stops the command it waits for, and the job's end names the member and the reason", async () => {
+    const { hub, store } = fakeHub();
+    const pidFile = join(root, "pid");
+    fake.enqueueFor("You are @lead", { toolCalls: [call("c1", { command: `echo $$ > '${pidFile}'; exec sleep 300` })] });
+    const b = hub.create({ cwd: work, text: "start" });
+    await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim() !== "", "the command to run");
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    await b.interruptAll();
+    // Settled means stopped: the process is gone when the interrupt returns.
+    expect(alive(pid)).toBe(false);
+    expect(jobEvents(store, b.id).map((e) => e.type)).toEqual(["job_spawned", "job_stop", "job_ended"]);
+    expect(jobEvents(store, b.id)[1]).toMatchObject({ by: "lead", reason: "its run was stopped" });
+    expect(jobEvents(store, b.id)[2]).toMatchObject({ ended: "stopped", stopped_by: "lead", delivered_to: [] });
+    expect(store.traceEnvelopes(b.id, "lead").at(-1)?.event).toMatchObject({ type: "run_settled", reason: "interrupted" });
   });
 });

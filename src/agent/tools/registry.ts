@@ -2,6 +2,7 @@
  * The four native tools of M1 (SPEC section 10): their schemas for the model and one entry point that
  * runs a call by name. `runTool` never rejects; every failure is a result the model can read.
  */
+import { FOREGROUND_WAIT_MS, OUTPUT_BYTES } from "../../jobs/jobs.js";
 import type { ToolSchema } from "../provider.js";
 import { ToolError } from "./common.js";
 import { editTool, readTool, writeTool } from "./fs-tools.js";
@@ -30,7 +31,12 @@ const WRITE_DOC =
 const EDIT_DOC =
   "Replace text in a UTF-8 file. `oldString` must occur exactly once unless `replaceAll` is true; a missing or ambiguous match writes nothing, and so does an `oldString` identical to `newString` (reported as no change). Returns the number of replacements.";
 const SHELL_DOC =
-  "Run a shell command with /bin/sh -c and wait for it. Returns `exit N` followed by the raw stdout and stderr sections. A non-zero exit is a result, not a failure; only a command that could not run (126/127), a signal, a kill or a timeout is a failed call. `timeoutMs` kills the command when it runs that long, and a kill reports `timedOut: true`. A pipeline's exit is its last command's, so `cmd | tail` reports 0 when `cmd` failed. A result over 10k tokens (40,000 bytes) keeps its first and last 20,000 bytes, after a first line saying how many bytes were left out; filter the output in the command (head, tail, grep) rather than printing it all.";
+  "Run a shell command with bash -o pipefail -c, as a job of the daemon, and wait for it. " +
+  "The result starts with `exit N, <time>, cwd <folder>`; the output follows, stdout and stderr together in the order they were written. " +
+  "Anything but exit 0 is a failed call: a non-zero exit, a command that could not run (126/127), a signal, a stop, a timeout. A pipeline fails when any command in it fails, so `cmd | tail` reports the failure of `cmd`. " +
+  `A wait is cut after ${FOREGROUND_WAIT_MS / 1000} s: the command then goes on in the background as job \`j<n>\`, and the result says so and names the file its output is written to. ` +
+  "The same command in the same folder, while it runs, joins that job and waits for it again; it is never started twice unless `fresh` is true. " +
+  `Output over ${OUTPUT_BYTES} bytes keeps its first and last halves, with a line between them that counts what was left out and names the file holding all of it; filter the output in the command (head, tail, grep) rather than printing it all.`;
 
 export const TOOL_SCHEMAS: ToolSchema[] = [
   {
@@ -74,9 +80,10 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     description: SHELL_DOC,
     parameters: object(
       {
-        command: prop("Command line run with /bin/sh -c in the thread environment.", "string"),
-        workdir: prop("Working directory for this command only, relative to the thread cwd.", "string"),
-        timeoutMs: prop("Kill the whole process group after this many milliseconds. Default 120000.", "integer"),
+        command: prop("Command line run with bash -o pipefail -c in the thread environment.", "string"),
+        cwd: prop("The folder to run this command in, relative to the thread cwd or absolute. Use it instead of `cd`.", "string"),
+        timeoutMs: prop("Stop the command and everything it started when it has run this many milliseconds, in the background too. Without it, a command that moved to the background has no time limit.", "integer"),
+        fresh: prop("Start the command even when the same command is already running in the same folder. Default false: join the running one.", "boolean"),
       },
       ["command"],
     ),

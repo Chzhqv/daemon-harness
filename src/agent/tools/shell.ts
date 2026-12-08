@@ -1,16 +1,21 @@
-import { spawn, type ChildProcess } from "node:child_process";
-import { mkdirSync, unlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+/**
+ * The `shell` tool of the daemon driver. A command is a job of the daemon's job engine
+ * (`src/jobs/jobs.ts`), which starts it, records it, limits it and stops it. This file turns the
+ * tool's arguments into a job and the job's end into the text the model reads.
+ */
 import { z } from "zod";
+import { JobError, OUTPUT_BYTES, type Job, type JobEnded, type JobScope } from "../../jobs/jobs.js";
 import { capResult, resolvePath, ToolError, type ToolContext } from "./common.js";
-import { processStartTime, stopTree } from "./processes.js";
 
 export { processStartTime } from "./processes.js";
 
 export interface ShellContext extends ToolContext {
-  processGroupsDir: string;
+  /** The job engine, and whose jobs this context's commands are. */
+  jobs: JobScope;
   /** Added to the daemon's environment for shell commands (e.g. DAEMON_URL and DAEMON_TOKEN). */
   env?: Readonly<Record<string, string>>;
+  /** Recorded as the reason when `signal` stops a command that is still waited for. Default: its run was stopped. */
+  stoppedWhy?: string;
 }
 
 export interface ShellOutcome {
@@ -18,239 +23,95 @@ export interface ShellOutcome {
   isError: boolean;
 }
 
-const DEFAULT_TIMEOUT_MS = 120_000;
-const KILL_GRACE_MS = 2000;
-const CLOSE_WAIT_MS = 200;
-const KEEP_BYTES = 40_000;
-
-const ArgsSchema = z.object({
+const ArgsSchema = z.strictObject({
   command: z.string(),
-  workdir: z.string().optional(),
+  cwd: z.string().optional(),
   timeoutMs: z.number().int().positive().optional(),
+  fresh: z.boolean().optional(),
 });
 
-/** The first and last KEEP_BYTES of a stream; the middle is counted and dropped. */
-class Capture {
-  private head: Buffer[] = [];
-  private headLen = 0;
-  private tail: Buffer = Buffer.alloc(0);
-  dropped = 0;
+const seconds = (ms: number): string => `${(ms / 1000).toFixed(1)}s`;
 
-  push(chunk: Buffer): void {
-    let rest = chunk;
-    if (this.headLen < KEEP_BYTES) {
-      const take = Math.min(KEEP_BYTES - this.headLen, rest.length);
-      this.head.push(Buffer.from(rest.subarray(0, take)));
-      this.headLen += take;
-      rest = rest.subarray(take);
-    }
-    if (rest.length === 0) return;
-    const joined = this.tail.length === 0 ? rest : Buffer.concat([this.tail, rest]);
-    if (joined.length > KEEP_BYTES) {
-      this.dropped += joined.length - KEEP_BYTES;
-      this.tail = Buffer.from(joined.subarray(joined.length - KEEP_BYTES));
-    } else {
-      this.tail = Buffer.from(joined);
-    }
-  }
-
-  text(label: string): string {
-    const head = Buffer.concat(this.head);
-    if (this.dropped === 0) return Buffer.concat([head, this.tail]).toString("utf8");
-    const headCut = trimIncompleteEnd(head);
-    const tailCut = trimIncompleteStart(this.tail);
-    const dropped = this.dropped + (head.length - headCut.length) + (this.tail.length - tailCut.length);
-    return `${headCut.toString("utf8")}\n[... ${dropped} bytes of ${label} dropped ...]\n${tailCut.toString("utf8")}`;
-  }
-}
-
-/** Drops a trailing partial UTF-8 sequence. */
-function trimIncompleteEnd(buf: Buffer): Buffer {
-  for (let back = 1; back <= Math.min(3, buf.length); back++) {
-    const byte = buf[buf.length - back];
-    if (byte === undefined) break;
-    if ((byte & 0xc0) === 0x80) continue; // continuation byte, keep looking for the lead
-    const need = byte >= 0xf0 ? 4 : byte >= 0xe0 ? 3 : byte >= 0xc0 ? 2 : 1;
-    return need > back ? buf.subarray(0, buf.length - back) : buf;
-  }
-  return buf;
-}
-
-/** Drops leading continuation bytes left by cutting in the middle of a character. */
-function trimIncompleteStart(buf: Buffer): Buffer {
-  let i = 0;
-  while (i < buf.length && i < 3 && ((buf[i] ?? 0) & 0xc0) === 0x80) i++;
-  return buf.subarray(i);
-}
-
-function killGroup(pgid: number, signal: NodeJS.Signals): void {
-  try {
-    process.kill(-pgid, signal);
-  } catch {
-    // ESRCH: nothing left in the group. Anything else cannot be helped here.
-  }
-}
-
-function errMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+/** Every result starts with this line: the exit code (or why there is none), the time and the folder. */
+function firstLine(exit: string, ms: number, cwd: string): string {
+  return `exit ${exit}, ${seconds(ms)}, cwd ${cwd}\n`;
 }
 
 export async function shellTool(ctx: ShellContext, args: unknown): Promise<ShellOutcome> {
   const parsed = ArgsSchema.safeParse(args);
   if (!parsed.success) throw new ToolError("EARGS", parsed.error.message);
   if (ctx.signal.aborted) throw new ToolError("EABORTED", "the run was stopped before the command started");
-  const { command, workdir, timeoutMs = DEFAULT_TIMEOUT_MS } = parsed.data;
-  const cwd = workdir === undefined ? ctx.cwd : resolvePath(ctx, workdir);
+  const { command, timeoutMs, fresh } = parsed.data;
+  const cwd = parsed.data.cwd === undefined ? ctx.cwd : resolvePath(ctx, parsed.data.cwd);
+  const { engine, scope, book, owner } = ctx.jobs;
 
-  return new Promise<ShellOutcome>((resolveOutcome, rejectOutcome) => {
-    let child: ChildProcess;
-    try {
-      child = spawn("/bin/sh", ["-c", command], {
-        cwd,
-        detached: true,
-        stdio: ["ignore", "pipe", "pipe"],
-        env: ctx.env === undefined ? process.env : { ...process.env, ...ctx.env },
-      });
-    } catch (err) {
-      rejectOutcome(new ToolError("ESPAWN", `cannot start the command: ${errMessage(err)}`));
-      return;
-    }
-
-    let settled = false;
-    const pid = child.pid;
-    if (pid === undefined) {
-      // Node reports a spawn failure (a missing cwd, for one) as an 'error' event.
-      child.on("error", (err) => {
-        if (settled) return;
-        settled = true;
-        rejectOutcome(new ToolError("ESPAWN", `cannot start the command: ${errMessage(err)}`));
-      });
-      return;
-    }
-    child.on("error", () => {}); // later errors (a failed kill) are not fatal
-
-    const stdout = new Capture();
-    const stderr = new Capture();
-    child.stdout?.on("data", (c: Buffer) => stdout.push(c));
-    child.stderr?.on("data", (c: Buffer) => stderr.push(c));
-
-    let recordPath: string | null = null;
-    let exitCode: number | null = null;
-    let exited = false;
-    let timedOut = false;
-    let aborted = false;
-    let timeoutTimer: NodeJS.Timeout | undefined;
-    let stopping = false;
-    let closeTimer: NodeJS.Timeout | undefined;
-
-    function onAbort(): void {
-      if (settled || exited) return;
-      aborted = true;
-      stop();
-    }
-
-    const cleanup = (): void => {
-      clearTimeout(timeoutTimer);
-      clearTimeout(closeTimer);
-      ctx.signal.removeEventListener("abort", onAbort);
-      if (recordPath !== null) {
-        try {
-          unlinkSync(recordPath);
-        } catch {
-          // already gone
-        }
-        recordPath = null;
-      }
-    };
-
-    const finish = (): void => {
-      if (settled) return;
-      settled = true;
-      killGroup(pid, "SIGKILL"); // nothing a tool call started outlives it
-      cleanup();
-      child.stdout?.destroy();
-      child.stderr?.destroy();
-      resolveOutcome(render(exitCode, timedOut, aborted, timeoutMs, stdout, stderr));
-    };
-
-    function stop(): void {
-      if (stopping) return;
-      stopping = true;
-      // The whole tree, while the shell still holds it: a `setsid` child has a group of its own.
-      void stopTree(pid, [], KILL_GRACE_MS);
-    }
-
-    try {
-      const start = processStartTime(pid);
-      if (start !== null) {
-        mkdirSync(ctx.processGroupsDir, { recursive: true, mode: 0o700 });
-        const path = join(ctx.processGroupsDir, `${pid}-${start}`);
-        recordPath = path;
-        writeFileSync(path, `${pid}\n`);
-      }
-    } catch (err) {
-      killGroup(pid, "SIGKILL");
-      settled = true;
-      cleanup();
-      child.stdout?.destroy();
-      child.stderr?.destroy();
-      rejectOutcome(new ToolError("ERECORD", `cannot write the process-group record: ${errMessage(err)}`));
-      return;
-    }
-
-    child.on("exit", (code) => {
-      exited = true;
-      exitCode = code;
-      clearTimeout(timeoutTimer);
-      // A background child may hold the pipes open, so 'close' may never come.
-      closeTimer = setTimeout(finish, CLOSE_WAIT_MS);
+  let started: { job: Job; joined: boolean };
+  try {
+    started = engine.start({
+      scope,
+      book,
+      owner,
+      command,
+      cwd,
+      foreground: true,
+      ...(ctx.env !== undefined ? { env: ctx.env } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      ...(fresh !== undefined ? { fresh } : {}),
     });
-    child.on("close", finish);
+  } catch (err) {
+    if (err instanceof JobError) throw new ToolError(err.code, err.message);
+    throw err;
+  }
+  const { job, joined } = started;
+  const joinedAfterMs = Date.now() - job.spawnedMs;
+  const note = joined
+    ? `[joined job j${job.id}: the same command was already running here, started ${seconds(joinedAfterMs)} before this call, and this is its result; pass fresh: true to start it again instead]\n`
+    : "";
 
-    timeoutTimer = setTimeout(() => {
-      if (settled || exited) return;
-      timedOut = true;
-      stop();
-    }, timeoutMs);
-
-    if (ctx.signal.aborted) onAbort();
-    else ctx.signal.addEventListener("abort", onAbort, { once: true });
+  // Only the call that started a job moves it to the background or, when its run stops, stops it.
+  const result = await job.wait({
+    member: owner,
+    starter: !joined,
+    stop: ctx.signal,
+    ...(ctx.stoppedWhy !== undefined ? { stopReason: ctx.stoppedWhy } : {}),
   });
+  if (result.state === "ended") return renderEnd(job, result.end, note);
+
+  const limit = job.timeoutMs === null ? "it has no time limit" : `it is stopped when it has run ${job.timeoutMs} ms`;
+  const where =
+    result.moved !== null
+      ? `the daemon moved this command to the background as job j${job.id} after waiting ${seconds(result.ms)}: it is still running, and ${limit}`
+      : `job j${job.id} is still running in the background, and ${limit}`;
+  const so = job.excerpt(OUTPUT_BYTES).text;
+  const text =
+    firstLine("none (still running)", result.ms, job.cwd) +
+    note +
+    `[${where}. Its output is written to ${job.logPath}. The same command in the same folder joins it and waits for it again; it is not started a second time.]\n` +
+    (so.length > 0 ? so : "(no output yet)");
+  return { text: capResult(text), isError: false };
 }
 
-function render(
-  code: number | null,
-  timedOut: boolean,
-  aborted: boolean,
-  timeoutMs: number,
-  stdout: Capture,
-  stderr: Capture,
-): ShellOutcome {
-  let out: string;
-  let isError: boolean;
-  if (timedOut) {
-    out = `exit none (killed after ${timeoutMs} ms), timedOut: true`;
-    isError = true;
-  } else if (aborted || code === null) {
-    out = "exit none (killed)";
-    isError = true;
-  } else {
-    out = `exit ${code}`;
-    isError = code === 126 || code === 127;
+function renderEnd(job: Job, end: JobEnded, note: string): ShellOutcome {
+  let exit: string;
+  switch (end.ended) {
+    case "exited":
+      exit = String(end.exitCode);
+      break;
+    case "signalled":
+      exit = `none (killed by ${end.signal ?? "a signal"})`;
+      break;
+    case "timed_out":
+      exit = `none (timed out: ${end.reason ?? "it ran past its time limit"})`;
+      break;
+    case "stopped":
+      exit = `none (stopped by @${end.stoppedBy ?? "system"}: ${end.reason ?? "no reason given"})`;
+      break;
+    default:
+      exit = "none (how it ended is not known)";
   }
-  out += "\n";
-  const droppedTotal = stdout.dropped + stderr.dropped;
-  if (droppedTotal > 0) out += `output dropped: ${droppedTotal} bytes\n`;
-  const so = stdout.text("stdout");
-  const se = stderr.text("stderr");
-  for (const [label, text] of [
-    ["stdout", so],
-    ["stderr", se],
-  ] as const) {
-    if (text.length === 0) continue;
-    out += `${label}:\n${text}`;
-    if (!text.endsWith("\n")) out += "\n";
-  }
-  if (so.length === 0 && se.length === 0) out += "(no output)";
-  return { text: capResult(out), isError };
+  const left = end.remained.length > 0 ? `[pid ${end.remained.join(", ")} of this command could not be stopped and may still be running]\n` : "";
+  const out = end.output.text;
+  const text = firstLine(exit, end.ms, job.cwd) + note + left + (out.length > 0 ? out : "(no output)");
+  // Status comes from the exit code: anything but a plain exit 0 is a failed call.
+  return { text: capResult(text), isError: !(end.ended === "exited" && end.exitCode === 0) };
 }

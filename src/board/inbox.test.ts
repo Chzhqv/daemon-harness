@@ -83,14 +83,19 @@ describe("mid-run inbox", () => {
       "run_settled",
     ]);
     const inbox = store.traceEnvelopes(b.id, "lead").find((t) => t.event.type === "inbox")!.event;
-    expect(inbox).toMatchObject({ run: 1, to_board_seq: update.seq });
+    // Handed over up to the board's head: the update, and after it the end of the shell call's job,
+    // which is a board event too and wakes nobody.
+    const head = store.board(b.id)!.head_seq;
+    expect(head).toBe(update.seq + 1);
+    expect(store.boardEnvelopes(b.id).at(-1)?.event).toMatchObject({ type: "job_ended", job: 1, exit_code: 0, delivered_to: ["lead"] });
+    expect(inbox).toMatchObject({ run: 1, to_board_seq: head });
     expect(inbox.type === "inbox" ? inbox.text : "").toContain("UPDATE: use port 8080");
     // the model's second call carries the update after the tool result
     const messages = fake.requests[1]!.body.messages;
     expect(messages.at(-1)).toMatchObject({ role: "user", content: expect.stringContaining("UPDATE: use port 8080") });
     // one run covered both posts, and the cursor is past the update
     expect(count(b, "lead", "run_started")).toBe(1);
-    expect(store.cursor(b.id, "lead")).toBe(update.seq);
+    expect(store.cursor(b.id, "lead")).toBe(head);
     expect(fake.requests).toHaveLength(2);
   });
 
@@ -134,7 +139,7 @@ describe("mid-run inbox", () => {
     // "Crash" in the middle of the second call: a fresh hub on the same database.
     const oldHub = hub;
     hub = openHub();
-    expect(hub.loadAll()).toEqual({ boards: 1, interrupted: 1, jobs: 0 });
+    expect(hub.loadAll()).toEqual({ boards: 1, interrupted: 1, jobs: 1 }); // the run, and the job of its second shell call
     expect(store.cursor(b.id, "lead")).toBeLessThan(update.seq);
 
     fake.enqueueFor("You are @lead", { text: "resumed" });
@@ -148,7 +153,9 @@ describe("mid-run inbox", () => {
     expect(wakes).toHaveLength(2);
     expect(wakes[1]).toContain("Your previous run was interrupted");
     expect(wakes[1]).toContain("MID-RUN-NOTE");
-    expect(store.cursor(b.id, "lead")).toBe(update.seq);
+    // Past the note and the job events after it (the first call's end, the second call's start and its end).
+    expect(store.cursor(b.id, "lead")).toBe(update.seq + 3);
+    expect(store.cursor(b.id, "lead")).toBe(store.board(b.id)!.head_seq);
 
     await oldHub.interruptAll();
     oldHub.closeAll();

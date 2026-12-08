@@ -4,8 +4,11 @@
  * A run belongs to the daemon. It holds no reference to any client or connection, so closing a client
  * can never stop a run. Status, usage and whether a run is open are all computed from the log.
  */
+import { readdirSync } from "node:fs";
+import { join } from "node:path";
 import { runLoop, type RunResult } from "../agent/loop.js";
 import type { ResolvedModel } from "../config.js";
+import { Jobs, looseBook, type JobBook } from "../jobs/jobs.js";
 import type { StatePaths } from "../paths.js";
 import { isBusy, type Delta, type Snapshot, type ThreadInfo, type ThreadStatus } from "../proto/events.js";
 import type { EventLog } from "../store/event-log.js";
@@ -22,10 +25,34 @@ export interface ThreadRuntimeOptions {
   log: EventLog;
   paths: StatePaths;
   logMessage: (message: string) => void;
+  /** The job engine the thread's commands run on. Default: one of its own on `paths`. */
+  jobs?: Jobs;
 }
 
 function describe(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+/** The owner of a thread's jobs: a thread has one agent and no members. */
+export const THREAD_OWNER = "thread";
+
+/** A thread's job scope, which is also the folder of its job logs. */
+export function threadScope(id: number): string {
+  return `t${id}`;
+}
+
+/** One past the highest job number that still has a log in `dir`, so a kept log is never overwritten. */
+function nextJobNumber(dir: string): number {
+  let last = 0;
+  try {
+    for (const name of readdirSync(dir)) {
+      const m = /^j(\d+)\.log$/.exec(name);
+      if (m !== null) last = Math.max(last, Number(m[1]));
+    }
+  } catch {
+    // no folder yet: no job has run
+  }
+  return last + 1;
 }
 
 export class ThreadRuntime {
@@ -35,6 +62,9 @@ export class ThreadRuntime {
   readonly #meta: ThreadMeta;
   readonly #paths: StatePaths;
   readonly #logMessage: (message: string) => void;
+  readonly #jobs: Jobs;
+  /** A thread's log has no job events: its jobs are numbered here and their facts are not kept. */
+  readonly #jobBook: JobBook;
   readonly #tracker = new StateTracker();
   readonly #listeners = new Set<(event: DeltaEvent) => void>();
   #partialText = "";
@@ -48,6 +78,8 @@ export class ThreadRuntime {
     this.id = options.meta.id;
     this.#paths = options.paths;
     this.#logMessage = options.logMessage;
+    this.#jobs = options.jobs ?? new Jobs({ logsDir: options.paths.jobsDir, recordsDir: options.paths.processGroupsDir, log: options.logMessage });
+    this.#jobBook = looseBook(nextJobNumber(join(options.paths.jobsDir, threadScope(this.id))));
     for (const envelope of this.log.envelopes()) this.#tracker.push(envelope);
     this.log.onAppend((envelope) => {
       this.#tracker.push(envelope);
@@ -158,7 +190,7 @@ export class ThreadRuntime {
         model,
         cwd: this.#meta.cwd,
         home: this.#paths.home,
-        processGroupsDir: this.#paths.processGroupsDir,
+        jobs: { engine: this.#jobs, scope: threadScope(this.id), book: this.#jobBook, owner: THREAD_OWNER },
         signal: controller.signal,
         onDelta: (delta) => this.#onDelta(delta),
       });

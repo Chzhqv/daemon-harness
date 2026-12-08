@@ -1,33 +1,34 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { scratchJobs, type ScratchJobs } from "../../../test/helpers/jobs.js";
+import { failureKind } from "../../board/ledger.js";
+import { LOG_LIMIT_BYTES } from "../../jobs/log.js";
 import { ToolError } from "./common.js";
 import { descendants } from "./processes.js";
 import { processStartTime, shellTool, type ShellContext } from "./shell.js";
 
 let root: string;
 let ctx: ShellContext;
+let jobs: ScratchJobs;
 let abort: AbortController;
 const spawned: ChildProcess[] = [];
 const stray: number[] = [];
 
 beforeEach(async () => {
-  root = await mkdtemp(join(tmpdir(), "shell-"));
+  root = realpathSync(await mkdtemp(join(tmpdir(), "shell-")));
   abort = new AbortController();
-  ctx = {
-    cwd: join(root, "work"),
-    home: join(root, "home"),
-    signal: abort.signal,
-    processGroupsDir: join(root, "process-groups"),
-  };
+  jobs = scratchJobs(root, { graceMs: 300 });
+  ctx = { cwd: join(root, "work"), home: join(root, "home"), signal: abort.signal, jobs: jobs.scope };
   await mkdir(ctx.cwd);
   await mkdir(ctx.home);
 });
 
 afterEach(async () => {
+  await jobs.engine.close("system", "the test is over");
   for (const c of spawned.splice(0)) {
     if (c.pid !== undefined) {
       try {
@@ -47,8 +48,7 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
-const run = (command: string, extra: Record<string, unknown> = {}) =>
-  shellTool(ctx, { command, ...extra });
+const run = (command: string, extra: Record<string, unknown> = {}) => shellTool(ctx, { command, ...extra });
 
 const sleepMs = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -61,112 +61,194 @@ async function until(cond: () => boolean | Promise<boolean>, what: string, ms = 
   }
 }
 
-/** The running command's record: its file name, once the tool has written it. */
+/** The running command's record: its file name, once the engine has written it. */
 async function recordName(): Promise<string> {
   let names: string[] = [];
-  await until(async () => (names = await readdir(ctx.processGroupsDir).catch(() => [])).length > 0, "the process-group record");
+  await until(async () => (names = await readdir(jobs.recordsDir).catch(() => [])).length > 0, "the process-group record");
   return names[0]!;
 }
 
+const records = (): Promise<string[]> => readdir(jobs.recordsDir).catch(() => []);
 /** True once the process is gone or a zombie. */
 const isDead = (pid: number) => processStartTime(pid) === null;
-
-async function waitDead(pid: number, ms = 3000): Promise<boolean> {
-  const end = Date.now() + ms;
-  while (Date.now() < end) {
-    if (isDead(pid)) return true;
-    await sleepMs(20);
-  }
-  return isDead(pid);
-}
+/** The first line of every result: exit code, time, folder. */
+const first = (exit: string, cwd = ctx.cwd): RegExp => new RegExp(`^exit ${exit.replace(/[()]/g, "\\$&")}, \\d+\\.\\ds, cwd ${cwd}\\n`);
+const body = (text: string): string => text.slice(text.indexOf("\n") + 1);
 
 describe("shellTool output", () => {
-  it("renders stdout and stderr sections", async () => {
-    const r = await run("echo out; echo err >&2");
-    expect(r).toEqual({ text: "exit 0\nstdout:\nout\nstderr:\nerr\n", isError: false });
-  });
-
-  it("adds a trailing newline to a section", async () => {
-    const r = await run("printf abc");
-    expect(r.text).toBe("exit 0\nstdout:\nabc\n");
+  it("starts with the exit code, the time and the folder, then the output as it was written, stderr too", async () => {
+    const r = await run("echo out; echo err >&2; echo again");
+    expect(r.text).toMatch(first("0"));
+    expect(body(r.text)).toBe("out\nerr\nagain\n");
+    expect(r.isError).toBe(false);
   });
 
   it("says (no output) for a silent command", async () => {
-    expect(await run("true")).toEqual({ text: "exit 0\n(no output)", isError: false });
+    const r = await run("true");
+    expect(body(r.text)).toBe("(no output)");
+    expect(r.isError).toBe(false);
   });
 
   it("keeps a multi-byte character intact", async () => {
     const r = await run("printf '\\342\\202\\254 \\360\\237\\230\\200 \\303\\251'");
-    expect(r.text).toContain("€ \u{1F600} é");
-    expect(r.text).not.toContain("�");
+    expect(body(r.text)).toBe("€ \u{1F600} é");
   });
 
-  it("inherits the environment", async () => {
+  it("inherits the environment, with the context's own on top", async () => {
     process.env["SHELL_TEST_VAR"] = "visible";
     try {
-      expect((await run("echo $SHELL_TEST_VAR")).text).toContain("visible");
+      ctx = { ...ctx, env: { DAEMON_MEMBER: "w1" } };
+      expect(body((await run("echo $SHELL_TEST_VAR $DAEMON_MEMBER")).text)).toBe("visible w1\n");
     } finally {
       delete process.env["SHELL_TEST_VAR"];
     }
   });
 });
 
-describe("shellTool exit codes", () => {
-  it("treats exit 3 as a result", async () => {
-    expect(await run("exit 3")).toEqual({ text: "exit 3\n(no output)", isError: false });
+describe("shellTool status", () => {
+  it("3. status comes from the exit code: non-zero, could-not-run (126, 127), killed by a signal and timed out are errors; the result starts with exit code, time and cwd", async () => {
+    const sub = join(ctx.cwd, "sub");
+    await mkdir(sub);
+    const ok = await run("echo fine", { cwd: "sub" });
+    expect(ok.text).toMatch(first("0", sub));
+    expect(ok.isError).toBe(false);
+
+    const nonZero = await run("echo some output; exit 3");
+    expect(nonZero.text).toMatch(first("3"));
+    expect(body(nonZero.text)).toBe("some output\n");
+    expect(nonZero.isError).toBe(true);
+
+    // pipefail: the failure of any part of a pipeline is the pipeline's.
+    const piped = await run("false | tail -1");
+    expect(piped.text).toMatch(first("1"));
+    expect(piped.isError).toBe(true);
+
+    const notExec = join(ctx.cwd, "notexec");
+    await writeFile(notExec, "hi\n");
+    const cannotRun = await run(notExec);
+    expect(cannotRun.text).toMatch(first("126"));
+    expect(cannotRun.isError).toBe(true);
+
+    const notFound = await run("definitely-not-a-command-xyz");
+    expect(notFound.text).toMatch(first("127"));
+    expect(notFound.isError).toBe(true);
+
+    const signalled = await run("kill -9 $$");
+    expect(signalled.text).toMatch(first("none (killed by SIGKILL)"));
+    expect(signalled.isError).toBe(true);
+
+    const t0 = Date.now();
+    const timedOut = await run("echo started; sleep 30", { timeoutMs: 300 });
+    expect(timedOut.text).toMatch(first("none (timed out: it ran past its time limit of 300 ms)"));
+    expect(body(timedOut.text)).toBe("started\n");
+    expect(timedOut.isError).toBe(true);
+    expect(Date.now() - t0).toBeLessThan(3000);
+
+    // The ledger reads the kind of a failed call off the same first line.
+    expect([nonZero, piped, cannotRun, notFound].map((r) => failureKind("shell", r.text))).toEqual(["failed_exit", "failed_exit", "failed_exit", "failed_exit"]);
+    expect([signalled, timedOut].map((r) => failureKind("shell", r.text))).toEqual(["failed_killed", "failed_killed"]);
+    // What each call's job says is what the result says.
+    expect(jobs.events.filter((e) => e.type === "job_ended").map((e) => e.type === "job_ended" && (e.exit_code ?? e.ended))).toEqual([0, 3, 1, 126, 127, "signalled", "timed_out"]);
+  });
+});
+
+describe("shellTool on the engine", () => {
+  it("10. the daemon driver's shell tool runs on the engine: every call is a job, started, waited for and ended there", async () => {
+    const r = await run("echo one");
+    expect(r.text).toMatch(first("0"));
+    expect(jobs.events.map((e) => e.type)).toEqual(["job_spawned", "job_ended"]);
+    expect(jobs.events[0]).toMatchObject({ type: "job_spawned", job: 1, owner: "tester", command: "echo one", cwd: ctx.cwd, foreground: true, timeout_ms: null });
+    expect(jobs.events[1]).toMatchObject({ type: "job_ended", job: 1, ended: "exited", exit_code: 0, tail: "one\n", delivered_to: ["tester"], log: null });
+    expect(jobs.engine.running()).toEqual([]);
+    // The tool keeps no process of its own: while a command runs, the engine lists it.
+    const fifo = join(root, "go");
+    (await import("node:child_process")).execFileSync("mkfifo", [fifo]);
+    const p = run(`cat ${fifo}`, { timeoutMs: 60_000 });
+    await until(() => jobs.engine.running().length === 1, "the job");
+    const job = jobs.engine.running()[0]!;
+    expect([job.id, job.owner, job.command, job.foreground, job.timeoutMs]).toEqual([2, "tester", `cat ${fifo}`, true, 60_000]);
+    await writeFile(fifo, "through the engine\n");
+    expect(body((await p).text)).toBe("through the engine\n");
   });
 
-  it("treats 126 as an error", async () => {
-    const file = join(ctx.cwd, "notexec");
-    await run(`echo hi > ${file}`);
-    const r = await run(file);
-    expect(r.text.startsWith("exit 126\n")).toBe(true);
-    expect(r.isError).toBe(true);
-  });
+  it("says that the daemon moved a long command to the background, gives the job id, and joins it when the command is run again", async () => {
+    await jobs.engine.close();
+    jobs = scratchJobs(root, { graceMs: 300, foregroundWaitMs: 200 });
+    ctx = { ...ctx, jobs: jobs.scope };
+    const go = join(root, "go");
+    const command = `echo started; while [ ! -e ${go} ]; do sleep 0.01; done; echo finished`;
 
-  it("treats 127 as an error", async () => {
-    const r = await run("definitely-not-a-command-xyz");
-    expect(r.text.startsWith("exit 127\n")).toBe(true);
-    expect(r.isError).toBe(true);
-  });
+    const moved = await run(command);
+    const log = join(jobs.logsDir, "t1", "j1.log");
+    expect(moved.text).toMatch(first("none (still running)"));
+    expect(body(moved.text)).toMatch(
+      new RegExp(
+        `^\\[the daemon moved this command to the background as job j1 after waiting 0\\.\\ds: it is still running, and it has no time limit\\. Its output is written to ${log}\\. ` +
+          "The same command in the same folder joins it and waits for it again; it is not started a second time\\.\\]\\nstarted\\n$",
+      ),
+    );
+    expect(moved.isError).toBe(false);
+    expect(jobs.events.map((e) => e.type)).toEqual(["job_spawned", "job_moved"]);
 
-  it("reports a signal death as killed", async () => {
-    const r = await run("kill -9 $$");
-    expect(r).toEqual({ text: "exit none (killed)\n(no output)", isError: true });
+    // Again, still running: the wait is cut again, and nothing is moved twice.
+    const still = await run(command);
+    expect(still.text).toMatch(first("none (still running)"));
+    expect(body(still.text)).toMatch(/^\[joined job j1: the same command was already running here, started \d+\.\ds before this call, and this is its result; pass fresh: true to start it again instead\]\n\[job j1 is still running in the background, and it has no time limit\. /);
+    expect(jobs.events.filter((e) => e.type === "job_moved").length).toBe(1);
+
+    // Again, and it ends while this call waits: the call gets the result of job 1.
+    const joining = run(command);
+    await mkdir(go);
+    const done = await joining;
+    expect(done.text).toMatch(first("0"));
+    expect(body(done.text)).toMatch(/^\[joined job j1: [^\n]+\]\nstarted\nfinished\n$/);
+    expect(done.isError).toBe(false);
+    expect(jobs.events.filter((e) => e.type === "job_spawned").length).toBe(1);
+    expect(jobs.events.find((e) => e.type === "job_ended")).toMatchObject({ job: 1, delivered_to: ["tester"] });
+
+    // `fresh` starts the command although the same one is running; a limit that was asked for is named.
+    await rm(go, { recursive: true });
+    const one = await run(command, { timeoutMs: 60_000 });
+    expect(body(one.text)).toContain("as job j2 after waiting");
+    expect(body(one.text)).toContain("it is stopped when it has run 60000 ms");
+    const two = await run(command, { fresh: true });
+    expect(body(two.text)).toContain("as job j3 after waiting");
+    expect(jobs.engine.running().map((j) => j.id)).toEqual([2, 3]);
   });
 });
 
 describe("shellTool timeout and abort", () => {
-  it("kills on timeout", async () => {
-    const t0 = Date.now();
-    const r = await run("sleep 30", { timeoutMs: 300 });
-    expect(r).toEqual({
-      text: "exit none (killed after 300 ms), timedOut: true\n(no output)",
-      isError: true,
-    });
-    expect(Date.now() - t0).toBeLessThan(3000);
-  });
-
   it("escalates to SIGKILL when SIGTERM is ignored", async () => {
     const t0 = Date.now();
-    const r = await run('trap "" TERM; sleep 30', { timeoutMs: 300 });
-    expect(r.text.startsWith("exit none (killed after 300 ms)")).toBe(true);
-    expect(Date.now() - t0).toBeGreaterThanOrEqual(2000);
+    const r = await run('trap "" TERM; while :; do sleep 0.05; done', { timeoutMs: 300 });
+    expect(r.text).toMatch(first("none (timed out: it ran past its time limit of 300 ms)"));
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(600); // the limit, then the grace
     expect(Date.now() - t0).toBeLessThan(6000);
   });
 
-  it("aborting kills the whole group, including a child of the shell", async () => {
+  it("stopping the run stops the whole group, including a child of the shell, and records who and why", async () => {
     const p = run("sleep 30 & echo $!; wait");
     // Abort once the shell has started its child, not after a pause that a busy machine overruns.
     const leader = Number((await recordName()).split("-")[0]);
     await until(() => descendants(leader).length > 0, "the shell's child");
     abort.abort();
     const r = await p;
-    expect(r.text.startsWith("exit none (killed)")).toBe(true);
+    expect(r.text).toMatch(first("none (stopped by @tester: its run was stopped)"));
     expect(r.isError).toBe(true);
-    const childPid = Number(/stdout:\n(\d+)/.exec(r.text)?.[1]);
+    const childPid = Number(/^(\d+)$/m.exec(body(r.text))?.[1]);
     expect(Number.isInteger(childPid)).toBe(true);
-    expect(await waitDead(childPid)).toBe(true);
+    // Gone when the call returns: no wait here.
+    expect([isDead(leader), isDead(childPid)]).toEqual([true, true]);
+    expect(jobs.events.find((e) => e.type === "job_stop")).toMatchObject({ by: "tester", reason: "its run was stopped" });
+    expect(jobs.events.find((e) => e.type === "job_ended")).toMatchObject({ ended: "stopped", delivered_to: [] });
+  });
+
+  it("a script's stop is recorded as the script's", async () => {
+    ctx = { ...ctx, stoppedWhy: "the script that ran it was stopped" };
+    const p = run("sleep 30");
+    await recordName();
+    abort.abort();
+    expect((await p).text).toMatch(first("none (stopped by @tester: the script that ran it was stopped)"));
   });
 
   it("does not start when already aborted", async () => {
@@ -175,34 +257,48 @@ describe("shellTool timeout and abort", () => {
     expect(err).toBeInstanceOf(ToolError);
     expect((err as ToolError).code).toBe("EABORTED");
     expect(await readdir(ctx.cwd)).toEqual([]);
-    await expect(readdir(ctx.processGroupsDir)).rejects.toThrow();
+    expect(existsSync(jobs.recordsDir)).toBe(false);
+    expect(jobs.events).toEqual([]);
+  });
+
+  it("refuses to start anything once the engine is closed", async () => {
+    await jobs.engine.close();
+    const err = await run("true").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ToolError);
+    expect((err as ToolError).code).toBe("ECLOSED");
   });
 });
 
 describe("shellTool environment", () => {
-  it("runs in workdir, relative to cwd", async () => {
-    await mkdir(join(ctx.cwd, "sub"));
-    const r = await run("pwd", { workdir: "sub" });
-    expect(r.text).toContain(join(ctx.cwd, "sub"));
+  it("runs in cwd, relative to the context's folder or absolute", async () => {
+    const sub = join(ctx.cwd, "sub");
+    await mkdir(sub);
+    expect(body((await run("pwd", { cwd: "sub" })).text)).toBe(`${sub}\n`);
+    expect(body((await run("pwd", { cwd: sub })).text)).toBe(`${sub}\n`);
   });
 
-  it("runs in cwd by default and resolves ~/ against home", async () => {
-    expect((await run("pwd")).text).toContain(ctx.cwd);
-    expect((await run("pwd", { workdir: "~/" })).text).toContain(ctx.home);
+  it("runs in the context's folder by default and resolves ~/ against home", async () => {
+    expect(body((await run("pwd")).text)).toBe(`${ctx.cwd}\n`);
+    const home = await run("pwd", { cwd: "~/" });
+    expect(home.text).toMatch(first("0", ctx.home));
+    expect(body(home.text)).toBe(`${ctx.home}\n`);
   });
 
   it("throws ToolError for a missing cwd", async () => {
-    const err = await run("true", { workdir: "nope" }).catch((e: unknown) => e);
+    const err = await run("true", { cwd: "nope" }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(ToolError);
     expect((err as ToolError).code).toBe("ESPAWN");
+    expect((err as ToolError).message).toContain(join(ctx.cwd, "nope"));
+    expect(await records()).toEqual([]);
   });
 
-  it("throws EARGS for bad args", async () => {
-    for (const bad of [null, {}, { command: 1 }, { command: "x", timeoutMs: -1 }, { command: "x", workdir: 3 }]) {
+  it("throws EARGS for bad args, the old `workdir` among them: an argument it does not know is refused, not ignored", async () => {
+    for (const bad of [null, {}, { command: 1 }, { command: "x", timeoutMs: -1 }, { command: "x", cwd: 3 }, { command: "x", fresh: "yes" }, { command: "pwd", workdir: "sub" }]) {
       const err = await shellTool(ctx, bad).catch((e: unknown) => e);
       expect(err).toBeInstanceOf(ToolError);
       expect((err as ToolError).code).toBe("EARGS");
     }
+    expect(jobs.events).toEqual([]);
   });
 });
 
@@ -213,86 +309,75 @@ describe("shellTool process-group record", () => {
     (await import("node:child_process")).execFileSync("mkfifo", [fifo]);
     const p = run(`cat ${fifo}`);
     const name = await recordName();
-    expect(await readdir(ctx.processGroupsDir)).toHaveLength(1);
+    expect(await records()).toHaveLength(1);
     const m = /^(\d+)-(\d+)$/.exec(name);
     expect(m).not.toBeNull();
     expect(processStartTime(Number(m?.[1]))).toBe(m?.[2]);
+    expect(statSync(jobs.recordsDir).mode & 0o777).toBe(0o700);
     await writeFile(fifo, "");
     await p;
-    expect(await readdir(ctx.processGroupsDir)).toEqual([]);
+    expect(await records()).toEqual([]);
   });
 
   it("is removed after a timeout and an abort", async () => {
     await run("sleep 30", { timeoutMs: 200 });
-    expect(await readdir(ctx.processGroupsDir)).toEqual([]);
+    expect(await records()).toEqual([]);
     const p = run("sleep 30");
     await recordName();
     abort.abort();
     await p;
-    expect(await readdir(ctx.processGroupsDir)).toEqual([]);
-  });
-
-  it("is removed after a spawn failure", async () => {
-    await run("true").catch(() => {});
-    await run("true", { workdir: "nope" }).catch(() => {});
-    // No folder is fine too: a command that has already exited (a zombie) gets no record at all.
-    expect(await readdir(ctx.processGroupsDir).catch(() => [])).toEqual([]);
-  });
-
-  it("is created with mode 0700", async () => {
-    const { stat } = await import("node:fs/promises");
-    // A command that outlives the look: one that has already exited when the tool looks for it
-    // (`true`, on a busy machine) gets no record and no folder, and has nothing to be stopped.
-    const p = run("sleep 30");
-    await recordName();
-    expect((await stat(ctx.processGroupsDir)).mode & 0o777).toBe(0o700);
-    abort.abort();
-    await p;
+    expect(await records()).toEqual([]);
   });
 });
 
 describe("shellTool bounded output", () => {
-  it("keeps both ends of a very large stream and stays bounded", async () => {
-    const r = await run(
-      "printf START; head -c 30000000 /dev/zero | tr '\\0' x; printf END; echo E1 >&2",
-    );
+  it("keeps both ends of a very large stream, stays under 40,000 bytes, and names the file that holds the output", async () => {
+    const r = await run("printf START; head -c 30000000 /dev/zero | tr '\\0' x; printf END; echo E1 >&2");
+    const log = join(jobs.logsDir, "t1", "j1.log");
     expect(r.isError).toBe(false);
-    expect(r.text.length).toBeLessThan(45_000);
-    expect(r.text).toContain("START");
-    expect(r.text).toContain("END");
-    expect(r.text).toMatch(/output dropped: \d+ bytes/);
-    const dropped = Number(/output dropped: (\d+) bytes/.exec(r.text)?.[1]);
-    expect(dropped).toBe(30_000_000 + "STARTEND".length - 80_000);
+    expect(Buffer.byteLength(r.text)).toBeLessThanOrEqual(40_000);
+    expect(body(r.text).startsWith("STARTxxx")).toBe(true);
+    expect(r.text.endsWith("xxxENDE1\n")).toBe(true);
+    const m = new RegExp(`\\n\\[\\.\\.\\. (\\d+) bytes left out; the whole output is in ${log} \\.\\.\\.\\]\\n`).exec(r.text);
+    expect(m).not.toBeNull();
+    // The file is kept, and is itself limited: 30 MB of output do not fill the disk.
+    const size = statSync(log).size;
+    expect(size).toBeLessThanOrEqual(LOG_LIMIT_BYTES);
+    expect(size).toBeGreaterThan(LOG_LIMIT_BYTES - 4096);
+    expect(readFileSync(log, "utf8")).toContain(`[log cut here: this file is limited to ${LOG_LIMIT_BYTES} bytes;`);
+    expect(jobs.events.find((e) => e.type === "job_ended")).toMatchObject({ log });
   });
 
   it("does not corrupt multi-byte characters at the cut", async () => {
-    // 3-byte characters never align with the 40,000 byte cut points of an offset stream.
+    // 3-byte characters never align with the cut points of an offset stream.
     const r = await run("printf ab; yes '€' | tr -d '\\n' | head -c 600000");
     expect(r.text).not.toContain("�");
+    expect(Buffer.byteLength(r.text)).toBeLessThanOrEqual(40_000);
   });
 
-  it("reports under-cap output unchanged", async () => {
+  it("returns output under the cap whole, and then keeps no file", async () => {
     const r = await run("head -c 30000 /dev/zero | tr '\\0' y");
-    expect(r.text).not.toContain("dropped");
-    expect(r.text.length).toBeGreaterThan(30_000);
+    expect(body(r.text)).toBe("y".repeat(30_000));
+    expect(existsSync(join(jobs.logsDir, "t1", "j1.log"))).toBe(false);
   });
 });
 
 describe("shellTool background children", () => {
-  it("returns promptly with output and kills a background sleep", async () => {
+  it("returns promptly with output and stops a background sleep", async () => {
     const t0 = Date.now();
     const r = await run("sleep 30 & echo hi; echo $! >&2");
     expect(Date.now() - t0).toBeLessThan(2000);
-    expect(r.text).toContain("hi");
-    const pid = Number(/stderr:\n(\d+)/.exec(r.text)?.[1]);
+    expect(r.text).toMatch(first("0"));
+    const pid = Number(/^hi\n(\d+)\n$/.exec(body(r.text))?.[1]);
     expect(Number.isInteger(pid)).toBe(true);
-    expect(await waitDead(pid)).toBe(true);
+    expect(isDead(pid)).toBe(true); // gone when the call returns
   });
 
-  it("kills a background child that detached its output too", async () => {
-    const r = await run("sleep 30 >/dev/null 2>&1 & echo $!");
-    const pid = Number(/stdout:\n(\d+)/.exec(r.text)?.[1]);
-    expect(await waitDead(pid)).toBe(true);
+  it("stops a background child that detached its output too, and one in a session of its own", async () => {
+    const r = await run("sleep 30 >/dev/null 2>&1 & echo $!; setsid sleep 31 >/dev/null 2>&1 & echo $!");
+    const pids = body(r.text).trim().split("\n").map(Number);
+    expect(pids.length).toBe(2);
+    expect(pids.map(isDead)).toEqual([true, true]);
   });
 });
 

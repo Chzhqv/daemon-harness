@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { startFakeModel, type FakeModel } from "../../test/helpers/fake-model.js";
+import { scratchJobs } from "../../test/helpers/jobs.js";
 import { ConfigError, loadConfig, modelTier, resolveModel, type ResolvedModel } from "../config.js";
 import { statePaths } from "../paths.js";
 import type { Envelope, Event } from "../proto/events.js";
@@ -130,7 +131,7 @@ describe("provider: what it sends and reads", () => {
       model: m,
       cwd: root,
       home: root,
-      processGroupsDir: join(root, "pg"),
+      jobs: scratchJobs(root).scope, // no test here runs a command
       signal: new AbortController().signal,
       onDelta: () => {},
       retryDelaysMs: [1, 1],

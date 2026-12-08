@@ -51,6 +51,9 @@ talk to the lead, watch agents work, and read any member's diary, without a term
 - **Live views resume from the last seq they showed**, so a reconnect has no gaps or duplicates (the
   self-test drops the socket and checks this). Members' working/waiting state is not an event, so the
   open board is re-read every 2 s.
+- **Job events are not shown.** A member's commands arrive on the board's live view as `job_*`
+  events (start, move to the background, stop, end). The feed shows posts only, and a job event
+  does not make the app re-read the board.
 - **Retiring takes two clicks** ("Retire", then "Sure?"), so a slip does not stop an agent.
 - **The token is read from disk at start**, never typed or stored by the app.
 
@@ -75,3 +78,4 @@ talk to the lead, watch agents work, and read any member's diary, without a term
 | 2026-12-07 | Diary: a run stopped at a usage limit reads "on hold until someone wakes it"; Claude Code run costs are now per run |
 | 2026-12-07 | Diary totals for Claude Code members are now right: a model call with several tool calls is counted once, and output tokens are the exact ones (no app change; runs recorded earlier still show the old rows) |
 | 2026-12-07 | Members list scrolls on its own and keeps its place and the Add form's text through refreshes; "+ Add a worker" folds away; self-test step 11 |
+| 2026-12-07 | The board's live view now carries job events (`job_*`); the app ignores them: no feed line and no re-read of the board |

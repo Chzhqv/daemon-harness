@@ -15,6 +15,7 @@ import {
   type ToolSchema,
 } from "./provider.js";
 import { runTool, TOOL_SCHEMAS, type ToolOutcome } from "./tools/registry.js";
+import type { JobScope } from "../jobs/jobs.js";
 import type { ShellContext } from "./tools/shell.js";
 
 /** What the loop needs of a log: a thread's EventLog, or a board member's trace. */
@@ -76,7 +77,8 @@ export interface RunOptions {
   model: ResolvedModel;
   cwd: string;
   home: string;
-  processGroupsDir: string;
+  /** The job engine and whose jobs the run's commands are. */
+  jobs: JobScope;
   /** Extra environment for the run's shell commands. */
   env?: Readonly<Record<string, string>>;
   signal: AbortSignal;
@@ -140,7 +142,7 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
 async function step(o: RunOptions): Promise<RunResult> {
   const { log, signal } = o;
   const tools = o.tools ?? NATIVE_TOOLS;
-  const ctx: ShellContext = { cwd: o.cwd, home: o.home, signal, processGroupsDir: o.processGroupsDir, ...(o.env !== undefined ? { env: o.env } : {}) };
+  const ctx: ShellContext = { cwd: o.cwd, home: o.home, signal, jobs: o.jobs, ...(o.env !== undefined ? { env: o.env } : {}) };
   const delays = o.retryDelaysMs ?? RETRY_DELAYS_MS;
   /** The model in use: the member's, until a failure moves the rest of the run to its fallback. */
   let model = o.model;

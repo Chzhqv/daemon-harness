@@ -215,10 +215,11 @@ export function jsSchema(inner: readonly ToolSchema[]): ToolSchema {
     description: [
       "Run a short JavaScript script (async; use await) that calls your other tools and processes their results, to do several steps in one call: read many files, filter output, loop over items, then return a summary.",
       "Each tool returns its text result as a string, or throws an Error with the error text (use try/catch). `return` a value to get it back; console.log works too.",
-      'The strings are exactly what the tool would show you: tools.shell returns "exit 0\\nstdout:\\n<output>\\nstderr:\\n<output>", so take the part after "stdout:\\n" before splitting into lines.',
+      'The strings are exactly what the tool would show you: tools.shell returns "exit 0, 0.1s, cwd <folder>\\n<output>", so drop the first line before splitting the output into lines.',
+      "A failed call throws, and for tools.shell that is every exit but 0: `grep` that finds nothing exits 1. Catch it, or end such a command with `|| true`.",
       "The script has no require, fetch, process or file access of its own: only these tools.",
       ...inner.map((s) => `- ${signature(s)}`),
-      'Example: const ls = await tools.shell({command: "ls src"}); const files = ls.split("stdout:\\n")[1].split("\\n").filter(f => f.endsWith(".ts")); const out = []; for (const f of files) out.push(f + ": " + (await tools.read({path: "src/" + f, limit: 1}))); return out;',
+      'Example: const ls = await tools.shell({command: "ls src"}); const files = ls.split("\\n").slice(1).filter(f => f.endsWith(".ts")); const out = []; for (const f of files) out.push(f + ": " + (await tools.read({path: "src/" + f, limit: 1}))); return out;',
     ].join("\n"),
     parameters: {
       type: "object",
@@ -242,7 +243,7 @@ export function jsArgs(args: unknown): { code: string; timeoutMs?: number } | nu
   return out;
 }
 
-/** Inner calls get a context whose signal stops with the script. */
+/** Inner calls get a context whose signal stops with the script: a command the script still waits for is stopped with it. */
 export function innerContext(ctx: ShellContext, signal: AbortSignal): ShellContext {
-  return { ...ctx, signal };
+  return { ...ctx, signal, stoppedWhy: "the script that ran it was stopped" };
 }

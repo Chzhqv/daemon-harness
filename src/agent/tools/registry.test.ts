@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { scratchJobs } from "../../../test/helpers/jobs.js";
 import { runTool, TOOL_SCHEMAS } from "./registry.js";
 import type { ShellContext } from "./shell.js";
 
@@ -14,7 +15,7 @@ beforeEach(async () => {
     cwd: join(root, "work"),
     home: join(root, "home"),
     signal: new AbortController().signal,
-    processGroupsDir: join(root, "process-groups"),
+    jobs: scratchJobs(root).scope,
   };
   await mkdir(ctx.cwd);
   await mkdir(ctx.home);
@@ -63,12 +64,17 @@ describe("runTool", () => {
   it("passes a shell outcome through", async () => {
     const ok = await runTool(ctx, "shell", { command: "echo hi" });
     expect(ok.isError).toBe(false);
-    expect(ok.text).toBe("exit 0\nstdout:\nhi\n");
+    expect(ok.text).toMatch(new RegExp(`^exit 0, \\d+\\.\\ds, cwd ${ctx.cwd}\nhi\n$`));
     const missing = await runTool(ctx, "shell", { command: "exit 127" });
     expect(missing.isError).toBe(true);
+    // Status comes from the exit code: a non-zero exit is a failed call.
     const nonZero = await runTool(ctx, "shell", { command: "exit 3" });
-    expect(nonZero.isError).toBe(false);
-    expect(nonZero.text.startsWith("exit 3")).toBe(true);
+    expect(nonZero.isError).toBe(true);
+    expect(nonZero.text.startsWith("exit 3, ")).toBe(true);
+    // A failure of the tool itself is a result too, never a rejection.
+    const nowhere = await runTool(ctx, "shell", { command: "true", cwd: "nope" });
+    expect(nowhere).toMatchObject({ isError: true });
+    expect(nowhere.text).toMatch(/^ESPAWN: cannot start the command in /);
   });
 
   it("turns a ToolError into an error outcome with its code", async () => {
@@ -104,7 +110,7 @@ describe("runTool", () => {
   });
 
   it("does not reject when the thrown value is not an Error", async () => {
-    const hostile = { cwd: ctx.cwd, home: ctx.home, processGroupsDir: ctx.processGroupsDir } as unknown as ShellContext;
+    const hostile = { cwd: ctx.cwd, home: ctx.home, jobs: ctx.jobs } as unknown as ShellContext;
     const r = await runTool(hostile, "read", { path: "a.txt" });
     expect(r.isError).toBe(true);
   });

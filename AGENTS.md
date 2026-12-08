@@ -17,7 +17,7 @@ Always put the pinned Node first: `export PATH=$PWD/.tools/node/bin:$PATH` (Node
 |---|---|
 | `npm run typecheck` | `tsc --noEmit` |
 | `npm test` | Unit and integration tests (vitest), against a fake model server |
-| `npm run test:acceptance` | Builds, then checks that a real daemon survives `kill -9` |
+| `npm run test:acceptance` | Builds, then checks that a real daemon survives `kill -9`, and that one killed while a job runs stops the job's tree at its next start and records its end |
 | `DAEMON_REAL_CLAUDE=1 npx vitest run --config vitest.real.config.ts` | The Claude Code driver against the real `claude` CLI (costs a few cents); run it after changing `src/board/drivers/claude.ts`, `src/board/drivers/claude-plugin.ts` or `src/agent/tools/processes.ts` |
 | `npm run build` | Builds `dist/`; the `daemon` command runs `dist/cli/main.js` |
 | `node scripts/baseline.mjs trivial\|real\|accuracy\|accuracy-easy` | Runs one fixed board on a scratch daemon and prints its ledger (failed tool calls by kind, how the shell was used) and, per member, its runs, failed tool calls and test-suite runs (a few cents); run `trivial` and `real` three times before and after a change that should save tokens and compare medians and the fixed counts. `accuracy` has three workers in worktrees, a brief the code contradicts and a fault only the merged result shows, with an objective check and the cause of each failure: run it five times with `--model haiku` (it passed five of five on the current wording, and three of five before the task's last sentence was reworded) and five with `--model sonnet`; a change that lowers it is not kept, whatever it saves. `accuracy-easy` is the earlier three-bug task, which every model passes |
@@ -55,6 +55,7 @@ new code.
 ## Layout
 
 `src/cli` (the `daemon` command), `src/daemon` (start-up, RPC handler, recovery), `src/board`
-(store, fold, runtime, members, hub), `src/agent` (run loop, provider, context, tools), `src/proto`
+(store, fold, runtime, members, hub), `src/agent` (run loop, provider, context, tools), `src/jobs`
+(the job engine: every command a member runs, its record and its log), `src/proto`
 (schemas), `src/rpc` (JSON-RPC), `test/` (fake model, fake claude, acceptance), `app/` (the Tauri
 desktop app: `src/` TypeScript, `src-tauri/` Rust), `docs/`, `research/`.

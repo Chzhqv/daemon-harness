@@ -7,7 +7,7 @@ import type { ChatMessage } from "./provider.js";
 
 export const SYSTEM_PROMPT = [
   "You are a coding agent working in the user's project directory.",
-  "You have four tools: read (read a text file), write (create or replace a file), edit (replace text in a file) and shell (run a command with /bin/sh -c).",
+  "You have four tools: read (read a text file), write (create or replace a file), edit (replace text in a file) and shell (run a command with bash -o pipefail -c).",
   "Read before you edit. Prefer small, exact edits to rewriting whole files. Check your work by running the project's tests or commands.",
   "A failed tool call is reported to you as an error result: read it and adjust. Answer in plain text when the task is done.",
 ].join("\n");

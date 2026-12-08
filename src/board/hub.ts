@@ -6,7 +6,7 @@ import { statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { ConfigError, loadConfig, modelTier, resolveModel, type ClaudeDriverConfig, type ResolvedModel } from "../config.js";
 import type { StatePaths } from "../paths.js";
-import { HUMAN, MAIN_THREAD, formatBoardId, type BoardId, type BoardInfo } from "../proto/board.js";
+import { HUMAN, MAIN_THREAD, SYSTEM, formatBoardId, type BoardId, type BoardInfo } from "../proto/board.js";
 import { BoardError, BoardRuntime, type Driver, type MemberAccess, type MemberSocket } from "./board.js";
 import { Desktop } from "../desktop/desktop.js";
 import type { SweptJob } from "../daemon/orphans.js";
@@ -269,10 +269,14 @@ export class BoardHub {
     return this.#boards.size;
   }
 
-  /** Stops every run, then every job: a run's stop ends the command it waits for, the rest are ended here. */
+  /**
+   * Stops every run, then every job of a board: a run's stop ends the command it waits for, and
+   * the ones in the background are ended here. No run starts afterwards, so no job does either.
+   */
   async interruptAll(): Promise<void> {
     await Promise.all([...this.#boards.values()].map((b) => b.interruptAll()));
-    await this.jobs.close();
+    const mine = new Set([...this.#boards.keys()].map(formatBoardId));
+    await this.jobs.stopWhere((job) => mine.has(job.scope), SYSTEM, "the daemon is stopping");
   }
 
   closeAll(): void {

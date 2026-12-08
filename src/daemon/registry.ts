@@ -5,11 +5,13 @@
 import { statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { ConfigError, loadConfig, resolveModel, type ResolvedModel } from "../config.js";
+import { Jobs } from "../jobs/jobs.js";
 import { eventsFile, type StatePaths } from "../paths.js";
+import { SYSTEM } from "../proto/board.js";
 import { EventLog, LogCorruptError } from "../store/event-log.js";
 import { createThreadDir, listThreads, readThreadMeta } from "../store/thread-dir.js";
 import { recoverThread } from "./recovery.js";
-import { ThreadRuntime } from "./thread.js";
+import { ThreadRuntime, threadScope } from "./thread.js";
 
 export class ThreadNotFound extends Error {}
 export class UnknownModel extends Error {}
@@ -20,6 +22,8 @@ export class ThreadLoadError extends Error {}
 export interface ThreadRegistryOptions {
   paths: StatePaths;
   logMessage: (message: string) => void;
+  /** The job engine every thread's commands run on. Default: one of the registry's own on `paths`. */
+  jobs?: Jobs;
 }
 
 function describe(err: unknown): string {
@@ -30,10 +34,12 @@ export class ThreadRegistry {
   readonly #paths: StatePaths;
   readonly #logMessage: (message: string) => void;
   readonly #threads = new Map<number, ThreadRuntime>();
+  readonly #jobs: Jobs;
 
   constructor(options: ThreadRegistryOptions) {
     this.#paths = options.paths;
     this.#logMessage = options.logMessage;
+    this.#jobs = options.jobs ?? new Jobs({ logsDir: options.paths.jobsDir, recordsDir: options.paths.processGroupsDir, log: options.logMessage });
   }
 
   /** Recovers every thread on disk. Synchronous; runs at startup, before any client can connect. */
@@ -94,7 +100,7 @@ export class ThreadRegistry {
       created_ms: Date.now(),
     });
     const log = EventLog.open(eventsFile(this.#paths, meta.id), meta.id);
-    const runtime = new ThreadRuntime({ meta, log, paths: this.#paths, logMessage: this.#logMessage });
+    const runtime = new ThreadRuntime({ meta, log, paths: this.#paths, logMessage: this.#logMessage, jobs: this.#jobs });
     this.#threads.set(meta.id, runtime);
     if (params.text !== undefined) runtime.start(params.text, model);
     return runtime;
@@ -132,7 +138,7 @@ export class ThreadRegistry {
       if (err instanceof LogCorruptError) throw new ThreadLoadError(`thread ${id} cannot be loaded: ${err.message}`);
       throw err;
     }
-    const runtime = new ThreadRuntime({ meta, log, paths: this.#paths, logMessage: this.#logMessage });
+    const runtime = new ThreadRuntime({ meta, log, paths: this.#paths, logMessage: this.#logMessage, jobs: this.#jobs });
     this.#threads.set(id, runtime);
     return runtime;
   }
@@ -151,6 +157,9 @@ export class ThreadRegistry {
 
   async interruptAll(): Promise<void> {
     await Promise.all(Array.from(this.#threads.values(), (thread) => thread.interrupt()));
+    // A run's stop ends the command it waited for; one that had moved to the background is ended here.
+    const mine = new Set(Array.from(this.#threads.keys(), threadScope));
+    await this.#jobs.stopWhere((job) => mine.has(job.scope), SYSTEM, "every run was stopped");
   }
 
   /** Closes every log. Call after interruptAll. */

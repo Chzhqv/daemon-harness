@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { startFakeModel, type FakeModel } from "../../test/helpers/fake-model.js";
+import { scratchJobs, type ScratchJobs } from "../../test/helpers/jobs.js";
 import type { ResolvedModel } from "../config.js";
 import type { Delta, Envelope } from "../proto/events.js";
 import { EventLog, type EventLogIo } from "../store/event-log.js";
@@ -15,6 +16,7 @@ let fake: FakeModel;
 let log: EventLog;
 let abort: AbortController;
 let deltas: Delta[];
+let jobs: ScratchJobs;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -53,7 +55,7 @@ function options(): RunOptions {
     model: model(),
     cwd: join(root, "work"),
     home: join(root, "home"),
-    processGroupsDir: join(root, "process-groups"),
+    jobs: jobs.scope,
     signal: abort.signal,
     onDelta: (d) => deltas.push(d),
   };
@@ -97,10 +99,12 @@ beforeEach(async () => {
   log = openLog();
   abort = new AbortController();
   deltas = [];
+  jobs = scratchJobs(root);
 });
 
 afterEach(async () => {
   abort.abort();
+  await jobs.engine.close("system", "the test is over");
   await fake.close();
   log.close();
   await rm(root, { recursive: true, force: true });
@@ -144,7 +148,12 @@ describe("runLoop", () => {
     );
     expect(await run()).toEqual({ reason: "done" });
 
-    expect(resultText("c1")).toMatchObject({ text: "exit 0\nstdout:\nhello\n", is_error: false });
+    const text = resultText("c1").text;
+    expect(text).toMatch(new RegExp(`^exit 0, \\d+\\.\\ds, cwd ${join(root, "work")}\nhello\n$`));
+    expect(resultText("c1").is_error).toBe(false);
+    // The command was a job of the engine, and the run's call was given its result.
+    expect(jobs.events.map((e) => e.type)).toEqual(["job_spawned", "job_ended"]);
+    expect(jobs.events[1]).toMatchObject({ exit_code: 0, delivered_to: ["tester"] });
     const r = ofType("tool_result")[0];
     expect(r?.cell).toBe(0);
     expect(ofType("assistant_message").map((a) => a.stop)).toEqual(["tool_use", "end_turn"]);
@@ -154,7 +163,7 @@ describe("runLoop", () => {
     expect(second[2]?.tool_calls).toEqual([
       { id: "c1", type: "function", function: { name: "shell", arguments: '{"command":"echo hello"}' } },
     ]);
-    expect(second[3]).toEqual({ role: "tool", tool_call_id: "c1", content: "exit 0\nstdout:\nhello\n" });
+    expect(second[3]).toEqual({ role: "tool", tool_call_id: "c1", content: text });
     expectGapless();
   });
 
@@ -298,14 +307,10 @@ describe("runLoop", () => {
     expect(resultText("two")).toEqual({ text: SKIPPED_TEXT, is_error: true, ms: 0 });
     expect(ofType("tool_result").map((r) => r.call_id)).toEqual(["one", "two"]);
     expect(existsSync(marker)).toBe(false);
-    await until(() => {
-      try {
-        process.kill(pid, 0);
-        return false;
-      } catch {
-        return true;
-      }
-    });
+    // The run settles when its command's tree is gone: there is nothing to wait for here.
+    expect(existsSync(`/proc/${pid}`)).toBe(false);
+    expect(jobs.events.find((e) => e.type === "job_stop")).toMatchObject({ by: "tester", reason: "its run was stopped" });
+    expect(jobs.events.find((e) => e.type === "job_ended")).toMatchObject({ ended: "stopped", delivered_to: [] });
     expect(ofType("assistant_message")).toHaveLength(1);
     expectGapless();
   });

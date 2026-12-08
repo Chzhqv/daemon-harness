@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { startFakeModel, type FakeModel } from "../../../test/helpers/fake-model.js";
+import { scratchJobs } from "../../../test/helpers/jobs.js";
 import { BoardHub } from "../../board/hub.js";
 import { BoardStore } from "../../board/store.js";
 import type { ResolvedModel } from "../../config.js";
@@ -114,13 +115,13 @@ describe("runJs", () => {
     expect(jsArgs({ nope: 1 })).toBeNull();
     const schema = jsSchema(TOOL_SCHEMAS);
     expect(schema.description).toContain("tools.read({path, offset?, limit?})");
-    expect(schema.description).toContain("tools.shell({command, workdir?, timeoutMs?})");
+    expect(schema.description).toContain("tools.shell({command, cwd?, timeoutMs?, fresh?})");
   });
 
   it("drives the real native tools", async () => {
     await writeFile(join(root, "a.txt"), "alpha");
     await writeFile(join(root, "b.txt"), "beta");
-    const ctx = { cwd: root, home: root, processGroupsDir: join(root, "pg"), signal: new AbortController().signal };
+    const ctx = { cwd: root, home: root, jobs: scratchJobs(root).scope, signal: new AbortController().signal };
     const r = await runJs({
       code: `const names = (await tools.shell({ command: "ls" })).split("\\n").filter((l) => l.endsWith(".txt"));
              const out = {};

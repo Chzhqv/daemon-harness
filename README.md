@@ -59,7 +59,7 @@ database: nothing is deleted.
 ```sh
 daemon daemon run &                                  # or start it in its own terminal
 daemon board new --cwd ~/proj -- "add a /health endpoint and a test"   # prints b1; the lead starts
-daemon board watch b1                                # follow posts live (Ctrl-C to stop)
+daemon board watch b1                                # follow posts and jobs live (Ctrl-C to stop)
 daemon post b1 -- "use port 8080"                     # to the lead in #main
 daemon post b1 --thread general --wake w1 -- "w1, also check the README"
 daemon board show b1                                 # threads, members, latest posts
@@ -298,5 +298,15 @@ http = "127.0.0.1:7700"     # host:port; keep 127.0.0.1 unless other machines mu
   that, or at once on a quota error, the rest of the run uses the fallback, and the trace gets a
   `model_switched` row. A worker may spawn helpers only on a lower tier than its own model. Leads may
   spawn any tier. OpenRouter calls ask for the real cost, so `usage.cost_usd_micros` is filled in.
+- Every command a daemon-driver agent runs with `shell` is a **job** of the daemon: it runs under
+  `bash -o pipefail` in a process group of its own, and its output is written to
+  `~/.local/state/daemon-harness/jobs/b<board>/j<n>.log` (at most 8 MiB a job). Anything but exit 0
+  is a failed call. A command still running after 25 s goes on in the background, and the agent is
+  told its job id and log file; running the same command again in the same folder joins it.
+  `daemon board watch` shows each job's start and end. Jobs are stopped when their member is
+  retired, their board is archived or the daemon stops. A daemon killed while a job runs stops
+  what is left of it at its next start and records the job's end on the board. A job in the
+  background keeps the member token of the run that started it, which stops working when that
+  run ends. Claude Code members' own Bash is not a job yet.
 - The daemon is started by hand (`daemon daemon run`) and does not come back after a reboot.
 - State lives in `~/.local/state/daemon-harness/`.
