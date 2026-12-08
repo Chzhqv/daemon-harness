@@ -237,6 +237,8 @@ interface Working {
   frames?: Map<number, { from: BoardSeq; to: BoardSeq }>;
   /** A Claude Code run: how many frames were written to its sessions. */
   written?: number;
+  /** The board's head when the member passed with `retire` in this run (its `retire_armed`); it retires as the run settles. */
+  retire?: BoardSeq;
 }
 
 /** What a run is told while it works: the texts it is given, and their sections and posts for `wake_sections`. */
@@ -1344,16 +1346,33 @@ export class BoardRuntime {
    * `board_pass` of `handle`, in its run: it settles its wake without a post. With `wait`, it waits
    * for those members: until all of them have stopped, or `timeout` ms have passed, it is not woken by
    * their posts alone. A plain pass ends an armed wait; a new one replaces it. The run's cursor moves
-   * when the run settles, as for any run. Returns what the member is told.
+   * when the run settles, as for any run. With `retire` (a worker only, never with `wait`), the
+   * member retires as its run settles, so that its trace and cost are whole, unless work for it
+   * arrives first (`#retireWanted`); outside a run it retires at once. Returns what the member is told.
    */
-  pass(handle: Handle, wait?: { members: readonly string[]; timeout?: number }): string {
+  async pass(handle: Handle, wait?: { members: readonly string[]; timeout?: number }, retire = false): Promise<string> {
     this.#notArchived();
     const me = this.#activeMember(handle);
     const armed = this.fold.waits.get(handle);
     const list = (hs: readonly Handle[]): string => hs.map((h) => `@${h}`).join(", ");
+    if (retire) {
+      if (me.permission !== "worker") throw new BoardError("EPERM", "only a worker retires itself; a lead stays for the board");
+      if (wait !== undefined) throw new BoardError("EINVALID", "`retire` and `await` do not go together");
+    }
     if (wait === undefined) {
       if (armed !== undefined) this.#endWait(handle, "passed", armed);
-      return `passed: nothing was posted${armed !== undefined ? `, and your wait on ${list(armed.members)} is over` : ""}. End your run now with a short reply.`;
+      const over = armed !== undefined ? `, and your wait on ${list(armed.members)} is over` : "";
+      if (!retire) return `passed: nothing was posted${over}. End your run now with a short reply.`;
+      const working = this.#working.get(handle);
+      if (working === undefined) {
+        const gone = await this.#retire(handle, handle, "done");
+        return `passed: nothing was posted${over}. Retired ${list(gone)}.`;
+      }
+      working.retire = this.fold.head;
+      this.#store.appendTrace(this.id, handle, { type: "retire_armed", run: working.run, board_seq: working.retire });
+      const below = this.fold.subtree(handle);
+      const with_ = below.length > 0 ? `, and ${list(below)} with you` : "";
+      return `passed: nothing was posted${over}. You retire when this run ends${with_}, unless work for you arrives first. End your run now with a short reply.`;
     }
     const members = [...new Set(wait.members.map((h) => h.trim().replace(/^@/, "")).filter((h) => h !== ""))];
     if (me.permission === "client") throw new BoardError("EPERM", "only agents may pass with `await`");
@@ -1869,7 +1888,34 @@ export class BoardRuntime {
     } else if (result.reason === "error" && !this.#stopping && !this.#retired(handle)) {
       this.#health(m, run, result.error ?? "unknown error", first);
     }
+    // A worker that passed with `retire` retires now that its run has settled, unless work for it
+    // arrived after the pass: then the retire is dropped, and that work wakes it like any member.
+    if (working.retire !== undefined && !this.#stopping && !this.#retired(handle)) {
+      if (this.#retireWanted(handle, working.retire)) {
+        try {
+          await this.#retire(handle, handle, "done");
+        } catch (err) {
+          this.#deps.logMessage(`${formatBoardId(this.id)} @${handle}: could not retire after run ${run}: ${describe(err)}`);
+        }
+      } else {
+        this.#deps.logMessage(`${formatBoardId(this.id)} @${handle}: run ${run} passed with retire; work for it arrived after seq ${working.retire}, so it stays`);
+      }
+    }
     this.schedule();
+  }
+
+  /**
+   * Whether `handle`, which passed with `retire` when the board's head was `armed`, still retires as
+   * its run settles: nothing for it is after its cursor, and nothing for it came after the pass (the
+   * run may have been given it already, and its cursor be past it).
+   */
+  #retireWanted(handle: Handle, armed: BoardSeq): boolean {
+    const cursor = this.#store.cursor(this.id, handle);
+    for (let i = this.#since(Math.min(cursor, armed)); i < this.#log.length; i++) {
+      const env = this.#log[i]!;
+      if ((env.seq > cursor || env.seq > armed) && deliverable(handle, env, this.fold) !== null) return false;
+    }
+    return true;
   }
 
   /**

@@ -417,8 +417,8 @@ describe("the briefing", () => {
     for (const text of [lead, worker]) {
       expect(text).not.toContain("Never wait inside a run");
       expect(text).not.toContain("end your run; their reports wake you");
-      // The Code Mode briefing lists the fields of `await`.
-      expect(text).toContain("- board_pass {await?}: Settle this wake without posting.");
+      // The Code Mode briefing lists the fields of `await` (and a worker's `retire`, from 8a).
+      expect(text).toContain(`- board_pass {await?${text === worker ? ", retire?" : ""}}: Settle this wake without posting.`);
       expect(text).toMatch(/\n {6}members: Handles to wait for: [^\n]+\n {6}timeout\?: Wake anyway after this long, in ms\. Default: no limit\./);
       // job_wait says what it said.
       expect(text).toContain("Use it in place of sleep or a loop. You need not wait at all: a job's end is sent to you as a message, and one you were given here is not sent again.");

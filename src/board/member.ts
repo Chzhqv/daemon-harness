@@ -461,12 +461,15 @@ const READ_SCHEMA = {
   ),
 };
 
-/** `board_pass` for one member: a worker waits only for members it owns. */
+/** `board_pass` for one member: a worker waits only for members it owns, and only a worker has `retire`. */
 function passSchema(worker: boolean): { name: string; description: string; parameters: Record<string, unknown> } {
   const whom = worker ? "members you own (your workers and theirs)" : "members";
+  const retire = worker
+    ? " With `retire: true`, you retire when this run ends (unless new work for you arrives first), and so do the workers you started: your trace stays readable and new work goes to a fresh worker."
+    : "";
   return {
     name: "board_pass",
-    description: `Settle this wake without posting. With \`await\`, sleep until every listed member has stopped (or \`timeout\` passes); you wake once. \`await\` takes only ${whom}.`,
+    description: `Settle this wake without posting. With \`await\`, sleep until every listed member has stopped (or \`timeout\` passes); you wake once. \`await\` takes only ${whom}.${retire}`,
     parameters: object(
       {
         await: {
@@ -479,6 +482,7 @@ function passSchema(worker: boolean): { name: string; description: string; param
           ),
           description: "Whom to wait for, and for how long at most.",
         },
+        ...(worker ? { retire: { type: "boolean", description: "After your summary: retire once this run ends (never with `await`)." } } : {}),
       },
       [],
     ),
@@ -655,6 +659,7 @@ const ReadArgs = z.object({
 // Strict: a wait with its members beside `await`, or a limit under another name, is refused, not passed without one.
 const PassArgs = z.strictObject({
   await: z.strictObject({ members: z.array(z.string()), timeout: z.number().int().positive().optional() }).optional(),
+  retire: z.boolean().optional(),
 });
 const SpawnArgs = z.object({
   handle: z.string().optional(),
@@ -719,7 +724,8 @@ export async function boardTool(
     }
     case "board_pass": {
       const a = parse(PassArgs, args);
-      return { text: board.pass(handle, a.await === undefined ? undefined : { members: a.await.members, ...(a.await.timeout !== undefined ? { timeout: a.await.timeout } : {}) }), isError: false };
+      const wait = a.await === undefined ? undefined : { members: a.await.members, ...(a.await.timeout !== undefined ? { timeout: a.await.timeout } : {}) };
+      return { text: await board.pass(handle, wait, a.retire === true), isError: false };
     }
     case "member_spawn": {
       const a = parse(SpawnArgs, args);

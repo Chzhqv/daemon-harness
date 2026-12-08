@@ -95,6 +95,8 @@ export function traceLines(event: Raw): TraceLine[] {
       return [at({ kind: "note", text: `Claude Code compacted its session${event["tokens_before"] !== undefined ? ` (~${String(event["tokens_before"])} tokens)` : ""}; its next run is given everything again` })];
     case "model_switched":
       return [at({ kind: "note", text: `${String(event["from"])} failed; switched to ${String(event["to"])}`, full: String(event["error"]) })];
+    case "retire_armed":
+      return [at({ kind: "note", text: "Passed with retire: it retires when this run ends, unless new work for it arrives first" })];
     case "run_settled": {
       if (typeof event["held_through"] === "number") {
         return [at({ kind: "error", text: `Run ${String(run)} stopped at a usage limit; on hold until someone wakes it`, full: String(event["error"] ?? "") })];

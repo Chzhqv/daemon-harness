@@ -153,6 +153,8 @@ export function renderTraceEvent(raw: Raw): string {
     }
     case "model_switched":
       return `  !! ${String(e["from"])} failed; the rest of run ${String(e["run"])} uses ${String(e["to"])} (${oneLine(String(e["error"]), 100)})`;
+    case "retire_armed":
+      return `  .. passed with retire: it retires when run ${String(e["run"])} settles, unless work for it arrives after board seq ${String(e["board_seq"])}`;
     case "run_settled":
       return `run ${String(e["run"])} settled: ${String(e["reason"])}${e["error"] ? ` (${String(e["error"])})` : ""}`;
     default:

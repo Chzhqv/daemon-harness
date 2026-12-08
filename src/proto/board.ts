@@ -356,6 +356,18 @@ const TraceInboxSchema = z.looseObject({
   text: z.string(),
 });
 
+/**
+ * A worker passed with `retire` in run `run`, when the board's head was `board_seq`: it retires as
+ * the run settles, unless something for it arrives after that seq (a post that wakes it, a job's end
+ * it is owed), which drops the retire. A run that does not settle `done` or `error` with its cursor
+ * moved leaves work for it, and drops it too.
+ */
+const TraceRetireArmedSchema = z.looseObject({
+  type: z.literal("retire_armed"),
+  run: z.number().int().positive(),
+  board_seq: SeqSchema,
+});
+
 /** The run moved to its fallback model after `from` failed for good; the rest of the run uses `to`. */
 const TraceModelSwitchedSchema = z.looseObject({
   type: z.literal("model_switched"),
@@ -429,6 +441,7 @@ export const TraceEventSchema = z.discriminatedUnion("type", [
   TraceWakeSectionsSchema,
   TraceAssistantSchema,
   TraceToolResultSchema,
+  TraceRetireArmedSchema,
   TraceRunSettledSchema,
 ]);
 export type TraceEvent = z.infer<typeof TraceEventSchema>;
