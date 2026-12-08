@@ -60,6 +60,17 @@ new code.
      cause is in the harness: a lost or wrong delivery, a broken tool call, the set-up. A model's
      mistake is recorded and ignored.
    - No task is tuned: no wording change, no new variant, no pass-rate target.
+9. **The harness never decides what a model remembers.** It may decide when a member's history is
+   compacted (the model writes its own summary), and it must then give the member again everything
+   it gave before: after any compaction, Claude Code's own included, and in every new session.
+   - Memory is the `MEMORY.md` files that people and members write (`~/.daemon/memory`,
+     `<project>/.agents/memory`), and the daemon only delivers them. It keeps no memory store of
+     its own and makes no model call of its own to take notes or to judge what matters.
+   - There is no sandbox inside the harness. Members act with the user's OS rights; deny rules
+     and permission modes are hints, not a boundary.
+   - Nothing is added without a measured need. Claude Code compacts its own sessions; the daemon
+     gets a compaction pass of its own only once a member's prompt passes 200,000 tokens in real
+     use. The logs get no retention, rotation or replay tooling until one is measured to be needed.
 
 ## Layout
 

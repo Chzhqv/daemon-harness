@@ -352,7 +352,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     .daemon/config.toml` written so the text has no `/.daemon`, another program that reads them. The
     daemon driver's `shell` and `js` tools have no rule at all (only its file tools do). A member's
     own run token is in its environment by design. The lead has the same rules as a worker and the
-    same ways around them. Workers are really kept out only once they run in containers.
+    same ways around them. No part of the harness keeps a member out for real, and none is
+    planned: there is no sandbox inside the harness (`AGENTS.md` rule 9).
 - **Jobs** (`jobs/jobs.ts`, `jobs/log.ts`): every command the daemon runs for a member is a job of
   one engine, shared by all boards and milestone-1 threads. The daemon driver's `shell` tool runs
   on it, and so does a Claude Code member's `Bash`, which the member plugin answers from the
@@ -422,7 +423,9 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     alone (`renderJobEnd`), so it is the same after a restart: `Job j<n> has ended`, the command,
     whose it was, then the line every result starts with, the last 20 lines and the log file. A
     member that was given the end by a wait of its own (`delivered_to`), or asked for it since
-    (`job_delivered`), is not sent it.
+    (`job_delivered`), is not sent it. That holds after a crash too, on purpose: an end a wait
+    returned is not sent again even when the daemon died before the model read it, so a restart
+    never delivers old results as new work.
   - **`job_wait`** (a board tool of both drivers): `jobs` (ids such as `j3`), `until` (`any`, the
     default, or `all`) and `timeout` in ms, never longer than a command's own wait (25 s). It
     returns one block for each job: its result as its own call would have had it, or, for one
