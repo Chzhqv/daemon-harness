@@ -15,6 +15,7 @@ import { DaemonHandler, type DaemonControl } from "./handler.js";
 import { isLoopback, openHttpDoor, parseAddress, type HttpDoor } from "./http.js";
 import { ThreadRegistry } from "./registry.js";
 import { MemberTokens, ownerToken } from "./tokens.js";
+import { NO_WAKE_DELAY } from "../../test/helpers/wake-delay.js";
 
 let root: string;
 let paths: StatePaths;
@@ -52,6 +53,7 @@ beforeEach(async () => {
   fake = await startFakeModel();
   store = BoardStore.open(join(paths.stateDir, "daemon.db"));
   hub = new BoardHub({
+    ...NO_WAKE_DELAY,
     store,
     paths,
     logMessage: () => {},

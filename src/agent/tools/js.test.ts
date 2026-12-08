@@ -15,6 +15,7 @@ import { statePaths } from "../../paths.js";
 import { jsArgs, jsSchema, runJs } from "./js.js";
 import type { ToolOutcome } from "./registry.js";
 import { runTool, TOOL_SCHEMAS } from "./registry.js";
+import { NO_WAKE_DELAY } from "../../../test/helpers/wake-delay.js";
 
 let root: string;
 
@@ -154,6 +155,7 @@ describe("js on a board", () => {
     await mkdir(work);
     const store = BoardStore.open(join(paths.stateDir, "daemon.db"));
     const hub = new BoardHub({
+      ...NO_WAKE_DELAY,
       store,
       paths,
       logMessage: () => {},

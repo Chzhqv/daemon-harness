@@ -28,6 +28,7 @@ import type { BoardRuntime } from "../board.js";
 import { deliverable } from "../fold.js";
 import { BoardHub } from "../hub.js";
 import { BoardStore } from "../store.js";
+import { NO_WAKE_DELAY } from "../../../test/helpers/wake-delay.js";
 
 const FAKE = fileURLToPath(new URL("../../../test/helpers/fake-claude.mjs", import.meta.url));
 /** How long a command's own call is waited for in the tests that are about that cut. */
@@ -65,6 +66,7 @@ async function until(cond: () => boolean, what: string, ms = 15_000): Promise<vo
 
 function openHub(waitMs = LONG_WAIT_MS): BoardHub {
   const h = new BoardHub({
+    ...NO_WAKE_DELAY,
     store,
     paths,
     logMessage: () => {},

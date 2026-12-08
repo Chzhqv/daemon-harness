@@ -15,6 +15,7 @@ import type { BoardRuntime } from "./board.js";
 import { BoardHub } from "./hub.js";
 import { BoardStore } from "./store.js";
 import { branchFor, cleanupWorktree, createWorktree } from "./worktree.js";
+import { NO_WAKE_DELAY } from "../../test/helpers/wake-delay.js";
 
 let root: string;
 let repo: string;
@@ -52,6 +53,7 @@ beforeEach(async () => {
   store = BoardStore.open(join(paths.stateDir, "daemon.db"));
   logs = [];
   hub = new BoardHub({
+    ...NO_WAKE_DELAY,
     store,
     paths,
     logMessage: (m) => logs.push(m),
@@ -179,6 +181,7 @@ describe("worktree workers on a board", () => {
 
     // A bad model is refused after the worktree was made: the worktree is removed again.
     const strict = new BoardHub({
+      ...NO_WAKE_DELAY,
       store,
       paths,
       logMessage: () => {},

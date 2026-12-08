@@ -12,6 +12,7 @@ import { statePaths, type StatePaths } from "../paths.js";
 import type { BoardRuntime } from "./board.js";
 import { BoardHub } from "./hub.js";
 import { BoardStore } from "./store.js";
+import { NO_WAKE_DELAY } from "../../test/helpers/wake-delay.js";
 
 let root: string;
 let work: string;
@@ -24,6 +25,7 @@ let graceMs: number;
 function openHub(): BoardHub {
   store = BoardStore.open(join(paths.stateDir, "daemon.db"));
   return new BoardHub({
+    ...NO_WAKE_DELAY,
     store,
     paths,
     logMessage: () => {},

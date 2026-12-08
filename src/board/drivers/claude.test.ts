@@ -26,6 +26,7 @@ import { BoardStore } from "../store.js";
 import { claudeArgs } from "./claude.js";
 import { boardTool, boardToolSchemas, memberPrompt } from "../member.js";
 import { Desktop, type DesktopRunner } from "../../desktop/desktop.js";
+import { NO_WAKE_DELAY } from "../../../test/helpers/wake-delay.js";
 
 const FAKE = fileURLToPath(new URL("../../../test/helpers/fake-claude.mjs", import.meta.url));
 
@@ -109,6 +110,7 @@ beforeEach(async () => {
   desktop.configure({ enabled: true, display: ":9" });
   store = BoardStore.open(join(paths.stateDir, "daemon.db"));
   hub = new BoardHub({
+    ...NO_WAKE_DELAY,
     store,
     paths,
     logMessage: () => {},
@@ -547,6 +549,7 @@ describe("a Claude Code member", () => {
 
   it("uses the default driver when none is named, and an explicit driver over it", () => {
     const h2 = new BoardHub({
+      ...NO_WAKE_DELAY,
       store,
       paths,
       logMessage: () => {},
@@ -782,7 +785,7 @@ describe("a Claude Code member's model and effort", () => {
 describe("what a member is told about models", () => {
   it("names the providers, never the config file", () => {
     // A hub that reads the real config path of this test's home: there is none, so no provider.
-    const h2 = new BoardHub({ store, paths, logMessage: () => {} });
+    const h2 = new BoardHub({ ...NO_WAKE_DELAY, store, paths, logMessage: () => {} });
     let said = "";
     try {
       h2.create({ cwd: work, leadDriver: "daemon", leadModel: "haiku" });

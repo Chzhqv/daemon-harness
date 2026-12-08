@@ -7,7 +7,7 @@ import { isAbsolute, join } from "node:path";
 import { ConfigError, loadConfig, modelTier, resolveModel, type ClaudeDriverConfig, type ResolvedModel } from "../config.js";
 import type { StatePaths } from "../paths.js";
 import { HUMAN, MAIN_THREAD, SYSTEM, formatBoardId, type BoardId, type BoardInfo } from "../proto/board.js";
-import { BoardError, BoardRuntime, type Driver, type MemberAccess, type MemberSocket } from "./board.js";
+import { AGENT_WAKE_DELAY_MAX_MS, AGENT_WAKE_DELAY_MS, BoardError, BoardRuntime, type Driver, type MemberAccess, type MemberSocket } from "./board.js";
 import { Desktop } from "../desktop/desktop.js";
 import type { SweptJob } from "../daemon/orphans.js";
 import { Jobs } from "../jobs/jobs.js";
@@ -31,6 +31,10 @@ export interface BoardHubOptions {
   defaultDriver?: Driver;
   /** For tests: a desktop already configured (with a fake runner), instead of `[desktop]`. */
   desktop?: Desktop;
+  /** For tests: how long a wake caused by agent posts alone waits after the last of them, instead of 2 s. */
+  agentWakeDelayMs?: number;
+  /** For tests: and at most after the first, instead of 8 s. */
+  agentWakeDelayMaxMs?: number;
 }
 
 function describe(err: unknown): string {
@@ -44,6 +48,8 @@ export class BoardHub {
   readonly #resolve: (id?: string) => ResolvedModel;
   readonly #tier: (id: string) => number | null;
   readonly #retireGraceMs: number | undefined;
+  /** How long a wake by agent posts alone waits after the last of them, and at most after the first. */
+  readonly agentWakeDelay: { ms: number; maxMs: number };
   readonly #boards = new Map<BoardId, BoardRuntime>();
   readonly #resolveOption: boolean;
   /** The job engine of every board: each command a member runs is one of its jobs. */
@@ -61,6 +67,7 @@ export class BoardHub {
     this.#resolve = options.resolveModel ?? ((id) => this.#resolveFromConfig(id));
     this.#tier = options.modelTier ?? ((id) => this.#tierFromConfig(id));
     this.#retireGraceMs = options.retireGraceMs;
+    this.agentWakeDelay = { ms: options.agentWakeDelayMs ?? AGENT_WAKE_DELAY_MS, maxMs: options.agentWakeDelayMaxMs ?? AGENT_WAKE_DELAY_MAX_MS };
     this.jobs = options.jobs ?? new Jobs({ logsDir: this.#paths.jobsDir, recordsDir: this.#paths.processGroupsDir, log: this.#logMessage });
     this.#claude = options.claude;
     this.#defaultDriverOption = options.defaultDriver;
@@ -169,6 +176,8 @@ export class BoardHub {
       desktop: () => this.#desktop(),
       defaultWorkerModel: () => this.#fromConfig((c) => c.defaultWorkerModel),
       providerIds: () => this.#fromConfig((c) => [...c.providers.keys()]) ?? [],
+      agentWakeDelayMs: this.agentWakeDelay.ms,
+      agentWakeDelayMaxMs: this.agentWakeDelay.maxMs,
       ...(this.#retireGraceMs !== undefined ? { retireGraceMs: this.#retireGraceMs } : {}),
     });
   }

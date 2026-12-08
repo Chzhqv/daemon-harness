@@ -59,7 +59,7 @@ import {
   type WakeReason,
 } from "../proto/board.js";
 import { BoardError } from "./errors.js";
-import { BoardFold, deliverable, heldBy, type Deliverable, type FoldMember, type FoldThread, type FoldWait } from "./fold.js";
+import { BoardFold, deliverable, heldBy, immediate, type Deliverable, type FoldMember, type FoldThread, type FoldWait } from "./fold.js";
 import { boardLedger, type LedgerJob } from "./ledger.js";
 import { boardToolSchemas, CLAUDE_SHELL_TOOLS, JOB_END_KIND, memberIdentity, memberPrompt, memberTools, renderJobEnd, renderPost, type SpawnOffer } from "./member.js";
 import { claudeBriefing, ENV_MEMBER_SOCKET, ENV_MEMBER_TOKEN, ENV_STRICT_TOOLS, memberBaseEnv, writeMemberPlugin } from "./drivers/claude-plugin.js";
@@ -102,6 +102,10 @@ export interface BoardDeps {
   defaultWorkerModel?: () => string | undefined;
   /** The configured provider names, for the spawn tool's description. */
   providerIds?: () => string[];
+  /** For tests: how long a wake caused by agent posts alone waits after the last of them. Default AGENT_WAKE_DELAY_MS. */
+  agentWakeDelayMs?: number;
+  /** For tests: and at most after the first. Default AGENT_WAKE_DELAY_MAX_MS. */
+  agentWakeDelayMaxMs?: number;
 }
 
 export type Driver = "daemon" | "claude";
@@ -129,6 +133,14 @@ export interface MemberAccess {
 
 /** Worker posts in a row in one thread, waking someone, before the lead is told. */
 export const WAKE_GUARD_STREAK = 10;
+/**
+ * A wake whose only cause is posts by agents waits this long after the last of them, so that a
+ * burst of reports starts one run and not one each. A post by the human or the system, a job's end
+ * and the end of a wait start the run at once.
+ */
+export const AGENT_WAKE_DELAY_MS = 2_000;
+/** And never longer than this after the first of them, however many keep coming. */
+export const AGENT_WAKE_DELAY_MAX_MS = 8_000;
 /** Most posts rendered into one wake prompt; older ones are summarised by count. */
 const WAKE_POSTS_MAX = 50;
 
@@ -196,9 +208,15 @@ export class BoardRuntime {
   readonly #jobBook: JobBook;
   #scheduled = false;
   #stopping = false;
-  /** The board's one timer: set for the next time limit of a wait. */
+  /** The board's one timer: set for the next time limit of a wait, or the next end of a delay. */
   #timer: NodeJS.Timeout | undefined;
   #timerAt = Infinity;
+  /**
+   * The open delay of each member whose wake is caused by agent posts alone: when the first of them
+   * was seen, when its run starts unless another comes, and the last seq seen. In memory only: a
+   * restart loses the time already waited, and no post.
+   */
+  readonly #delays = new Map<Handle, { first: number; due: number; last: BoardSeq }>();
 
   constructor(id: BoardId, deps: BoardDeps) {
     this.id = id;
@@ -1007,17 +1025,31 @@ export class BoardRuntime {
     queueMicrotask(() => {
       this.#scheduled = false;
       if (this.#stopping || this.fold.archived) return;
+      for (const h of [...this.#delays.keys()]) if (this.fold.members.get(h)?.retired !== null) this.#delays.delete(h);
       for (const m of this.fold.activeMembers()) {
-        if (m.permission === "client" || this.#working.has(m.handle) || this.#retiring.has(m.handle)) continue;
+        if (m.permission === "client" || this.#working.has(m.handle) || this.#retiring.has(m.handle)) {
+          this.#delays.delete(m.handle);
+          continue;
+        }
         const pending = this.#pending(m.handle);
-        if (pending.length === 0) continue;
+        if (pending.length === 0) {
+          this.#delays.delete(m.handle);
+          continue;
+        }
         const wait = this.fold.waits.get(m.handle);
         // The end of an earlier wait is told at once, and leaves this one armed.
         const told = pending.find((d) => d.wait !== undefined);
         if (wait !== undefined) {
-          if (pending.some((d) => d.wait === undefined && !heldBy(wait, d, this.fold))) this.#endWait(m.handle, "woken", wait);
-          else if (told === undefined) continue;
+          if (pending.some((d) => d.wait === undefined && !heldBy(wait, d, this.fold))) {
+            this.#endWait(m.handle, "woken", wait);
+          } else if (told === undefined) {
+            this.#delays.delete(m.handle);
+            continue;
+          }
         }
+        // Posts by agents alone wait for the burst to end; anything else starts the run now.
+        if (!pending.some((d) => immediate(d, this.fold)) && !this.#delayOver(m.handle, pending.at(-1)!.seq)) continue;
+        this.#delays.delete(m.handle);
         this.#start(m, told ?? pending[0]!);
       }
       this.#checkWaits();
@@ -1033,6 +1065,27 @@ export class BoardRuntime {
       if (d !== null) out.push(d);
     }
     return out;
+  }
+
+  /**
+   * True once the delay of `handle`'s wake by agent posts is over. The first call opens it: due a
+   * delay after now. A later post moves it to a delay after then, but never past the upper bound
+   * counted from the first.
+   */
+  #delayOver(handle: Handle, last: BoardSeq): boolean {
+    const now = Date.now();
+    const ms = this.#deps.agentWakeDelayMs ?? AGENT_WAKE_DELAY_MS;
+    const max = this.#deps.agentWakeDelayMaxMs ?? AGENT_WAKE_DELAY_MAX_MS;
+    const d = this.#delays.get(handle);
+    if (d === undefined) {
+      this.#delays.set(handle, { first: now, due: now + Math.min(ms, max), last });
+      return false;
+    }
+    if (last > d.last) {
+      d.due = Math.min(now + ms, d.first + max);
+      d.last = last;
+    }
+    return now >= d.due;
   }
 
   /** The index in the log of the first envelope after `seq`. */
@@ -1078,10 +1131,14 @@ export class BoardRuntime {
     this.#commit([{ type: "wait_ended", member: handle, why, members: [...wait.members], working: [...working] }]);
   }
 
-  /** Sets the board's timer for the earliest time limit of a wait; a wait ends at its limit even when nothing else happens. */
+  /**
+   * Sets the board's timer for the earliest time limit of a wait or end of a delay: either ends at
+   * its time even when nothing else happens.
+   */
   #setTimer(): void {
     let next = Infinity;
     for (const w of this.fold.waits.values()) if (w.deadline !== null) next = Math.min(next, w.deadline);
+    for (const d of this.#delays.values()) next = Math.min(next, d.due);
     if (next === this.#timerAt) return;
     clearTimeout(this.#timer);
     this.#timer = undefined;

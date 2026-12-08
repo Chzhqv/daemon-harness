@@ -12,6 +12,7 @@ import { statePaths, type StatePaths } from "../paths.js";
 import { BoardError, type BoardRuntime } from "./board.js";
 import { BoardHub } from "./hub.js";
 import { BoardStore } from "./store.js";
+import { NO_WAKE_DELAY } from "../../test/helpers/wake-delay.js";
 
 let root: string;
 let work: string;
@@ -56,7 +57,7 @@ beforeEach(async () => {
   fake = await startFakeModel();
   store = BoardStore.open(join(paths.stateDir, "daemon.db"));
   // no modelTier option: the hub reads the (missing) config file, so the built-in tiers apply
-  hub = new BoardHub({ store, paths, logMessage: () => {}, resolveModel: resolve });
+  hub = new BoardHub({ ...NO_WAKE_DELAY, store, paths, logMessage: () => {}, resolveModel: resolve });
 });
 
 afterEach(async () => {

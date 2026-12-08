@@ -16,6 +16,7 @@ import type { ClaudeDriverConfig } from "../../src/config.js";
 import { openMemberApi, type MemberApi } from "../../src/daemon/member-api.js";
 import { MemberTokens } from "../../src/daemon/tokens.js";
 import { statePaths, type StatePaths } from "../../src/paths.js";
+import { NO_WAKE_DELAY } from "../helpers/wake-delay.js";
 
 const enabled = process.env["DAEMON_REAL_CLAUDE"] === "1";
 const MODEL = process.env["DAEMON_REAL_CLAUDE_MODEL"] ?? "haiku";
@@ -73,6 +74,7 @@ beforeEach(async () => {
   store = BoardStore.open(paths.db);
   claude = {};
   hub = new BoardHub({
+    ...NO_WAKE_DELAY,
     store,
     paths,
     logMessage: () => {},

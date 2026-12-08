@@ -25,6 +25,7 @@ import { Jobs } from "../../src/jobs/jobs.js";
 import { statePaths } from "../../src/paths.js";
 import { scratchJobs } from "../helpers/jobs.js";
 import { killVerified, withMarker } from "../helpers/oracle.js";
+import { NO_WAKE_DELAY } from "../helpers/wake-delay.js";
 
 const FAKE = fileURLToPath(new URL("../helpers/fake-claude.mjs", import.meta.url));
 const SOCK = `dh-test-${process.pid}`;
@@ -98,6 +99,7 @@ async function member(steps: unknown[]): Promise<{ results: string[]; settled: s
   const store = BoardStore.open(paths.db);
   const tokens = new MemberTokens();
   const hub = new BoardHub({
+    ...NO_WAKE_DELAY,
     store,
     paths,
     logMessage: () => {},

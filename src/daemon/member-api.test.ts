@@ -15,6 +15,7 @@ import type { ResolvedModel } from "../config.js";
 import { statePaths, type StatePaths } from "../paths.js";
 import { MEMBER_TOKEN_HEADER, openMemberApi, type MemberApi } from "./member-api.js";
 import { MemberTokens } from "./tokens.js";
+import { NO_WAKE_DELAY } from "../../test/helpers/wake-delay.js";
 
 let root: string;
 let paths: StatePaths;
@@ -50,6 +51,7 @@ beforeEach(async () => {
   fake = await startFakeModel();
   store = BoardStore.open(paths.db);
   hub = new BoardHub({
+    ...NO_WAKE_DELAY,
     store,
     paths,
     logMessage: () => {},

@@ -19,6 +19,7 @@ import type { BoardRuntime } from "./board.js";
 import { deliverable } from "./fold.js";
 import { BoardHub } from "./hub.js";
 import { BoardStore } from "./store.js";
+import { NO_WAKE_DELAY } from "../../test/helpers/wake-delay.js";
 
 let root: string;
 let work: string;
@@ -32,7 +33,7 @@ const model: ResolvedModel = { id: "fake/fake-model", provider: { id: "fake", ur
 
 function openHub(): { hub: BoardHub; store: BoardStore } {
   const store = BoardStore.open(paths.db);
-  const hub = new BoardHub({ store, paths, logMessage: (m) => logs.push(m), resolveModel: (id) => ({ ...model, id: id ?? model.id }), modelTier: (id) => (id.includes("small") ? 1 : 2) });
+  const hub = new BoardHub({ ...NO_WAKE_DELAY, store, paths, logMessage: (m) => logs.push(m), resolveModel: (id) => ({ ...model, id: id ?? model.id }), modelTier: (id) => (id.includes("small") ? 1 : 2) });
   stores.push(store);
   hubs.push(hub);
   return { hub, store };
@@ -104,7 +105,7 @@ describe("jobs on a board", () => {
     expect(jobEvents(store, other.id).map((e) => e.type)).toEqual(["job_spawned", "job_ended"]);
     // The fold has none running and knows the last number, so the count survives a restart.
     expect([b.fold.jobs.size, b.fold.lastJob, b.working]).toEqual([0, 2, 0]);
-    const again = new BoardHub({ store, paths, logMessage: () => {}, resolveModel: () => model });
+    const again = new BoardHub({ ...NO_WAKE_DELAY, store, paths, logMessage: () => {}, resolveModel: () => model });
     hubs.push(again);
     again.loadAll();
     expect(again.get(b.id).fold.lastJob).toBe(2);
@@ -274,7 +275,7 @@ describe("a member's shell tool on a board", () => {
   function fakeHub(foregroundWaitMs?: number): { hub: BoardHub; store: BoardStore } {
     const store = BoardStore.open(paths.db);
     const jobs = new Jobs({ logsDir: paths.jobsDir, recordsDir: paths.processGroupsDir, graceMs: 300, ...(foregroundWaitMs !== undefined ? { foregroundWaitMs } : {}) });
-    const hub = new BoardHub({ store, paths, jobs, logMessage: (m) => logs.push(m), resolveModel: () => ({ ...model, provider: { id: "fake", url: fake.url } }) });
+    const hub = new BoardHub({ ...NO_WAKE_DELAY, store, paths, jobs, logMessage: (m) => logs.push(m), resolveModel: () => ({ ...model, provider: { id: "fake", url: fake.url } }) });
     stores.push(store);
     hubs.push(hub);
     return { hub, store };
@@ -533,7 +534,7 @@ describe("a member's shell tool on a board", () => {
   it("the daemon stopping while a waited job and a background job both ignore SIGTERM: the two are stopped side by side, and it all ends inside the daemon's cap", async () => {
     // The engine as the daemon makes it: the real grace before SIGKILL, which both jobs use up.
     const store = BoardStore.open(paths.db);
-    const hub = new BoardHub({ store, paths, logMessage: (m) => logs.push(m), resolveModel: () => ({ ...model, provider: { id: "fake", url: fake.url } }) });
+    const hub = new BoardHub({ ...NO_WAKE_DELAY, store, paths, logMessage: (m) => logs.push(m), resolveModel: () => ({ ...model, provider: { id: "fake", url: fake.url } }) });
     stores.push(store);
     hubs.push(hub);
     const stubborn = (file: string): string => `trap '' TERM; echo $$ > '${file}'; while :; do sleep 0.05; done`;
