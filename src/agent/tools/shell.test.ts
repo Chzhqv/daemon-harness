@@ -171,6 +171,31 @@ describe("shellTool on the engine", () => {
     expect(body((await p).text)).toBe("through the engine\n");
   });
 
+  it("says that a command is being stopped when its call is over inside the stop, and its end is owed to the member", async () => {
+    const gone = new AbortController();
+    ctx = { ...ctx, gone: gone.signal };
+    const log = join(jobs.logsDir, "t1", "j1.log");
+    // The command ignores SIGTERM, so the stop takes its whole grace, and the call ends inside it.
+    const p = run("trap '' TERM; echo ready; while :; do sleep 0.05; done");
+    await until(() => existsSync(log) && readFileSync(log, "utf8").includes("ready"), "the trap to be set");
+    const job = jobs.engine.running()[0]!;
+    void job.stop("human", "enough");
+    gone.abort();
+    const left = await p;
+    expect(left.isError).toBe(false);
+    expect(left.text).toMatch(first("none (still running)"));
+    // No "it is still running", and no time limit: only its end is still to come, and that is promised.
+    expect(body(left.text)).toMatch(
+      new RegExp(
+        `^\\[the daemon moved this command to the background as job j1 after waiting \\d+\\.\\ds: it is being stopped\\. Its output is written to ${log}\\. ` +
+          "When it ends you are sent a message, which starts a run if you are in none: so do not poll it\\. ",
+      ),
+    );
+    expect(jobs.events.map((e) => e.type)).toEqual(["job_spawned", "job_stop", "job_moved"]);
+    await job.ended();
+    expect(jobs.events.at(-1)).toMatchObject({ type: "job_ended", job: 1, ended: "stopped", stopped_by: "human", delivered_to: [], owed: ["tester"] });
+  });
+
   it("says that the daemon moved a long command to the background, gives the job id, and joins it when the command is run again", async () => {
     await jobs.engine.close();
     jobs = scratchJobs(root, { graceMs: 300, foregroundWaitMs: 200 });

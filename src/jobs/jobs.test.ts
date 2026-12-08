@@ -233,6 +233,41 @@ describe("the job engine", () => {
     expect(events.filter((e) => e.type === "job_moved" && e.job === left.job.id).length).toBe(1);
   });
 
+  it("4c. a wait that is over while the job is already being stopped moves it all the same: the call leaves without the end, so the end is owed to its starter", async () => {
+    const jobs = engine();
+    // The command ignores SIGTERM, so a stop takes the whole grace: the wait is cut inside it.
+    const stubborn = jobs.start(spec(`trap '' TERM; echo ready; while :; do sleep 0.05; done`));
+    await until(() => readFileSync(stubborn.job.logPath, "utf8").includes("ready"), "the trap to be set");
+    const stopped = stubborn.job.stop("human", "enough");
+    expect([stubborn.job.stopping, stubborn.job.running, stubborn.job.foreground]).toEqual([true, true, true]);
+    const cut = await stubborn.job.wait({ member: "w1", starter: true, capMs: 20 });
+    expect(cut).toMatchObject({ state: "running", moved: "wait_cut" });
+    expect([stubborn.job.foreground, stubborn.job.joinable]).toEqual([false, false]); // moved, and nobody joins a job that is ending
+    expect((await stopped).ended).toBe(true);
+    const end = await stubborn.job.ended();
+    expect([end.ended, end.stoppedBy, end.reason]).toEqual(["stopped", "human", "enough"]);
+    // Nobody was waiting at the end, and it had left the foreground: its starter is owed the end.
+    expect([end.deliveredTo, end.owed]).toEqual([[], ["w1"]]);
+    expect(types(stubborn.job.id)).toEqual(["job_spawned", "job_stop", "job_moved", "job_ended"]);
+    expect(ended(stubborn.job.id)).toMatchObject({ ended: "stopped", delivered_to: [], owed: ["w1"], log: stubborn.job.logPath });
+
+    // The same when the caller goes away, not the wait: the end is owed, where it was owed to nobody.
+    const second = jobs.start(spec(`trap '' TERM; echo ready; while :; do sleep 0.05; done`, { fresh: true }));
+    await until(() => readFileSync(second.job.logPath, "utf8").includes("ready"), "the second trap");
+    void second.job.stop("human", "enough");
+    const gone = new AbortController();
+    const left = second.job.wait({ member: "w1", starter: true, gone: gone.signal });
+    gone.abort();
+    expect(await left).toMatchObject({ state: "running", moved: "caller_gone" });
+    expect((await second.job.ended()).owed).toEqual(["w1"]);
+
+    // A wait that was given the end is not owed it: the stop ends while the starter still waits.
+    const third = jobs.start(spec("echo quick; sleep 30", { fresh: true }));
+    const waiting = third.job.wait({ member: "w1", starter: true });
+    void third.job.stop("human", "enough");
+    expect(await waiting).toMatchObject({ state: "ended", end: { ended: "stopped", deliveredTo: ["w1"], owed: [] } });
+  });
+
   it("4b. a job that stays in the foreground is stopped at the default limit", async () => {
     const jobs = engine({ foregroundWaitMs: 60_000, defaultTimeoutMs: 300 });
     const { job } = jobs.start(spec("sleep 30"));
@@ -322,6 +357,18 @@ describe("the job engine", () => {
     const r = await waiting;
     expect(r.state === "ended" && [r.end.ended, r.end.stoppedBy, r.end.reason, r.end.deliveredTo]).toEqual(["stopped", "w1", "its run was stopped", []]);
     expect(alive(job.pid)).toBe(false);
+    // Its caller goes away right after, as the run's own process is stopped: the command is not
+    // moved for that, and its end is owed to nobody, or a stopped run would wake its member again.
+    const stopped2 = new AbortController();
+    const gone = new AbortController();
+    const second = jobs.start(spec("trap '' TERM; echo ready; while :; do sleep 0.05; done", { fresh: true }));
+    await until(() => readFileSync(second.job.logPath, "utf8").includes("ready"), "the trap to be set");
+    const waiting2 = second.job.wait({ member: "w1", starter: true, stop: stopped2.signal, gone: gone.signal });
+    stopped2.abort();
+    gone.abort();
+    const r2 = await waiting2;
+    expect(r2.state === "ended" && [r2.end.ended, r2.end.stoppedBy, r2.end.deliveredTo, r2.end.owed]).toEqual(["stopped", "w1", [], []]);
+    expect(types(second.job.id)).toEqual(["job_spawned", "job_stop", "job_ended"]);
     // A background job is the daemon's: a stopped run leaves it alone.
     const bg = jobs.start(spec("sleep 30", { foreground: false }));
     const stopped = new AbortController();

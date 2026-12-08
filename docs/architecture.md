@@ -302,7 +302,13 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     only while the starter still waits, so with the 25 s cut it never fires. A `timeout` (ms) the
     caller asked for, counted from the start, stops the job in the background too. A run that is
     stopped stops the command it still waits for ("its run was stopped"); a job in the background
-    is no longer the run's and goes on after it.
+    is no longer the run's and goes on after it. A wait can be over while the job is already
+    ending: its time limit ran out or someone stopped it a moment before the cut, and the stop
+    is still under way. It moves all the same (`job_moved` after `job_stop`), the result says
+    that it is being stopped, and its end is sent to its starter like any background job's;
+    left in the foreground it would end with nobody told, though the result promises a message.
+    Only a command that is stopped with its own run stays the run's when its caller then goes
+    away: its end is owed to nobody, or a stopped run would wake its member again.
   - **Stop** (`Job.stop`). `job_stop` (who and why) is committed before the first signal. Then
     one `stopTree` on the whole tree: SIGTERM, 2 s, SIGKILL, wait until gone. A second stop joins
     the first. A member's jobs are stopped when it is retired, a board's when it is archived, and
@@ -880,3 +886,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-07 | The ledger takes a shell command's time from its job, so "ran over 60 s" counts a command that went on in the background and each slow command of a Code Mode script. A baseline prints the share of shell commands that start with `cd` and the board's job counts: started, moved to the background, `job_joined` events, calls that joined, ends sent as a message |
 | 2026-12-07 | A Claude Code member's Bash runs on the job engine: the member plugin answers every Bash call from the daemon (`tool.run`), with Bash's own arguments and the engine's result, and TaskStop with a job id (`tool.call`); no command of a member reaches Claude Code's own shell, and no result holds a task id of Claude Code's. The plugin's requests have a 35 s limit of their own, and a cut or dropped request moves the job to the background. The briefing describes Bash and TaskStop from the tool catalog, and the line that said a run's leftovers are stopped is gone. `GetTask` is off the strict list. The escape probes run for a member's Bash too: H2, S1 and S1b are closed there; a child that left the command without its tag, and tmux, are not |
 | 2026-12-07 | A text for a member names a job's log only while the file exists: after an archive, which removes a board's logs, and a restore, the end of a job is sent with its last lines and no file that is gone |
+| 2026-12-08 | A waited job whose wait is over while it is already being stopped moves to the background like any other, so its end is owed to its starter; it used to stay in the foreground and end with nobody told, while the result promised a message. Found by a loaded test run: a command at its 200 ms limit, still being stopped at the test's 400 ms cut |

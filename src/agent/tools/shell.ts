@@ -150,9 +150,9 @@ async function runShell(ctx: ShellContext, call: ShellCall): Promise<ShellOutcom
   // What a member does about a job that runs on: nothing (its end comes as a message), wait, or stop it.
   const log = logIfThere(job.logPath);
   const then = `${log !== null ? `Its output is written to ${log}. ` : ""}When it ends you are sent a message, which starts a run if you are in none: so do not poll it. To wait for it inside this run: ${how.wait}. To stop it: ${how.stop}.`;
-  const running = (ms: number, where: string): ShellOutcome => {
+  const running = (ms: number, where: string, withLimit = true): ShellOutcome => {
     const so = job.excerpt(OUTPUT_BYTES).text;
-    return { text: capResult(firstLine("none (still running)", ms, job.cwd) + note + `[${where}, and ${limit}. ${then}]\n` + (so.length > 0 ? so : "(no output yet)")), isError: false };
+    return { text: capResult(firstLine("none (still running)", ms, job.cwd) + note + `[${where}${withLimit ? `, and ${limit}` : ""}. ${then}]\n` + (so.length > 0 ? so : "(no output yet)")), isError: false };
   };
 
   // A background start is answered at once, with the job's line: nobody waits for it, a call that joined neither.
@@ -169,12 +169,12 @@ async function runShell(ctx: ShellContext, call: ShellCall): Promise<ShellOutcom
     ...(ctx.stoppedWhy !== undefined ? { stopReason: ctx.stoppedWhy } : {}),
   });
   if (result.state === "ended") return renderEnd(job, result.end, note);
-  return running(
-    result.ms,
-    result.moved !== null
-      ? `the daemon moved this command to the background as job j${job.id} after waiting ${seconds(result.ms)}: it is still running`
-      : `job j${job.id} is still running in the background`,
-  );
+  const moved = `the daemon moved this command to the background as job j${job.id} after waiting ${seconds(result.ms)}`;
+  // A wait can be over while the job is already ending: its time limit ran out, or someone stopped
+  // it, a moment before. Then only its end is still to come, and the member is sent it.
+  const ending = job.exited ? "the command itself has exited, and what it left running is being stopped" : job.stopping ? "it is being stopped" : null;
+  if (ending !== null) return running(result.ms, `${result.moved !== null ? moved : `job j${job.id} is in the background`}: ${ending}`, false);
+  return running(result.ms, result.moved !== null ? `${moved}: it is still running` : `job j${job.id} is still running in the background`);
 }
 
 /**

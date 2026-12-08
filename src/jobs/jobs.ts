@@ -368,6 +368,11 @@ export class Job {
     return this.#stopping !== null;
   }
 
+  /** True once the command itself has exited: what it left running is being stopped, and its end follows. */
+  get exited(): boolean {
+    return this.#exited !== null;
+  }
+
   /** How it ended, once it has. */
   get end(): JobEnded | null {
     return this.#end;
@@ -563,9 +568,15 @@ export class Job {
 
   // ------------------------------------------------------------ wait
 
-  /** Moves a waited job to the background. False when it was there already, or is ending. */
+  /**
+   * Moves a waited job to the background: its starter's call no longer has it, so its end is owed
+   * like any background job's. A job that is already ending (it is being stopped, or the command
+   * has exited and what it left is being stopped) moves too: the call leaves without the end all
+   * the same, and a job left in the foreground would then end with nobody told. False when it
+   * was in the background already.
+   */
   #move(why: JobMove): boolean {
-    if (!this.#foreground || this.#exited !== null || this.#stopping !== null) return false;
+    if (!this.#foreground || this.#end !== null) return false;
     this.#foreground = false;
     if (this.#limit?.isDefault === true) {
       clearTimeout(this.#limit.timer);
@@ -602,7 +613,10 @@ export class Job {
         this.#waiters.delete(key);
         if (starter && this.#foreground) {
           // A command its run still waited for goes with the run; this wait returns at its end.
+          // Its caller goes away next, as the run's own process is stopped: that moves nothing,
+          // or the end of a command that was stopped with its run would be sent to the member.
           clearTimeout(timer);
+          o.gone?.removeEventListener("abort", onGone);
           void this.stop(o.member, o.stopReason ?? "its run was stopped");
           return;
         }
