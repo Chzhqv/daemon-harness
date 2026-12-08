@@ -134,7 +134,7 @@ describe("mid-run inbox", () => {
     // "Crash" in the middle of the second call: a fresh hub on the same database.
     const oldHub = hub;
     hub = openHub();
-    expect(hub.loadAll()).toEqual({ boards: 1, interrupted: 1 });
+    expect(hub.loadAll()).toEqual({ boards: 1, interrupted: 1, jobs: 0 });
     expect(store.cursor(b.id, "lead")).toBeLessThan(update.seq);
 
     fake.enqueueFor("You are @lead", { text: "resumed" });

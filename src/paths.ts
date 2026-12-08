@@ -10,6 +10,7 @@ export interface StatePaths {
   threadsDir: string; // <stateDir>/threads
   db: string; // <stateDir>/daemon.db: boards, members, posts and traces
   processGroupsDir: string; // <stateDir>/process-groups
+  jobsDir: string; // <stateDir>/jobs: the output of each job, <scope>/j<n>.log
   configFile: string; // <home>/.daemon/config.toml
 }
 
@@ -31,6 +32,7 @@ export function statePaths(home: string = homedir()): StatePaths {
     threadsDir: join(stateDir, "threads"),
     db: join(stateDir, "daemon.db"),
     processGroupsDir: join(stateDir, "process-groups"),
+    jobsDir: join(stateDir, "jobs"),
     configFile: join(home, ".daemon", "config.toml"),
   };
 }

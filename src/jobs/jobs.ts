@@ -92,6 +92,16 @@ export function looseBook(first = 1, sink?: (event: JobEvent) => void): JobBook 
   };
 }
 
+/** What a caller needs to run commands as one member: the engine, whose jobs they are, and where their facts go. */
+export interface JobScope {
+  engine: Jobs;
+  /** A board (`b3`) or a thread (`t5`): the folder of its logs, and the space joining stays inside. */
+  scope: string;
+  book: JobBook;
+  /** The member the commands are run for. */
+  owner: string;
+}
+
 export class JobError extends Error {
   constructor(readonly code: string, message: string) {
     super(message);

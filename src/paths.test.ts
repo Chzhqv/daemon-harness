@@ -45,6 +45,7 @@ describe("statePaths", () => {
       threadsDir: join(home, ".local", "state", "daemon-harness", "threads"),
       db: join(home, ".local", "state", "daemon-harness", "daemon.db"),
       processGroupsDir: join(home, ".local", "state", "daemon-harness", "process-groups"),
+      jobsDir: join(home, ".local", "state", "daemon-harness", "jobs"),
       configFile: join(home, ".daemon", "config.toml"),
     });
   });

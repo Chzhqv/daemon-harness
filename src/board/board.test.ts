@@ -182,7 +182,7 @@ describe("recovery", () => {
     // shell call has no result and the run never settled.
     const oldHub = hub;
     hub = openHub();
-    expect(hub.loadAll()).toEqual({ boards: 1, interrupted: 1 });
+    expect(hub.loadAll()).toEqual({ boards: 1, interrupted: 1, jobs: 0 });
     const trace = store.traceEnvelopes(b.id, "lead").map((t) => t.event);
     expect(trace.map((e) => e.type)).toEqual(["run_started", "context", "context", "assistant_message", "tool_result", "run_settled"]);
     expect(trace[1]).toMatchObject({ kind: "environment" });
@@ -205,7 +205,7 @@ describe("recovery", () => {
     expect(runs.map((t) => t.event.type === "run_started" && t.event.trigger.kind)).toEqual(["notified", "resumed"]);
 
     // Recovery is idempotent: running it again changes nothing.
-    expect(b2.recover()).toEqual({ interrupted: [] });
+    expect(b2.recover()).toEqual({ interrupted: [], jobs: [] });
 
     await oldHub.interruptAll(); // ends the abandoned sleep
     oldHub.closeAll();

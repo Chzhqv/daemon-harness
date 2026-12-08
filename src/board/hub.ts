@@ -9,6 +9,8 @@ import type { StatePaths } from "../paths.js";
 import { HUMAN, MAIN_THREAD, formatBoardId, type BoardId, type BoardInfo } from "../proto/board.js";
 import { BoardError, BoardRuntime, type Driver, type MemberAccess, type MemberSocket } from "./board.js";
 import { Desktop } from "../desktop/desktop.js";
+import type { SweptJob } from "../daemon/orphans.js";
+import { Jobs } from "../jobs/jobs.js";
 import type { BoardStore } from "./store.js";
 
 export interface BoardHubOptions {
@@ -21,6 +23,8 @@ export interface BoardHubOptions {
   modelTier?: (id: string) => number | null;
   /** For tests: how long a retire waits for a working run. */
   retireGraceMs?: number;
+  /** For tests: the job engine, instead of one on `paths.jobsDir` with the usual waits and limits. */
+  jobs?: Jobs;
   /** For tests: the Claude Code driver settings, instead of `[drivers.claude]` in the config. */
   claude?: ClaudeDriverConfig;
   /** For tests: the default driver, instead of `default_driver` in the config. */
@@ -42,6 +46,8 @@ export class BoardHub {
   readonly #retireGraceMs: number | undefined;
   readonly #boards = new Map<BoardId, BoardRuntime>();
   readonly #resolveOption: boolean;
+  /** The job engine of every board: each command a member runs is one of its jobs. */
+  readonly jobs: Jobs;
   /** Set by the daemon once its HTTP door is open; runs started after that get member tokens. */
   memberAccess: MemberAccess | null = null;
   /** The member API's socket, set by the daemon once it is open; Claude Code members need it. */
@@ -55,6 +61,7 @@ export class BoardHub {
     this.#resolve = options.resolveModel ?? ((id) => this.#resolveFromConfig(id));
     this.#tier = options.modelTier ?? ((id) => this.#tierFromConfig(id));
     this.#retireGraceMs = options.retireGraceMs;
+    this.jobs = options.jobs ?? new Jobs({ logsDir: this.#paths.jobsDir, recordsDir: this.#paths.processGroupsDir, log: this.#logMessage });
     this.#claude = options.claude;
     this.#defaultDriverOption = options.defaultDriver;
     this.#desktopOption = options.desktop;
@@ -151,6 +158,7 @@ export class BoardHub {
     return new BoardRuntime(id, {
       store: this.#store,
       paths: this.#paths,
+      jobs: this.jobs,
       logMessage: this.#logMessage,
       resolveModel: this.#resolve,
       modelTier: this.#tier,
@@ -166,20 +174,23 @@ export class BoardHub {
   }
 
   /** Loads and recovers every board. Synchronous; call before serving. Then call `startAll`. */
-  loadAll(): { boards: number; interrupted: number } {
+  loadAll(swept: readonly SweptJob[] = []): { boards: number; interrupted: number; jobs: number } {
     let interrupted = 0;
+    let jobs = 0;
     for (const row of this.#store.boards()) {
       try {
         const runtime = this.#runtime(row.id);
-        const r = runtime.recover();
+        const r = runtime.recover(swept);
         interrupted += r.interrupted.length;
+        jobs += r.jobs.length;
+        for (const j of r.jobs) this.#logMessage(`recovery: ${formatBoardId(row.id)} job j${j}: recorded its end`);
         for (const h of r.interrupted) this.#logMessage(`recovery: ${formatBoardId(row.id)} @${h}: closed an interrupted run`);
         this.#boards.set(row.id, runtime);
       } catch (err) {
         this.#logMessage(`recovery: ${formatBoardId(row.id)} failed and is not loaded: ${describe(err)}`);
       }
     }
-    return { boards: this.#boards.size, interrupted };
+    return { boards: this.#boards.size, interrupted, jobs };
   }
 
   /** Wakes whoever has something pending on every board. */
@@ -258,8 +269,10 @@ export class BoardHub {
     return this.#boards.size;
   }
 
+  /** Stops every run, then every job: a run's stop ends the command it waits for, the rest are ended here. */
   async interruptAll(): Promise<void> {
     await Promise.all([...this.#boards.values()].map((b) => b.interruptAll()));
+    await this.jobs.close();
   }
 
   closeAll(): void {

@@ -3,8 +3,8 @@ import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { processStartTime } from "../agent/tools/shell.js";
-import { sweepOrphans } from "./orphans.js";
+import { processStartTime, recordText } from "../agent/tools/processes.js";
+import { sweepOrphans, type SweptJob } from "./orphans.js";
 
 let dir: string;
 const spawned: ChildProcess[] = [];
@@ -155,6 +155,35 @@ describe("sweepOrphans", () => {
     expect(await sweepOrphans(dir, log, { graceMs: 1000 })).toBe(1);
     await exited(leader);
     await exited(tagged);
+  });
+
+  it("tells which jobs it found: a leader with the recorded start time is stopped; a pid that is someone else's now, and a dead one, are not signalled", async () => {
+    const found: SweptJob[] = [];
+    const onJob = (j: SweptJob): number => found.push(j);
+    const running = startSleep();
+    const reused = startSleep();
+    const dead = spawn("true", [], { detached: true, stdio: "ignore" });
+    await exited(dead);
+    const start = (c: ChildProcess): string => processStartTime(c.pid as number) as string;
+    await writeFile(join(dir, `${running.pid}-${start(running)}`), recordText(running.pid as number, [], "aa11", { scope: "b3", id: 1 }));
+    // The same pid, another start time: the job's leader is gone and its pid belongs to a bystander.
+    await writeFile(join(dir, `${reused.pid}-${Number(start(reused)) + 1}`), recordText(reused.pid as number, [], "bb22", { scope: "b3", id: 2 }));
+    await writeFile(join(dir, `${dead.pid}-12345`), recordText(dead.pid as number, [], "cc33", { scope: "b4", id: 9 }));
+    // A record that is not a job's (a Claude Code run) is swept as before and not reported.
+    const claude = startSleep();
+    await writeFile(join(dir, `${claude.pid}-${start(claude)}`), recordText(claude.pid as number, [], "dd44"));
+
+    expect(await sweepOrphans(dir, log, { graceMs: 200, onJob })).toBe(2);
+    expect(found.sort((a, b) => a.id - b.id)).toEqual([
+      { scope: "b3", id: 1, leaderAlive: true, remained: [] },
+      { scope: "b3", id: 2, leaderAlive: false, remained: [] },
+      { scope: "b4", id: 9, leaderAlive: false, remained: [] },
+    ]);
+    // Gone when the sweep returns; the bystander was never signalled.
+    expect(processStartTime(running.pid as number)).toBeNull();
+    expect(processStartTime(claude.pid as number)).toBeNull();
+    expect([reused.exitCode, reused.signalCode, processStartTime(reused.pid as number)]).toEqual([null, null, start(reused)]);
+    expect(await readdir(dir)).toEqual([]);
   });
 
   it("returns 0 for a missing directory", async () => {

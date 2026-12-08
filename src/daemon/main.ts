@@ -18,7 +18,7 @@ import { openMemberApi, type MemberApi } from "./member-api.js";
 import { MemberTokens, OWNER_TOKEN_FILE, ownerToken } from "./tokens.js";
 import { DaemonHandler, type DaemonControl } from "./handler.js";
 import { acquireDaemonLock, type DaemonLock } from "./lock.js";
-import { sweepOrphans } from "./orphans.js";
+import { sweepOrphans, type SweptJob } from "./orphans.js";
 import { ThreadRegistry } from "./registry.js";
 import { BoardHub } from "../board/hub.js";
 import { BoardStore } from "../board/store.js";
@@ -271,8 +271,10 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
     // 4. orphans
     const threads = new ThreadRegistry({ paths, logMessage: log });
     registry = threads;
+    // What the sweep finds of each job a dead daemon left; the boards record those jobs' ends.
+    const swept: SweptJob[] = [];
     if (!stopping) {
-      const ended = await sweepOrphans(paths.processGroupsDir, log);
+      const ended = await sweepOrphans(paths.processGroupsDir, log, { onJob: (job) => swept.push(job) });
       log(`orphan sweep: ${ended} process group(s) ended`);
     }
 
@@ -287,8 +289,8 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
       // Boards: a store that cannot open is a startup error, so it never runs half-loaded.
       boardStore = BoardStore.open(paths.db);
       hub = new BoardHub({ store: boardStore, paths, logMessage: log });
-      const loaded = hub.loadAll();
-      log(`loaded ${loaded.boards} board(s), closed ${loaded.interrupted} interrupted run(s)`);
+      const loaded = hub.loadAll(swept);
+      log(`loaded ${loaded.boards} board(s), closed ${loaded.interrupted} interrupted run(s), recorded the end of ${loaded.jobs} job(s)`);
     }
 
     // 6. serve

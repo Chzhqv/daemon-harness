@@ -8,7 +8,7 @@
  *
  * A run holds no reference to any client connection: closing a client never stops a run.
  */
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
 import {
@@ -63,6 +63,9 @@ import { claudeBriefing, ENV_MEMBER_SOCKET, ENV_MEMBER_TOKEN, ENV_STRICT_TOOLS, 
 import { boardSql, type SqlOutcome } from "./sql.js";
 import { cleanupWorktree, createWorktree, worktreeOf, WorktreeError, type WorktreeInfo } from "./worktree.js";
 import type { BoardStore } from "./store.js";
+import type { SweptJob } from "../daemon/orphans.js";
+import type { JobBook, Jobs, JobScope } from "../jobs/jobs.js";
+import { lastLines } from "../jobs/log.js";
 import { DesktopError, type Desktop, type DesktopToolName } from "../desktop/desktop.js";
 import type { ToolOutcome } from "../agent/tools/registry.js";
 
@@ -71,6 +74,8 @@ export { BoardError, type BoardErrorCode } from "./errors.js";
 export interface BoardDeps {
   store: BoardStore;
   paths: StatePaths;
+  /** The job engine: every command a member runs is one of its jobs. */
+  jobs: Jobs;
   logMessage: (message: string) => void;
   /** Resolves a model id (undefined: the default). Throws when it cannot. */
   resolveModel: (id?: string) => ResolvedModel;
@@ -170,6 +175,8 @@ export class BoardRuntime {
   /** Members being retired: never woken again, even while their stopped run settles. */
   readonly #retiring = new Set<Handle>();
   readonly #offAppend: () => void;
+  /** Where the job engine writes this board's job facts: board events, numbered from the fold. */
+  readonly #jobBook: JobBook;
   #scheduled = false;
   #stopping = false;
 
@@ -181,6 +188,18 @@ export class BoardRuntime {
     this.#offAppend = deps.store.onBoardAppend((env) => {
       if (env.board === id) this.#apply(env);
     });
+    this.#jobBook = {
+      next: () => this.fold.lastJob + 1,
+      // A job event wakes nobody, so nothing is scheduled.
+      write: (event) => {
+        this.#store.appendBoard(this.id, [event]);
+      },
+    };
+  }
+
+  /** What `handle` runs commands with: the engine, this board as the scope, the board's log as the book. */
+  jobScope(handle: Handle): JobScope {
+    return { engine: this.#deps.jobs, scope: formatBoardId(this.id), book: this.#jobBook, owner: handle };
   }
 
   #apply(env: BoardEnvelope): void {
@@ -845,6 +864,9 @@ export class BoardRuntime {
           reasons.set(h, finished ? "done" : "killed");
         }),
       );
+      // A retired member's commands go with it, waited for or not: nothing of it is left running.
+      const scope = formatBoardId(this.id);
+      await this.#deps.jobs.stopWhere((j) => j.scope === scope && order.includes(j.owner), by, "its member was retired");
       const events: BoardEvent[] = order.map((h) => ({ type: "member_retired", handle: h, by, reason: reasons.get(h) ?? "done" }));
       this.#commit(events);
       await this.#tidyAfterRetire(order, by);
@@ -859,8 +881,48 @@ export class BoardRuntime {
   /**
    * Closes every run a crash left open: unanswered calls get an error result and the run settles
    * `interrupted` without moving the cursor. Safe to run again: it only adds what is missing.
+   *
+   * It also records the end of every job the log shows as running: with the daemon gone, none of
+   * them is. `swept` is what the start-up sweep found of each: a job whose leader was still there
+   * was stopped just now; one whose leader was gone ended while nobody watched, so how is not
+   * known. Each end is an event of its own, with the last lines of the job's log.
    */
-  recover(): { interrupted: Handle[] } {
+  recover(swept: readonly SweptJob[] = []): { interrupted: Handle[]; jobs: number[] } {
+    const scope = formatBoardId(this.id);
+    const jobs: number[] = [];
+    for (const job of [...this.fold.jobs.values()]) {
+      const found = swept.find((s) => s.scope === scope && s.id === job.id);
+      const stoppedNow = found?.leaderAlive === true;
+      // A stop that was recorded before the daemon went down is still the reason: it had begun.
+      const ended = job.stop !== null ? (job.stop.timeout ? "timed_out" : "stopped") : stoppedNow ? "stopped" : "lost";
+      const reason =
+        job.stop !== null
+          ? job.stop.reason
+          : stoppedNow
+            ? "the daemon was restarted while it ran"
+            : "the daemon was not running when it ended, so how it ended is not known";
+      this.#store.appendBoard(this.id, [
+        {
+          type: "job_ended",
+          job: job.id,
+          owner: job.owner,
+          command: job.command,
+          cwd: job.cwd,
+          ended,
+          exit_code: null,
+          signal: null,
+          stopped_by: job.stop?.by ?? (stoppedNow ? SYSTEM : null),
+          reason,
+          // Known only for one that ran until now.
+          ms: stoppedNow ? Math.max(0, Date.now() - job.spawned_ms) : null,
+          tail: lastLines(job.log),
+          log: existsSync(job.log) ? job.log : null,
+          delivered_to: [],
+          remained: found?.remained ?? [],
+        },
+      ]);
+      jobs.push(job.id);
+    }
     const interrupted: Handle[] = [];
     for (const m of this.fold.members.values()) {
       const trace = this.#store.traceEnvelopes(this.id, m.handle);
@@ -879,7 +941,7 @@ export class BoardRuntime {
       this.#store.appendTrace(this.id, m.handle, { type: "run_settled", run: open.run, reason: "interrupted" });
       interrupted.push(m.handle);
     }
-    return { interrupted };
+    return { interrupted, jobs };
   }
 
   // ------------------------------------------------------------ scheduling and runs
@@ -1182,6 +1244,8 @@ export class BoardRuntime {
     const runs = [...this.#working.values()];
     for (const w of runs) w.controller.abort();
     await Promise.all(runs.map((w) => w.settled));
+    const scope = formatBoardId(this.id);
+    await this.#deps.jobs.stopWhere((j) => j.scope === scope, by, "the board was archived");
     return true;
   }
 
