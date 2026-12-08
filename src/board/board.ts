@@ -133,8 +133,28 @@ export interface MemberAccess {
   mint(board: BoardId, handle: Handle): { token: string; revoke: () => void };
 }
 
-/** Worker posts in a row in one thread, waking someone, before the lead is told. */
+/**
+ * Worker posts in a row that wake someone in one thread, with no post by the human, a lead or the
+ * system in between, before the daemon's `[wake-guard]` notice wakes the lead.
+ */
 export const WAKE_GUARD_STREAK = 10;
+
+/**
+ * How many posts in a row, newest first, in `thread` are waking posts by workers. A worker post that
+ * wakes nobody neither counts nor breaks the run; any other author (the human, a lead, the system)
+ * ends it. Counting stops at `WAKE_GUARD_STREAK`, all the guard needs.
+ */
+function guardStreak(fold: BoardFold, thread: number): number {
+  let streak = 0;
+  for (let i = fold.posts.length - 1; i >= 0 && streak < WAKE_GUARD_STREAK; i--) {
+    const p = fold.posts[i]!;
+    if (p.thread !== thread) continue;
+    if (fold.members.get(p.author)?.permission !== "worker") break;
+    if (p.wake.length > 0) streak += 1;
+  }
+  return streak;
+}
+
 /**
  * A wake whose only cause is posts by agents waits this long after the last of them, so that a
  * burst of reports starts one run and not one each. A post by the human or the system, a job's end
@@ -973,26 +993,30 @@ export class BoardRuntime {
     return { seq: env!.seq, thread: thread.id, woke: wake, added };
   }
 
-  /** Two workers waking each other forever: after a streak, tell the author's lead. */
+  /**
+   * Two workers waking each other forever. Checked after each worker post that wakes someone: once
+   * the thread's streak (`guardStreak`) is `WAKE_GUARD_STREAK`, a system post there wakes the
+   * author's lead, and nobody else. The notice ends the streak itself, so a loop that goes on tells
+   * the lead again every `WAKE_GUARD_STREAK` posts. An author with no lead brings no notice, and the
+   * next waking post is checked again.
+   */
   #wakeGuard(thread: number, author: Handle): void {
-    let streak = 0;
-    for (let i = this.fold.posts.length - 1; i >= 0; i--) {
-      const p = this.fold.posts[i]!;
-      if (p.thread !== thread) continue;
-      const m = this.fold.members.get(p.author);
-      if (m === undefined || m.permission !== "worker") break; // human, system or a lead breaks the run
-      if (p.wake.length === 0) continue;
-      streak += 1;
-    }
-    if (streak === 0 || streak % WAKE_GUARD_STREAK !== 0) return;
-    const lead = this.fold.ownerChain(author).find((h) => this.fold.members.get(h)?.permission === "orchestrator");
-    if (lead === undefined || this.fold.members.get(lead)?.retired !== null) return;
+    if (guardStreak(this.fold, thread) < WAKE_GUARD_STREAK) return;
+    const lead = this.#firstLead(author);
+    if (lead === null) return;
+    const slug = this.fold.threads.get(thread)?.slug ?? `t${thread}`;
     this.post({
       author: SYSTEM,
       thread,
-      body: `[wake-guard] ${streak} worker posts in a row in this thread have woken each other with no word from a lead or the human. @${lead}, check that this is going somewhere.`,
+      body: `[wake-guard] ${WAKE_GUARD_STREAK} agent-to-agent wakes in a row in #${slug} with no post from the lead or the human. @${lead}: check whether this exchange is converging; any post of yours here resets the count.`,
       wake: [lead],
     });
+  }
+
+  /** The first orchestrator up `handle`'s owner chain, when it is not retired; otherwise null. */
+  #firstLead(handle: Handle): Handle | null {
+    const first = this.fold.ownerChain(handle).find((h) => this.fold.members.get(h)?.permission === "orchestrator");
+    return first !== undefined && this.fold.members.get(first)?.retired === null ? first : null;
   }
 
   /**
