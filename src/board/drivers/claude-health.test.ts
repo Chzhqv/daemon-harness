@@ -238,6 +238,75 @@ describe("the silent-member check", () => {
   });
 });
 
+describe("the empty-run guard", () => {
+  const NOOP = (handle: string, run = 1): string => `[health] @${handle} run ${run} settled with no assistant turn and no board action (run_noop)`;
+  /** The assistant messages of `handle` that have content: its turns. */
+  const turns = (b: BoardRuntime, handle: string): number =>
+    store.traceEnvelopes(b.id, handle).filter((t) => t.event.type === "assistant_message" && t.event.content.length > 0).length;
+  const postsOf = (b: BoardRuntime, handle: string): string[] => events(b).flatMap((e) => (e.type === "posted" && e.author === handle ? [e.body] : []));
+
+  it("C1. a Claude Code run that writes no assistant message gets one [health] post, waking only its lead, and the member is not woken again", async () => {
+    await script({ w1: [[]], lead: [[{ text: "noted" }]] });
+    const b = hub.create({ cwd: work, leadDriver: "claude", leadModel: "sonnet" });
+    b.addMember({ handle: "w1", permission: "worker", owner: "lead", driver: "claude" });
+    b.post({ author: "human", thread: "general", body: "w1, go", wake: ["w1"] });
+    await until(() => settles(b, "w1").length === 1 && settles(b, "lead").length === 1, "w1's run and the lead's");
+    expect(settles(b, "w1")).toEqual(["done"]);
+    // Its result's cost is recorded as an assistant message with no content: that is no turn.
+    expect(store.traceEnvelopes(b.id, "w1").some((t) => t.event.type === "assistant_message" && t.event.content.length === 0)).toBe(true);
+    expect(turns(b, "w1")).toBe(0);
+    const posts = health(b);
+    expect(posts).toEqual([{ seq: expect.any(Number), body: NOOP("w1"), wake: ["lead"], thread: GENERAL_THREAD }]);
+    expect(triggers(b, "lead")).toEqual([posts[0]!.seq]);
+    await sleep(300);
+    expect(triggers(b, "w1")).toHaveLength(1);
+    expect(health(b)).toHaveLength(1);
+  });
+
+  it("D1. none for a run with an assistant message and no board action, for a run with a post, or for one that ends in a pass, though neither of the last two has a turn", async () => {
+    await script({
+      talker: [[{ text: "looked: nothing to do" }]],
+      // A call of a Code Mode script: no line in the stream, so the run has no assistant message.
+      poster: [[{ tool: { name: "board_post", arguments: { thread: "general", body: "progress: half done", wake: [] } }, unseen: true }]],
+      passer: [[{ tool: { name: "board_pass", arguments: {} }, unseen: true }]],
+    });
+    const b = hub.create({ cwd: work, lead: false });
+    for (const h of ["talker", "poster", "passer"]) b.addMember({ handle: h, permission: "worker", driver: "claude" });
+    b.post({ author: "human", thread: "general", body: "go", wake: ["talker", "poster", "passer"] });
+    await until(() => ["talker", "poster", "passer"].every((h) => settles(b, h).length === 1), "the three runs");
+    expect(["talker", "poster", "passer"].map((h) => settles(b, h)[0])).toEqual(["done", "done", "done"]);
+    expect(["talker", "poster", "passer"].map((h) => turns(b, h))).toEqual([1, 0, 0]);
+    expect(postsOf(b, "poster")).toEqual(["progress: half done"]);
+    await sleep(300);
+    expect(health(b)).toEqual([]);
+  });
+
+  it("D2. none for an interrupted run: a worker retired while its run has said nothing", async () => {
+    await script({ w1: [[SILENT]] });
+    const b = hub.create({ cwd: work, lead: false });
+    b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
+    b.post({ author: "human", thread: "general", body: "go", wake: ["w1"] });
+    await until(() => store.traceEnvelopes(b.id, "w1").some((t) => t.event.type === "context" && t.event.kind === "claude_session"), "w1's session to start");
+    await b.retire("w1", "human");
+    await until(() => settles(b, "w1").length === 1, "w1's run to settle");
+    expect(settles(b, "w1")).toEqual(["interrupted"]);
+    await sleep(300);
+    expect(health(b)).toEqual([]);
+  });
+
+  it("D3. none for a failed run, which keeps its own post and only that one, nor for a run held at a usage limit", async () => {
+    await script({ w1: [[{ error: "boom" }]], w2: [[{ error: "You've hit your 5-hour limit · resets 3am" }]] });
+    const b = hub.create({ cwd: work, lead: false });
+    for (const h of ["w1", "w2"]) b.addMember({ handle: h, permission: "worker", driver: "claude" });
+    b.post({ author: "human", thread: "general", body: "go", wake: ["w1", "w2"] });
+    await until(() => settles(b, "w1").length === 1 && settles(b, "w2").length === 1 && health(b).length === 2, "both runs and their posts");
+    expect(turns(b, "w1") + turns(b, "w2")).toBe(0);
+    await sleep(300);
+    const bodies = health(b).map((p) => p.body).sort();
+    expect(bodies).toEqual([expect.stringMatching(/^\[health\] @w1 run 1 failed: claude: boom$/), expect.stringMatching(/^\[health\] @w2 run 1 stopped at a usage limit: /)]);
+  });
+});
+
 describe("the hub's tick", () => {
   it("E. runs the check: a hanging member is reported without the test calling it, and nothing more is posted once the hub stops", async () => {
     const window = 1000;

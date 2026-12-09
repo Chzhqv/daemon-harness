@@ -45,7 +45,9 @@
  *                                 tools written into the plugin named by --plugin-dir, refuses one
  *                                 that is not there, forwards only the declared arguments to the
  *                                 member socket with the run's token; with `schema: true` its result
- *                                 also shows that tool's input schema, as the plugin holds it
+ *                                 also shows that tool's input schema, as the plugin holds it; with
+ *                                 `"unseen": true` beside it, it prints neither the call nor its
+ *                                 result, as a call of a Code Mode script has no line in the stream
  *   {"ownBackground": "<command>"} starts it in its own process group, as a background task of
  *                                 Claude Code's own; this process then stays up after its result
  *                                 for as long as the command runs
@@ -342,9 +344,10 @@ async function runSteps(list) {
       total = step.total;
     } else if (step.tool !== undefined) {
       const callId = `toolu_${id}`;
-      out({ type: "assistant", message: { id: `msg_${id}`, model: "claude-fake-1", content: [{ type: "tool_use", id: callId, name: step.tool.name, input: step.tool.arguments }], stop_reason: "tool_use", usage } });
+      const seen = step.unseen !== true;
+      if (seen) out({ type: "assistant", message: { id: `msg_${id}`, model: "claude-fake-1", content: [{ type: "tool_use", id: callId, name: step.tool.name, input: step.tool.arguments }], stop_reason: "tool_use", usage } });
       const r = await toolCall(step.tool.name, step.tool.arguments ?? {});
-      out({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: callId, content: `${r.text}\n[tools: ${r.names.join(",")}]${step.tool.schema === true ? `\n[schema: ${JSON.stringify(r.schema)}]` : ""}`, is_error: r.isError }] } });
+      if (seen) out({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: callId, content: `${r.text}\n[tools: ${r.names.join(",")}]${step.tool.schema === true ? `\n[schema: ${JSON.stringify(r.schema)}]` : ""}`, is_error: r.isError }] } });
       boundary();
     } else if (step.compact !== undefined) {
       out({ type: "system", subtype: "compact_boundary", uuid: `compact-${id}`, ...(step.compact !== null ? { compact_metadata: step.compact } : {}) });

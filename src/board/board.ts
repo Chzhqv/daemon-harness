@@ -227,6 +227,10 @@ interface Working {
   since: number;
   /** What started the run: a `[health]` post about it to the human goes in its thread. */
   first: Deliverable;
+  /** The run's assistant messages with content, counted as they are written (the empty-run guard). */
+  turns: number;
+  /** The run's posts and passes of its member (the empty-run guard). */
+  actions: number;
   controller: AbortController;
   settled: Promise<void>;
   /** The last board seq this run has been given and has read: its settle moves the cursor here. */
@@ -413,7 +417,13 @@ export class BoardRuntime {
       for (const watcher of [...this.#watchers]) watcher();
     });
     this.#offTrace = deps.store.onTraceAppend((env) => {
-      if (env.board === id) this.#heard.set(env.handle, env.at_ms);
+      if (env.board !== id) return;
+      this.#heard.set(env.handle, env.at_ms);
+      // A turn of the member's run: an assistant message with content. One with none (a Claude Code
+      // result's cost alone, a model's empty reply) is not.
+      const e = env.event;
+      const working = this.#working.get(env.handle);
+      if (working !== undefined && e.type === "assistant_message" && e.run === working.run && e.content.length > 0) working.turns += 1;
     });
     this.#jobBook = {
       next: () => this.fold.lastJob + 1,
@@ -1257,9 +1267,16 @@ export class BoardRuntime {
         ...(supersedes !== null ? { supersedes } : {}),
       },
     ]).at(-1)!;
+    this.#acted(author);
     if (recheck) this.#archiveIfSettled(thread.id);
     if (authorMember?.permission === "worker" && wake.length > 0) this.#wakeGuard(thread.id, author);
     return { seq: env.seq, thread: thread.id, woke: wake, added };
+  }
+
+  /** A post or a pass of `handle`: counted in its run, if it is in one (the empty-run guard). */
+  #acted(handle: Handle): void {
+    const working = this.#working.get(handle);
+    if (working !== undefined) working.actions += 1;
   }
 
   /**
@@ -1796,8 +1813,15 @@ export class BoardRuntime {
    * when the run settles, as for any run. With `retire` (a worker only, never with `wait`), the
    * member retires as its run settles, so that its trace and cost are whole, unless work for it
    * arrives first (`#retireWanted`); outside a run it retires at once. Returns what the member is told.
+   * A pass made is counted in the member's run (the empty-run guard).
    */
   async pass(handle: Handle, wait?: { members: readonly string[]; timeout?: number }, retire = false): Promise<string> {
+    const told = await this.#pass(handle, wait, retire);
+    this.#acted(handle);
+    return told;
+  }
+
+  async #pass(handle: Handle, wait: { members: readonly string[]; timeout?: number } | undefined, retire: boolean): Promise<string> {
     this.#notArchived();
     const me = this.#activeMember(handle);
     const armed = this.fold.waits.get(handle);
@@ -1874,7 +1898,7 @@ export class BoardRuntime {
     const trigger: WakeReason = { kind: resumed ? "resumed" : "notified", seq: first.seq, from: first.from };
 
     const controller = new AbortController();
-    const working: Working = { run, since: Date.now(), first, controller, settled: Promise.resolve(), to, sent: to };
+    const working: Working = { run, since: Date.now(), first, turns: 0, actions: 0, controller, settled: Promise.resolve(), to, sent: to };
     this.#working.set(handle, working);
     try {
       this.#store.appendTrace(this.id, handle, {
@@ -2458,6 +2482,10 @@ export class BoardRuntime {
       this.#holdNotice(m, run, result.error ?? "usage limit", first);
     } else if (result.reason === "error" && !this.#stopping && !this.#retired(handle)) {
       this.#health(m, first, `@${handle} run ${run} failed: ${result.error ?? "unknown error"}`);
+    } else if (result.reason === "done" && working.turns === 0 && working.actions === 0 && !this.#stopping && !this.#retired(handle)) {
+      // The empty-run guard: a run that settled with nothing said and nothing done on the board. Its
+      // owner is told; nothing wakes the member again for it.
+      this.#health(m, first, `@${handle} run ${run} settled with no assistant turn and no board action (run_noop)`);
     }
     // A worker that passed with `retire` retires now that its run has settled, unless work for it
     // arrived after the pass: then the retire is dropped, and that work wakes it like any member.
