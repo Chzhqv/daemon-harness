@@ -84,8 +84,9 @@ async function script(s: Record<string, unknown[][]>): Promise<void> {
 function runs(member = "w1"): { args: string[]; input: string }[] {
   if (!existsSync(log)) return [];
   return readFileSync(log, "utf8")
-    .trim()
     .split("\n")
+    .slice(0, -1) // what follows the last newline: nothing, or a line not finished yet
+    .filter((l) => l.trim() !== "")
     .map((l) => JSON.parse(l) as { member: string; args: string[]; input: string })
     .filter((r) => r.member === member);
 }

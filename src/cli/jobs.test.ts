@@ -107,8 +107,10 @@ describe("F: the human's job control, through the RPC and the CLI", () => {
       expect(JSON.parse(all.out)).toMatchObject({ id: 1, state: "ended", end: { ended: "stopped", stopped_by: "human", reason: "not needed" } });
 
       // Its starter is told once: its next run starts with the end, and no other run has it.
-      await waitFor(() => existsSync(runLog) && readFileSync(runLog, "utf8").trim().split("\n").length === 2, 20_000, "the lead to be told");
-      const runs = readFileSync(runLog, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { member: string; input: string });
+      // Whole lines only: what follows the last newline is nothing, or a line not finished yet.
+      const lines = (): string[] => (existsSync(runLog) ? readFileSync(runLog, "utf8").split("\n").slice(0, -1).filter((l) => l.trim() !== "") : []);
+      await waitFor(() => lines().length === 2, 20_000, "the lead to be told");
+      const runs = lines().map((l) => JSON.parse(l) as { member: string; input: string });
       expect(runs.map((r) => r.member)).toEqual(["lead", "lead"]);
       expect(runs[1]?.input).toMatch(/^Job j1 has ended: `echo first line; .*`, which you started\.\nexit none \(stopped by @human: not needed\)/);
       expect(runs.filter((r) => r.input.includes("Job j1 has ended"))).toHaveLength(1);

@@ -61,8 +61,9 @@ async function script(s: Record<string, unknown[][]>): Promise<void> {
 async function runs(): Promise<{ member: string; args: string[]; input: string; cwd: string; hasToken: boolean; env: string[]; tmp: string | null; strict: string | null }[]> {
   if (!existsSync(log)) return [];
   return (await readFile(log, "utf8"))
-    .trim()
     .split("\n")
+    .slice(0, -1) // what follows the last newline: nothing, or a line not finished yet
+    .filter((l) => l.trim() !== "")
     .map((l) => JSON.parse(l));
 }
 

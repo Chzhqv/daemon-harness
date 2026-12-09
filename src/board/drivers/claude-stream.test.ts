@@ -95,8 +95,9 @@ interface FakeRun {
 function runs(member = "w1"): FakeRun[] {
   if (!existsSync(log)) return [];
   return readFileSync(log, "utf8")
-    .trim()
     .split("\n")
+    .slice(0, -1) // what follows the last newline: nothing, or a line not finished yet
+    .filter((l) => l.trim() !== "")
     .map((l) => JSON.parse(l) as FakeRun & { member: string })
     .filter((r) => r.member === member);
 }
@@ -529,5 +530,15 @@ describe("J. what a run leaves behind", () => {
     expect(openFds()).not.toContain(freshEnd);
     await sleep(300);
     expect(started(b)).toBe(1);
+  });
+});
+
+describe("the test's own reader of the fake's runs", () => {
+  it("reads whole lines only: a line the fake has not finished writing, or a blank one, is not a run yet", async () => {
+    const run = JSON.stringify({ member: "w1", args: ["-p"], input: "go" });
+    await writeFile(log, `${run}\n\n${run.slice(0, 20)}`);
+    expect(runs("w1")).toHaveLength(1);
+    await writeFile(log, `${run}\n\n${run}\n`);
+    expect(runs("w1")).toHaveLength(2);
   });
 });
