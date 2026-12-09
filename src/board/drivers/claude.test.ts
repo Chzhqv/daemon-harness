@@ -825,13 +825,16 @@ describe("the desktop", () => {
     b.addMember({ handle: "lead", permission: "orchestrator", driver: "claude" });
   });
 
-  function lastResult(handle: string): string {
-    const r = store
+  /** The tool results of `handle`, in order, each as the JSON of its content. */
+  function results(handle: string): string[] {
+    return store
       .traceEnvelopes(b.id, handle)
       .map((t) => t.event)
-      .filter((e) => e.type === "tool_result")
-      .at(-1);
-    return r?.type === "tool_result" ? JSON.stringify(r.content) : "";
+      .flatMap((e) => (e.type === "tool_result" ? [JSON.stringify(e.content)] : []));
+  }
+
+  function lastResult(handle: string): string {
+    return results(handle).at(-1) ?? "";
   }
 
   it("is given only to a Claude Code worker, by the lead or the human, while it is on", () => {
@@ -846,18 +849,27 @@ describe("the desktop", () => {
   });
 
   it("lets its holder screenshot through the door, refuses others meanwhile, and is free when the run ends", async () => {
+    // The order is the test's, not a pause's: @other calls only once @eyes holds the desktop, and
+    // @eyes keeps it until @other has been answered. Each waits, in a command of its fake's own, for
+    // a file the test writes.
+    const gate = (name: string): string => join(root, `gate-${name}`);
+    const gated = (name: string): unknown => ({ own: `until [ -f '${gate(name)}' ]; do sleep 0.02; done` });
     await script({
-      eyes: [[{ bash: curlTool("desktop_screenshot", {}) }, { sleep: 600 }, { text: "seen" }]],
-      other: [[{ sleep: 150 }, { bash: curlTool("desktop_windows", {}) }, { text: "tried" }]],
+      eyes: [[{ bash: curlTool("desktop_screenshot", {}) }, gated("eyes"), { text: "seen" }]],
+      other: [[gated("other"), { bash: curlTool("desktop_windows", {}) }, { text: "tried" }]],
       plain: [[{ bash: curlTool("desktop_windows", {}) }, { text: "tried" }]],
     });
     b.addMember({ handle: "eyes", permission: "worker", driver: "claude", owner: "lead", desktop: true });
     b.addMember({ handle: "other", permission: "worker", driver: "claude", owner: "lead", desktop: true });
     b.addMember({ handle: "plain", permission: "worker", driver: "claude", owner: "lead" });
     b.post({ author: "human", thread: "general", body: "look", wake: ["eyes", "other", "plain"] });
+    await until(() => desktop.holder === "@eyes on b1", "@eyes to hold the desktop");
+    await writeFile(gate("other"), "");
+    await until(() => settles(b, "other").length === 1, "@other's run");
+    await writeFile(gate("eyes"), "");
     await until(() => ["eyes", "other", "plain"].every((h) => settles(b, h).length === 1), "all three runs");
 
-    expect(lastResult("eyes")).toMatch(/Saved .*screens.*b1-eyes-1\.png: monitor 0 \(main\), 1280x720 px/);
+    expect(results("eyes")[0]).toMatch(/Saved .*screens.*b1-eyes-1\.png: monitor 0 \(main\), 1280x720 px/);
     expect(lastResult("other")).toMatch(/EBUSY: the desktop is in use by @eyes on b1/);
     expect(lastResult("plain")).toMatch(/desktop_windows is not one of your board tools \(board_post, board_read, board_pass, board_sql/);
     expect(desktop.holder).toBeNull();

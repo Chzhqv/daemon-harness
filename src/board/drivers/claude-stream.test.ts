@@ -109,12 +109,16 @@ interface FrameLine {
   result?: string;
   stdinClosed?: boolean;
 }
-/** What the fake logged of its frames, its results and its stdin, in order; of one process when `pid` is given. */
+/**
+ * What the fake logged of its frames, its results and its stdin, in order; of one process when `pid` is given.
+ * Only whole lines: the fake may have made the file, or begun a line, and not yet written it all.
+ */
 function frames(pid?: number): FrameLine[] {
   if (!existsSync(framesLog)) return [];
   const all = readFileSync(framesLog, "utf8")
-    .trim()
     .split("\n")
+    .slice(0, -1) // what follows the last newline: nothing, or a line not finished yet
+    .filter((l) => l.trim() !== "")
     .map((l) => JSON.parse(l) as FrameLine);
   return pid === undefined ? all : all.filter((f) => f.pid === pid);
 }
