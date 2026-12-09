@@ -452,9 +452,11 @@ describe("a Claude Code member's Bash is a job of the daemon", () => {
     // The long wait, so that the command is still its call's when the caller goes away.
     const b = hub.create({ cwd: work, lead: false });
     const other = hub.create({ cwd: work, lead: false });
+    // w2's Claude Code dies once this file exists: the test makes it when it has seen the job start.
+    const w2Dies = join(root, "w2-dies");
     await script({
       w1: [[{ bash: "echo a; sleep 30", cut: 150 }, { text: "gave up" }], [{ text: "told" }]],
-      w2: [[{ bash: "echo b; sleep 30", die: 150 }], [{ text: "told" }]],
+      w2: [[{ bash: "echo b; sleep 30", die: w2Dies }], [{ text: "told" }]],
       w3: [[{ bash: "echo c; sleep 30" }]],
     });
     b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
@@ -473,7 +475,10 @@ describe("a Claude Code member's Bash is a job of the daemon", () => {
     expect(alive(spawned(b, 1)!.pid)).toBe(true);
 
     // Claude Code dies in the middle of the call: its run ends in an error, the command goes on as a tracked job.
+    // It dies only once the job has started: on a fixed timer, a loaded daemon started the job after it had died.
     wake(b, "w2");
+    await until(() => spawned(b, 2) !== undefined, "w2's command to start");
+    await writeFile(w2Dies, "");
     await until(() => settles(b, "w2").length === 1 && jobEvents(b).filter((e) => e.type === "job_moved").length === 2, "w2's run to end and its job to move");
     expect(settles(b, "w2")[0]).toMatch(/^error: .*exited with 7/);
     expect(jobEvents(b).filter((e) => e.type === "job_moved")[1]).toMatchObject({ job: 2, why: "caller_gone" });

@@ -21,8 +21,10 @@
  *                                 refused before any hook. A plugin with no such hook leaves the
  *                                 command to this process, as Claude Code's own shell would run it.
  *                                 With `"cut": <ms>` beside it the request is given up after that
- *                                 long, as a hook's request is at its limit; with `"die": <ms>`
- *                                 this process exits then, the call unanswered
+ *                                 long, as a hook's request is at its limit; with `"die": "<file>"`
+ *                                 this process exits once that file exists, the call unanswered
+ *                                 (the test makes it when it has seen the job start: a fixed
+ *                                 timer could fire before a loaded daemon started the job)
  *   {"stop": "j3"}                a TaskStop call with that task id, answered the way the plugin
  *                                 answers it: the board's stop, in the shape TaskStop's result has
  *   {"own": "<command>"}          a command this process runs itself: a process of Claude Code's own
@@ -236,7 +238,11 @@ async function bashCall(input, o = {}) {
   const forwarded = JSON.parse(/^const BASH_ARGUMENTS: string\[\] = (.*);$/m.exec(module)[1]);
   const limit = Number(/^const FETCH_LIMIT_MS: number = (\d+);$/m.exec(module)[1]);
   const body = Object.fromEntries(forwarded.filter((k) => input[k] !== undefined && input[k] !== null).map((k) => [k, input[k]]));
-  if (o.die !== undefined) setTimeout(() => process.exit(7), o.die);
+  if (o.die !== undefined) {
+    setInterval(() => {
+      if (existsSync(o.die)) process.exit(7);
+    }, 10);
+  }
   const r = await memberPost("/v1/shell", body, o.cut ?? limit);
   if (r.failed === true) {
     return { text: `The daemon did not answer this command (${r.text}). If the command had started, it goes on as a job of the board, and its end is sent to you as a message: do not run it again before that.`, isError: true };
