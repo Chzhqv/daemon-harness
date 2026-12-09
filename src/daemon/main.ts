@@ -24,6 +24,7 @@ import { ThreadRegistry } from "./registry.js";
 import { BoardHub, RESTART_DRAIN_MS, takeRestartNote, writeRestartNote } from "../board/hub.js";
 import type { RestartCut } from "../board/board.js";
 import { formatBoardId } from "../proto/board.js";
+import { formatThreadId } from "../proto/ids.js";
 import { GONE_WAIT_MS } from "../agent/tools/processes.js";
 import { Jobs, STOP_GRACE_MS } from "../jobs/jobs.js";
 import { BoardStore } from "../board/store.js";
@@ -67,12 +68,15 @@ function describe(err: unknown): string {
   }
 }
 
-/** What a restart cuts, for the log: `b1 @w1 run 3 jobs j4, j5; b1 @w2 jobs j6`, or that it cuts nothing. */
-function describeCut(cut: readonly RestartCut[]): string {
-  if (cut.length === 0) return "it cuts nothing";
+/**
+ * What a restart cuts, for the log: `b1 @w1 run 3 jobs j4, j5; b1 @w2 jobs j6`, then each thread's run
+ * (`daemon new`) by the id that command printed (`thread t1's run`), or that it cuts nothing.
+ */
+function describeCut(cut: readonly RestartCut[], threads: readonly number[]): string {
+  if (cut.length === 0 && threads.length === 0) return "it cuts nothing";
   const one = (c: RestartCut): string =>
     `${formatBoardId(c.board)} @${c.handle}${c.run !== null ? ` run ${c.run}` : ""}${c.jobs.length > 0 ? ` jobs ${c.jobs.map((j) => `j${j}`).join(", ")}` : ""}`;
-  return `it cuts ${cut.map(one).join("; ")}`;
+  return `it cuts ${[...cut.map(one), ...threads.map((t) => `thread ${formatThreadId(t)}'s run`)].join("; ")}`;
 }
 
 function writeStdout(text: string): Promise<void> {
@@ -289,26 +293,28 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
 
   /**
    * Before a restart or an upgrade stops the daemon: from now no board starts a run, and it waits up
-   * to `maxMs` (0: not at all) until no member is in a run, serving as before meanwhile. Then it
-   * writes the note of whose runs and jobs the stop cuts, for the next daemon: every time, even when
-   * it names nobody. Never throws.
+   * to `maxMs` (0: not at all) until no member is in a run, serving as before meanwhile. A thread's
+   * run (`daemon new`) is not waited for: the log counts those as the drain starts and names each
+   * one the stop cuts as it ends. Then it writes the note of whose runs and jobs the stop cuts, for
+   * the next daemon: every time, even when it names nobody. Never throws.
    */
   const drainForRestart = async (kind: "restart" | "upgrade", maxMs: number, force: boolean): Promise<void> => {
     await startupSettled;
     const started = performance.now();
     const working = hub?.working ?? 0;
+    const threadRuns = registry?.running ?? 0;
     const how =
       maxMs > 0 ? `waiting up to ${maxMs / 1000} s for their runs to end, starting no new run`
       : working > 0 && force ? `${kind === "upgrade" ? "--now" : "--force"}: not waiting`
       : "not waiting";
-    log(`${kind}: ${working} member(s) working; ${how}`);
+    log(`${kind}: ${working} member(s) working${threadRuns > 0 ? `, ${threadRuns} thread run(s) active` : ""}; ${how}`);
     let cut: RestartCut[] = [];
     try {
       if (hub !== null) cut = await hub.drain(maxMs);
     } catch (err) {
       log(`${kind}: the drain failed: ${describe(err)}`);
     }
-    log(`${kind}: the drain took ${((performance.now() - started) / 1000).toFixed(1)} s; ${describeCut(cut)}`);
+    log(`${kind}: the drain took ${((performance.now() - started) / 1000).toFixed(1)} s; ${describeCut(cut, registry?.busyIds ?? [])}`);
     try {
       writeRestartNote(paths.stateDir, { from: buildString(), members: cut });
     } catch (err) {

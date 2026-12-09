@@ -351,8 +351,9 @@ it works. The diary shows the whole story; its header counts the cost and tokens
   (`--wait <seconds>`), asking the daemon only for its status; Ctrl-C meanwhile leaves the daemon
   as it was. `--now` cuts the runs at once instead; they pick up again when the daemon is back,
   each member told in a `[restart]` post what was cut. It is refused while a thread's run
-  (`daemon new`) is active, unless `--now`, and does nothing when the daemon already runs this
-  build, unless `--always`. `daemon daemon status` says on its `build:` line when the daemon runs
+  (`daemon new`) is active, before its wait and when the wait ends, unless `--now`; the thread
+  runs `--now` cuts are named in `daemon.log` (`thread t1's run`), and nobody is told of them. It
+  does nothing when the daemon already runs this build, unless `--always`. `daemon daemon status` says on its `build:` line when the daemon runs
   another build than the CLI's.
 - The build is what `npm run build` wrote into `dist/build.json`: `<version>+<rev>`, with
   `.dirty-<hash>` for a build of a tree that differs from HEAD, untracked files included. So a

@@ -351,7 +351,11 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     more input. Only board members are waited for: a thread's run (`daemon new`) is cut, as by
     any stop. The daemon logs how many members work as the drain starts (`upgrade: 1 member(s)
     working; waiting up to 300 s …`, or `… not waiting`, `--now: not waiting`, `--force: not
-    waiting`), and as it ends how long it took and what it cuts.
+    waiting`), with the thread runs when any is active (`upgrade: 0 member(s) working, 1 thread
+    run(s) active; not waiting`), and as it ends how long it took and what it cuts: each member's
+    run and jobs, then each thread's run by the id `daemon new` printed (`upgrade: the drain took
+    0.0 s; it cuts b1 @lead run 1 jobs j1; thread t1's run`, or `it cuts nothing`). The thread runs
+    are those busy as the drain ends (`ThreadRegistry.busyIds`).
   - **The note** (`writeRestartNote`). Then the daemon writes `restart.json` in the state folder,
     atomically (a temporary file, renamed), on every restart and upgrade, even when it names nobody: the old
     daemon's build (`from`), and each member still in a run (its board, handle and run) or with a
@@ -1350,7 +1354,13 @@ the same pid (section 6, The exec in place):
   whole number, 0 or more; 1800 by default), on the monotonic clock. It asks the daemon nothing
   else meanwhile, so Ctrl-C leaves the daemon as it was. Past the wait it exits 1: `1 member(s)
   still working after 1800s; run `daemon daemon upgrade --now` to interrupt them`. A status call
-  that fails exits 1 with its error and starts nothing.
+  that fails exits 1 with its error and starts nothing. When the wait ends, the status it read last
+  (no further call) is checked for thread runs as before the wait: a thread's run that started
+  during the wait and is still active refuses the upgrade with the same message and exit 1, and
+  the old daemon keeps running. One that started and ended within the wait is not seen, and the
+  moment between that last read and the shutdown stays open, as it does for a member: a member's
+  run started in it is cut and the member told after (the note), a thread's run is cut and named
+  in `daemon.log` (section 6, The drain).
 - Then it prints `upgrading daemon <old build> -> <this build>` (`unknown` for an empty build), calls
   `daemon.shutdown` with the reason `upgrade` and `force` (what still runs then is cut and told after
   the exec), waits up to 15 s for the socket to close, and up to 15 s more, every 100 ms, for a
@@ -1562,7 +1572,11 @@ the plugin is installed, and prints the version and commit it installed.
   gets one `[restart]` post (T3); against a stub on the socket it asks only for the status, 2 s
   apart, sends the upgrade once no member works and starts a daemon itself after 1.5 s of no
   answer (T4); a stop during its wait stops the daemon at once (T5); the status line's build
-  note, the same build, a thread's run, `--wait 0` and a bad `--wait`.
+  note, the same build, a thread's run, `--wait 0` and a bad `--wait`; a thread's run started
+  during the wait refuses it once the lead's run has settled, the daemon untouched and the thread's
+  run, read as `t1`, settling done (T-FB1); `--now` with a thread's run active counts it and names
+  `thread t1's run` as cut in `daemon.log`, and the thread's own log records the run's end
+  (T-FB2).
 - The build's id. Its rules through `scripts/stamp-build.mjs --print`, in scratch repositories
   with the hash computed apart (`test/unit/stamp-build.test.ts`, T-FA0): clean, an edited tracked
   file, a second edit, an untracked file and its size and mtime, the same tree twice, no repository,
@@ -1712,3 +1726,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-09 | Members make topic threads. Every lead and worker of both drivers, and the human's own session, has `thread`: `new` (slug, participants, title), `rename` (new event `thread_renamed`; no title clears it) and `archive` (`thread_archived`, or `thread_reopened` with `archived: false`). A worker makes only threads with explicit participants and renames or archives only its own; `#main` and `#general` are never archived; `new` without `participants` is refused for every caller. The reply is what was done and the thread as the threads section lists it (`created #pair (t3) · @lead @w1 @w2`). Leads and the session are told to make topic threads with it, workers too, with their limits, and the pair recipe puts the builder and the reviewer in one topic thread. The session's plugin still answers `join`, `board_new` and `board_switch` and sends the rest to the daemon. The human has it as `board.thread` (`daemon board thread new|rename|archive`); `daemon board watch` says `thread #x archived` and `thread #x reopened`, and the app's note on an archived thread "Archived. A post here opens it again." |
 | 2026-12-09 | Restart and upgrade are split. `daemon daemon restart` waits for nobody: it is refused while a member is in a run, unless `--force`, and the daemon does not drain for it. `daemon daemon upgrade [--now] [--wait <s>] [--always]` waits in the CLI for the members' runs (the status every 2 s, up to 30 minutes, asking the daemon nothing else, so Ctrl-C leaves it as it was), then asks for a forced upgrade: the daemon writes the note, stops, and `daemon daemon run` starts it again in place with `process.execve` when `runDaemon` resolves `REEXEC` (the same Node, exec arguments, script, arguments and environment, so the same pid and the new build); when no daemon answers for 1.5 s the CLI starts one. `daemon daemon status` says when the daemon runs another build. An upgrade that is not forced still drains in the daemon, on the monotonic clock, though no command asks for it. A Claude Code member's model output as it is written (`--include-partial-messages`) counts as activity for the silent-member check, in memory only, and nothing of it is recorded. The `js` tool's QuickJS is copied per build into `<state>/builds/<build>/` at the start and loaded from there. `scripts/install.sh` upgrades instead of restarting |
 | 2026-12-09 | The build's id comes from the build. `npm run build` runs `tsc` through `scripts/stamp-build.mjs`, which takes the id of the tree before the compile (`<version>+<rev>`, with `.dirty-<hash>` when the tree differs from HEAD, untracked files included; git read with `--no-optional-locks`) and writes it to `dist/build.json` only once `tsc` has succeeded; `tsconfig.build.json` has `noEmitOnError`, so a failed compile leaves `dist/` and its id as they were. `buildString()` reads that file once per process, with no git call, so `daemon daemon upgrade` acts after a rebuild of uncommitted changes and does nothing after a `git pull` with no build, where it used to do the opposite of both. `scripts/install.sh` no longer prints its own `daemon upgraded` after the CLI's line |
+| 2026-12-09 | `daemon daemon upgrade` no longer cuts a thread's run in silence. Unless `--now`, the last status its wait read is checked for thread runs (`daemon new`) as the first one is: a thread's run that started during the wait refuses the upgrade (exit 1, `1 run(s) active; an upgrade interrupts them …`), and the old daemon keeps running. When `--now` cuts thread runs, the drain's two `daemon.log` lines count them (`0 member(s) working, 1 thread run(s) active`) and name each one cut by the id `daemon new` printed (`it cuts thread t1's run`); the note and the `[restart]` posts are as they were |

@@ -11,10 +11,12 @@ import { createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildString } from "../version.js";
-import { createEnv, gateExists, isProcessAlive, releaseGate, slowCommand, waitFor, type TestEnv } from "../../test/helpers/harness.js";
+import { createEnv, gateExists, isProcessAlive, readLog, releaseGate, slowCommand, waitFor, type TestEnv } from "../../test/helpers/harness.js";
 
 /** What the CLI says when it waits for the members in a run. */
 const WAITING = "1 member(s) working; upgrading once they settle (--now interrupts them)";
+/** What it says when it is refused for a thread's run (`daemon new`). */
+const THREAD_RUN_REFUSED = "1 run(s) active; an upgrade interrupts them. Use --now to upgrade anyway (daemon daemon upgrade --now), or wait for them";
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -318,5 +320,71 @@ describe("daemon daemon upgrade", { timeout: 90_000 }, () => {
     // Nothing comes back: past the grace a daemon would be started after.
     await sleep(2_500);
     expect(await status(e)).toBeNull();
+  });
+
+  it("T-FB1. a thread's run (daemon new) that starts while it waits for the lead's run makes it refuse once the lead's run has settled, as one active before the wait does: exit 1, the daemon as it was, and the thread's run, read as t1, settles done once its gate opens", async () => {
+    const e = (env = await createEnv());
+    e.fake.enqueueFor("You are @lead", shellTurn(e, "run"), { text: "done" });
+    const first = await e.startDaemon();
+    const board = await heldBoard(e, "run", "kept");
+    const before = (await status(e))!;
+
+    const cli = e.spawn(["daemon", "upgrade", "--always"]);
+    await waitFor(() => cli.stdout.includes(WAITING) || cli.exited, 15_000, "the upgrade to say it waits");
+    expect({ out: cli.stdout, err: cli.stderr, exited: cli.exited }).toEqual({ out: [WAITING], err: [], exited: false });
+    // While it waits, a thread's run starts and is held in a gated command.
+    e.fake.enqueue(shellTurn(e, "thread"), { text: "thread done" });
+    const created = await e.run(["new", "--cwd", e.workDir, "--", "thread work"]);
+    expect({ code: created.code, out: created.stdout, err: created.stderr }).toEqual({ code: 0, out: ["t1"], err: [] });
+    await waitFor(() => gateExists(e.gatesDir, "started", "thread"), 15_000, "the thread's command to start");
+    expect(await status(e)).toMatchObject({ pid: first.pid, started_ms: before.started_ms, running: 2, members_working: 1 });
+
+    releaseGate(e.gatesDir, "run");
+    const exit = await cli.waitForExit(30_000);
+    expect({ code: exit.code, out: cli.stdout, err: cli.stderr }).toEqual({ code: 1, out: [WAITING], err: [THREAD_RUN_REFUSED] });
+    expect(await settles(e, board, "lead")).toEqual(["done"]);
+    expect(await status(e)).toMatchObject({ pid: first.pid, started_ms: before.started_ms, running: 1, members_working: 0 });
+    expect(first.exited).toBe(false);
+    expect(logged(e).filter((m) => m.startsWith("shutting down") || m.startsWith("upgrade:"))).toEqual([]);
+    expect(existsSync(join(e.stateDir, "restart.json"))).toBe(false);
+
+    // The thread's run goes on and settles done once its gate opens, read through the daemon under the id `daemon new` printed.
+    releaseGate(e.gatesDir, "thread");
+    const followed = await e.run(["monitor", "t1", "--json"], 30_000);
+    expect(followed.code, followed.stderr.join("\n")).toBe(0);
+    const events = followed.stdout.filter((l) => l.trim() !== "").map((l) => (JSON.parse(l) as { event: Record<string, unknown> }).event);
+    expect(events.filter((ev) => ev["type"] === "run_settled").map((ev) => ({ run: ev["run"], reason: ev["reason"] }))).toEqual([{ run: 1, reason: "done" }]);
+  });
+
+  it("T-FB2. with --now it cuts a thread's run, and the daemon's log counts it as the drain starts and names it, t1, as cut; the thread's own log records the run's end", async () => {
+    const e = (env = await createEnv());
+    e.fake.enqueue(shellTurn(e, "thread"), { text: "thread done" });
+    const first = await e.startDaemon();
+    const before = (await status(e))!;
+    const created = await e.run(["new", "--cwd", e.workDir, "--", "thread work"]);
+    expect({ code: created.code, out: created.stdout, err: created.stderr }).toEqual({ code: 0, out: ["t1"], err: [] });
+    await waitFor(() => gateExists(e.gatesDir, "started", "thread"), 15_000, "the thread's command to start");
+    expect(await status(e)).toMatchObject({ pid: first.pid, running: 1, members_working: 0 });
+
+    const now = await e.run(["daemon", "upgrade", "--always", "--now"], 30_000);
+    expect({ code: now.code, out: now.stdout, err: now.stderr }).toEqual({
+      code: 0,
+      out: [`upgrading daemon ${before.build} -> ${before.build}`, `daemon upgraded (pid ${first.pid}, build ${before.build})`],
+      err: [],
+    });
+    const msgs = logged(e);
+    expect(msgs.filter((m) => m.startsWith("upgrade: the drain took"))).toEqual([expect.stringMatching(/^upgrade: the drain took \d+\.\d s; it cuts thread t1's run$/)]);
+    expect(msgs.filter((m) => m.startsWith("upgrade: ") && m.includes("working"))).toEqual(["upgrade: 0 member(s) working, 1 thread run(s) active; not waiting"]);
+    expect(msgs).toContain(`restart note from ${before.build}: it names 0 member(s); told nobody`);
+
+    // The thread's own log, threads/t1/events.jsonl under the scratch home, read from the file: the run
+    // started once and settled interrupted, before the exec, so the next start's recovery had nothing to do.
+    const settled = readLog(e.home, "t1").lines.filter((l) => l.event.type === "run_settled").map((l) => ({ run: l.event["run"], reason: l.event["reason"] }));
+    expect(settled).toEqual([{ run: 1, reason: "interrupted" }]);
+    expect(msgs).toContain("recovery: thread 1: nothing to do");
+    // The same through the daemon after the upgrade: `daemon thread <id> show` (the id before the verb).
+    const show = await e.run(["thread", "t1", "show", "--json"]);
+    expect(show.code, show.stderr.join("\n")).toBe(0);
+    expect(JSON.parse(show.stdout.join(""))).toMatchObject({ thread: { id: 1, status: { state: "interrupted" } } });
   });
 });

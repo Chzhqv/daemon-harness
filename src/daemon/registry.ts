@@ -150,6 +150,13 @@ export class ThreadRegistry {
     return n;
   }
 
+  /** The ids of the threads that are busy, lowest first: the runs a stop would cut now. */
+  get busyIds(): number[] {
+    const ids: number[] = [];
+    for (const thread of this.#threads.values()) if (thread.busy) ids.push(thread.id);
+    return ids.sort((a, b) => a - b);
+  }
+
   /** Threads in memory. */
   get loaded(): number {
     return this.#threads.size;

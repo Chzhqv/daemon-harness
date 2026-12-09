@@ -231,7 +231,9 @@ export interface DaemonUpgradeOptions {
  * `daemon daemon upgrade`: has the daemon start again in place, from what its files hold now, with
  * the same pid. Unless `--now`, it first waits here, in the CLI, for the members in a run to settle,
  * reading the daemon's status every `UPGRADE_POLL_MS` for up to `--wait` seconds, and it is refused
- * while a thread's run is active. The daemon itself does not wait: the CLI asks for a forced upgrade,
+ * while a thread's run is active: before the wait, and in the last status the wait read. The gap
+ * between that read and the shutdown stays, as for a member that starts in it. A thread's run that
+ * starts and ends within the wait is not seen. The daemon itself does not wait: the CLI asks for a forced upgrade,
  * which cuts what still runs then and leaves the note of it. Then it waits for the old daemon to
  * close, and for a daemon whose pid, start or build differs; when none answers for
  * `UPGRADE_GONE_GRACE_MS` in a row, it starts one itself, as `daemon daemon restart` does.
@@ -245,12 +247,14 @@ export async function daemonUpgrade(opts: DaemonUpgradeOptions, output: Output):
       return 0;
     }
     if (!opts.now) {
+      /** A thread's run (`daemon new`) has no member to be told after the upgrade: while one is active, it is refused. */
+      const threadRunsRefuse = (s: { running: number; members_working: number }): boolean => {
+        const threads = Math.max(0, s.running - s.members_working);
+        if (threads > 0) output.err(`${threads} run(s) active; an upgrade interrupts them. Use --now to upgrade anyway (daemon daemon upgrade --now), or wait for them`);
+        return threads > 0;
+      };
       let status = await client.call("daemon.status", {});
-      const threads = Math.max(0, status.running - status.members_working);
-      if (threads > 0) {
-        output.err(`${threads} run(s) active; an upgrade interrupts them. Use --now to upgrade anyway (daemon daemon upgrade --now), or wait for them`);
-        return 1;
-      }
+      if (threadRunsRefuse(status)) return 1;
       if (status.members_working > 0) {
         output.out(`${status.members_working} member(s) working; upgrading once they settle (--now interrupts them)`);
         const deadline = performance.now() + opts.waitS * 1000;
@@ -263,6 +267,8 @@ export async function daemonUpgrade(opts: DaemonUpgradeOptions, output: Output):
           await delay(Math.min(UPGRADE_POLL_MS, left));
           status = await client.call("daemon.status", {});
         }
+        // A thread's run that started during the wait, read in the status that ended it, refuses too.
+        if (threadRunsRefuse(status)) return 1;
       }
     }
     output.out(`upgrading daemon ${daemon.build || "unknown"} -> ${ours || "unknown"}`);
