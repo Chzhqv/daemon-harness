@@ -20,7 +20,7 @@ const USAGE = `usage:
   daemon daemon run
   daemon daemon status [--json]
   daemon daemon stop [--force]
-  daemon daemon restart [--force]     (refused while runs are active, unless --force)
+  daemon daemon restart [--force]     (waits up to 5m for members' runs to end; --force cuts them; refused while a thread's run is active, unless --force)
   daemon new [--cwd <dir>] [--model <id>] [--follow [--json]] [--] "<prompt>"
   daemon monitor <id> [--after <seq>] [--json]
   daemon thread <id> show [--json]

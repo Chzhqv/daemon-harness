@@ -5,6 +5,7 @@
 import { spawn } from "node:child_process";
 import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { RESTART_DRAIN_MS } from "../board/hub.js";
 import type { StatePaths } from "../paths.js";
 import { formatThreadId, type ThreadId } from "../proto/ids.js";
 import { RpcError } from "../rpc/error.js";
@@ -164,17 +165,25 @@ export interface DaemonRestartOptions {
 }
 
 /**
- * `daemon daemon restart`: refused while runs are active unless forced, as `daemon daemon stop` is.
- * Otherwise it stops the daemon, waits until its process is gone, and starts a new one in the
- * background: a session of its own, its output appended to daemon.log. It returns once the new one
- * answers, or with the last lines of the log when it exits first.
+ * `daemon daemon restart`: asks the daemon to restart, waits until its process is gone, and starts a
+ * new one in the background: a session of its own, its output appended to daemon.log. It returns
+ * once the new one answers, or with the last lines of the log when it exits first.
+ *
+ * The daemon waits for the members in a run itself, up to `RESTART_DRAIN_MS`, starting no new run,
+ * and this waits as long. With `--force` the daemon does not wait. A thread's run (`daemon new`) is
+ * not waited for: while one is active the restart is refused unless forced, as `daemon daemon stop`
+ * is.
  */
 export async function daemonRestart(opts: DaemonRestartOptions, output: Output): Promise<number> {
   const stopped = await withDaemon(opts.paths, output, 2, async ({ client, daemon }) => {
     const status = await client.call("daemon.status", {});
-    if (status.running > 0 && !opts.force) {
-      output.err(`${status.running} run(s) active; a restart interrupts them. Use --force to restart anyway (daemon daemon restart --force), or wait for them`);
+    const threads = Math.max(0, status.running - status.members_working);
+    if (threads > 0 && !opts.force) {
+      output.err(`${threads} run(s) active; a restart interrupts them. Use --force to restart anyway (daemon daemon restart --force), or wait for them`);
       return 1;
+    }
+    if (status.members_working > 0 && !opts.force) {
+      output.out(`${status.members_working} member(s) working; the daemon restarts once their runs end, within ${RESTART_DRAIN_MS / 60_000}m (--force cuts them now)`);
     }
     try {
       await client.call("daemon.shutdown", { force: opts.force, reason: "restart" });
@@ -182,7 +191,9 @@ export async function daemonRestart(opts: DaemonRestartOptions, output: Output):
       // The daemon drops the connection as it goes: that is the success we are waiting for.
       if (!client.isClosed) throw err;
     }
-    if (!(await waitClosed(client, STOP_WAIT_MS)) || !(await waitProcessGone(daemon.pid, STOP_WAIT_MS))) {
+    // As long as the daemon's drain can last, then the wait for it to go.
+    const closeWait = (opts.force ? 0 : RESTART_DRAIN_MS) + STOP_WAIT_MS;
+    if (!(await waitClosed(client, closeWait)) || !(await waitProcessGone(daemon.pid, STOP_WAIT_MS))) {
       output.err("the old daemon is still shutting down; run daemon daemon restart again in a moment");
       return 1;
     }
