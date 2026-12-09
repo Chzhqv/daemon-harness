@@ -136,6 +136,21 @@ const PostedSchema = z.looseObject({
   refs: z.array(HandleSchema).default([]),
   reply_to: SeqSchema.nullable().optional(),
   origin: z.enum(["explicit", "system"]),
+  /** Pinned as it was posted: it is in the board's dossier until it is unpinned or superseded. Absent: not pinned. */
+  pinned: z.boolean().optional(),
+  /** The seq of an earlier post this one replaces: that post is unpinned, leaves the dossier and is marked superseded. */
+  supersedes: SeqSchema.optional(),
+});
+
+/**
+ * Post `target` pinned into the board's dossier, or unpinned from it, after it was posted. `by`
+ * changed it: the lead, the human or a client. A pin by the human or a client makes the pin theirs.
+ */
+const PinChangedSchema = z.looseObject({
+  type: z.literal("pin_changed"),
+  target: SeqSchema,
+  pinned: z.boolean(),
+  by: HandleSchema,
 });
 
 /** The board is put away: hidden from lists, its runs stopped, no posts or wakes until restored. */
@@ -301,6 +316,7 @@ export const BoardEventSchema = z.discriminatedUnion("type", [
   MemberAddedSchema,
   MemberRetiredSchema,
   PostedSchema,
+  PinChangedSchema,
   ArchivedSchema,
   RestoredSchema,
   JobSpawnedSchema,
@@ -315,6 +331,7 @@ export const BoardEventSchema = z.discriminatedUnion("type", [
 export type BoardEvent = z.infer<typeof BoardEventSchema>;
 export type WaitEndedEvent = z.infer<typeof WaitEndedSchema>;
 export type PostedEvent = z.infer<typeof PostedSchema>;
+export type PinChangedEvent = z.infer<typeof PinChangedSchema>;
 export type MemberAddedEvent = z.infer<typeof MemberAddedSchema>;
 export type JobSpawnedEvent = z.infer<typeof JobSpawnedSchema>;
 export type JobEndedEvent = z.infer<typeof JobEndedSchema>;
@@ -519,6 +536,12 @@ export interface PostView {
   refs: Handle[];
   reply_to: BoardSeq | null;
   origin: "explicit" | "system";
+  /** In the board's dossier now: pinned, and not superseded. */
+  pinned: boolean;
+  /** The earlier post this one replaces. */
+  supersedes: BoardSeq | null;
+  /** The later post that replaced this one; a superseded post is never pinned. */
+  superseded_by: BoardSeq | null;
 }
 
 export interface BoardInfo {

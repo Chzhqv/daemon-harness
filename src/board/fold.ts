@@ -101,6 +101,15 @@ export class BoardFold {
   lastJob = 0;
   /** The armed wait of each member that has one. */
   readonly waits = new Map<Handle, FoldWait>();
+  /** The board's dossier: the posts pinned now (never a superseded one), oldest first. */
+  readonly dossier: PostView[] = [];
+  /** Each superseded post's seq, with the seq of the post that superseded it. */
+  readonly superseded = new Map<BoardSeq, BoardSeq>();
+  /**
+   * The pinned posts whose pin is the human's (or a client's): a post the human pinned as it posted
+   * it, or pinned later, the lead's pin of it included. Only the human unpins or supersedes them.
+   */
+  readonly humanPins = new Set<BoardSeq>();
 
   constructor(id: BoardId) {
     this.id = id;
@@ -243,7 +252,9 @@ export class BoardFold {
         this.waits.delete(event.member);
         break;
       case "posted": {
-        this.posts.push({
+        // The post it replaces is unpinned and leaves the dossier first.
+        if (event.supersedes !== undefined) this.#supersede(event.supersedes, env.seq);
+        const post: PostView = {
           seq: env.seq,
           thread: event.thread,
           at_ms: env.at_ms,
@@ -254,7 +265,12 @@ export class BoardFold {
           refs: [...event.refs],
           reply_to: event.reply_to ?? null,
           origin: event.origin,
-        });
+          pinned: false,
+          supersedes: event.supersedes ?? null,
+          superseded_by: null,
+        };
+        this.posts.push(post);
+        if (event.pinned === true) this.#pin(post, event.author);
         // Waking someone in a thread invites them into it (a fold rule).
         const thread = this.threads.get(event.thread);
         if (thread !== undefined) {
@@ -266,7 +282,52 @@ export class BoardFold {
         }
         break;
       }
+      case "pin_changed": {
+        const post = this.postAt(event.target);
+        // A post that is not there or has been superseded keeps the dossier as it was (the board refuses both).
+        if (post === undefined || post.superseded_by !== null) break;
+        if (event.pinned) this.#pin(post, event.by);
+        else this.#unpin(post.seq);
+        break;
+      }
     }
+  }
+
+  /**
+   * True for the human and for a client (a person's tool): what they write or pin, only they
+   * supersede or unpin.
+   */
+  isHumanLike(handle: Handle): boolean {
+    return handle === HUMAN || this.members.get(handle)?.permission === "client";
+  }
+
+  /** Puts `post` in the dossier, in seq order; a pin by the human or a client makes the pin theirs. */
+  #pin(post: PostView, by: Handle): void {
+    post.pinned = true;
+    if (!this.dossier.includes(post)) {
+      let i = this.dossier.length;
+      while (i > 0 && this.dossier[i - 1]!.seq > post.seq) i -= 1;
+      this.dossier.splice(i, 0, post);
+    }
+    if (this.isHumanLike(by)) this.humanPins.add(post.seq);
+  }
+
+  /** Takes post `seq` out of the dossier, whoever pinned it. */
+  #unpin(seq: BoardSeq): void {
+    const i = this.dossier.findIndex((p) => p.seq === seq);
+    if (i >= 0) this.dossier.splice(i, 1);
+    const post = this.postAt(seq);
+    if (post !== undefined) post.pinned = false;
+    this.humanPins.delete(seq);
+  }
+
+  /** Post `old` is replaced by post `by`: unpinned and out of the dossier. The first supersede of a post stands. */
+  #supersede(old: BoardSeq, by: BoardSeq): void {
+    const post = this.postAt(old);
+    if (post === undefined || post.superseded_by !== null) return;
+    this.#unpin(old);
+    post.superseded_by = by;
+    this.superseded.set(old, by);
   }
 
   #addParticipants(thread: FoldThread, handles: readonly Handle[], seq: BoardSeq): void {
