@@ -20,7 +20,8 @@
  *
  * - `POST /v1/session/attach`  `{cwd, board?, thread?, handle?, new_board?, title?, session_id?}`:
  *                              puts the session on a board as a client (session.ts); the reply is
- *                              `{board, handle, thread: {id, slug, title}, head_seq}`
+ *                              `{board, handle, thread: {id, slug, title}, head_seq, tools,
+ *                              briefing}`: the session's tools and the briefing its prompt gets
  * - `GET  /v1/boards/<id>/events?handle=<client>&since=<seq>&wait_ms=<ms>`  the long poll: answered
  *                              at once when the board has events after `since`, else at the first
  *                              one or after `wait_ms` (at most 25 s). The reply is `{events,
@@ -43,7 +44,7 @@
 import { chmodSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { BoardError, type BoardRuntime } from "../board/board.js";
-import { boardTool, boardToolSchemas, CLIENT_TOOLS, HOOKED_TOOLS } from "../board/member.js";
+import { boardTool, boardToolSchemas, clientToolSchemas, HOOKED_TOOLS, THREAD_TOOL } from "../board/member.js";
 import { formatBoardId, parseBoardId, type BoardId } from "../proto/board.js";
 import { MAX_FRAME } from "../rpc/framing.js";
 import { AttachRequestSchema, type AttachReply, type AttachRequest } from "./session.js";
@@ -231,7 +232,11 @@ export async function openMemberApi(o: MemberApiOptions): Promise<MemberApi> {
     if (at === null) return;
     const { board, handle } = at;
     const name = tool![2]!;
-    if (!CLIENT_TOOLS.includes(name)) return send(res, 403, { message: `${name} is not one of the session's board tools (${CLIENT_TOOLS.join(", ")})` });
+    // `thread` is the plugin's own: it attaches the session again.
+    const offered = clientToolSchemas(board, handle)
+      .map((t) => t.name)
+      .filter((n) => n !== THREAD_TOOL);
+    if (!offered.includes(name)) return send(res, 403, { message: `${name} is not one of the session's board tools (${offered.join(", ")})` });
 
     const args = await readArgs(req);
     if (refused(args)) return send(res, args.refused, { message: args.message });

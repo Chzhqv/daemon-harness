@@ -10,6 +10,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 import { BoardError, type BoardRuntime } from "../board/board.js";
 import type { BoardHub } from "../board/hub.js";
+import { clientBriefing, clientToolSchemas } from "../board/member.js";
 import { MAIN_THREAD, parseBoardId, type BoardId, type BoardInfo } from "../proto/board.js";
 
 /** The handle a session asks for when its plugin has none stored. */
@@ -39,6 +40,10 @@ export interface AttachReply {
   handle: string;
   thread: { id: number; slug: string; title: string | null };
   head_seq: number;
+  /** The session's board tools, as JSON schemas: the plugin offers exactly these. */
+  tools: { name: string; description: string; parameters: Record<string, unknown> }[];
+  /** What the session's system prompt is given: who it is on the board and how the board works for it. */
+  briefing: string;
 }
 
 /**
@@ -124,5 +129,12 @@ export function attachSession(hub: BoardHub, req: AttachRequest): AttachReply {
   // The thread first: a thread that does not exist adds no member.
   const thread = board.resolveThread(req.thread ?? MAIN_THREAD);
   const handle = board.ensureClient(req.handle ?? SESSION_HANDLE);
-  return { board: board.id, handle, thread: { id: thread.id, slug: thread.slug, title: thread.title }, head_seq: board.fold.head };
+  return {
+    board: board.id,
+    handle,
+    thread: { id: thread.id, slug: thread.slug, title: thread.title },
+    head_seq: board.fold.head,
+    tools: clientToolSchemas(board, handle),
+    briefing: clientBriefing(board.fold, handle, thread),
+  };
 }

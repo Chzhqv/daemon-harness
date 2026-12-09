@@ -150,6 +150,47 @@ describe("A: a session attaches to a board as a client", () => {
     expect((await attach({ cwd: join(work, "missing") })).status).toBe(400);
   });
 
+  it("is offered exactly the session's tools, and a briefing that names only those", async () => {
+    const r = await attach({ cwd: work });
+    expect(r.body.tools.map((t: any) => t.name)).toEqual(["board_read", "board_sql", "board_post", "job_wait", "member_spawn", "member_retire", "thread"]);
+    const post = r.body.tools.find((t: any) => t.name === "board_post");
+    expect(post.parameters.required).toEqual(["body", "wake"]);
+    expect(post.parameters.properties.thread.description).toMatch(/Default: your active thread/);
+    expect(Object.keys(post.parameters.properties)).toContain("pin");
+    const spawn = r.body.tools.find((t: any) => t.name === "member_spawn");
+    expect(spawn.parameters.properties.permission).toEqual({ type: "string", enum: ["worker", "orchestrator"], description: expect.any(String) });
+    expect(r.body.tools.find((t: any) => t.name === "thread").parameters.properties.action.enum).toEqual(["join", "board_new", "board_switch"]);
+    expect(r.body.tools.find((t: any) => t.name === "job_wait").description).not.toMatch(/sent to you as a message/);
+    const briefing: string = r.body.briefing;
+    expect(briefing).toMatch(new RegExp(`^You are @claude, the human's own Claude Code session on board b${r.body.board}, .* Its folder is ${work}\\. Your active thread is #main \\(t1\\)\\.`));
+    const named = new Set([...briefing.matchAll(/\b(board_[a-z]+|job_[a-z]+|member_[a-z]+|skill|thread)\b/g)].map((m) => m[1]!));
+    for (const name of named) expect(["board_read", "board_sql", "board_post", "job_wait", "member_spawn", "member_retire", "thread"], name).toContain(name);
+    for (const absent of ["board_pass", "job_stop", "skill"]) expect(briefing).not.toContain(absent);
+    // Joined to another thread, it says so.
+    expect((await attach({ cwd: work, board: r.body.board, thread: "general" })).body.briefing).toMatch(/Your active thread is #general \(t2\)\./);
+  });
+
+  it("starts a worker or a lead with the human's rights, and retires any member", async () => {
+    const r = await attach({ cwd: work });
+    const b = hub.get(r.body.board);
+    fake.enqueue({ text: "on it" });
+    fake.enqueue({ text: "leading" });
+    const worker = await clientTool(b.id, "claude", "member_spawn", { brief: "count the files" });
+    expect(worker.body).toEqual({ text: expect.stringMatching(/^spawned @w1 \(fake\/fake-model\); brief posted #\d+ in #general$/), is_error: false });
+    const lead = await clientTool(b.id, "claude", "member_spawn", { brief: "run this board", permission: "orchestrator" });
+    expect(lead.body.text).toMatch(/^spawned @lead /);
+    expect(b.members().filter((m) => m.permission !== "client").map((m) => [m.handle, m.permission, m.owner])).toEqual([["w1", "worker", "claude"], ["lead", "orchestrator", "claude"]]);
+    // The brief is the session's post in #general, and wakes the new member.
+    expect(b.posts().filter((p) => p.author === "claude").map((p) => [p.thread, p.body, p.wake])).toEqual([[2, "count the files", ["w1"]], [2, "run this board", ["lead"]]]);
+    // A lead asks for a lead in vain: only the human, and its own session, start one.
+    const run = tokens.mint(b.id, "lead");
+    const asked = await call("POST", "/v1/tools/member_spawn", { member: run.token, body: { brief: "x", permission: "orchestrator" } });
+    expect(asked.body).toEqual({ text: "EPERM: only the human starts a lead", is_error: true });
+    run.revoke();
+    // The session retires a lead too, which only the human may.
+    expect((await clientTool(b.id, "claude", "member_retire", { handle: "lead" })).body).toEqual({ text: "retired @lead", is_error: false });
+  });
+
   it("posts in any thread, as the human does, and is woken only by a post that names it", async () => {
     const r = await attach({ cwd: work });
     const b = hub.get(r.body.board);

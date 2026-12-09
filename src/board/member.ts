@@ -513,27 +513,32 @@ const object = (properties: Record<string, unknown>, required: string[]): Record
   additionalProperties: false,
 });
 
-/** `board_post` for one member: every member has `supersedes`; only a lead (or a client) has `pin`. */
-function postSchema(pins: boolean): { name: string; description: string; parameters: Record<string, unknown> } {
+/**
+ * `board_post` for one member: every member has `supersedes`; only a lead (or a client) has `pin`.
+ * A client's (`session`) supersedes any post, and its `thread` defaults to the session's active thread.
+ */
+function postSchema(pins: boolean, session = false): { name: string; description: string; parameters: Record<string, unknown> } {
   return {
     name: "board_post",
     description:
       "Post to a board thread. `wake` lists who this post wakes ([] wakes nobody); @name in the body does not wake. Returns the post's seq and who was woken.",
     parameters: object(
       {
-        thread: { type: "string", description: 'Thread slug or id, e.g. "main", "general" or "t3".' },
+        thread: { type: "string", description: `Thread slug or id, e.g. "main", "general" or "t3".${session ? " Default: your active thread." : ""}` },
         body: { type: "string", description: "The post, in markdown." },
         wake: { type: "array", items: { type: "string" }, description: 'Handles to wake, e.g. ["lead"], or ["all"].' },
         kind: { type: "string", enum: ["chat", "finding", "decision", "artifact"], description: "Default chat." },
         supersedes: {
           type: "integer",
-          description: pins
-            ? "The seq of an earlier post that this one replaces (not one the human wrote or pinned): it is marked superseded and leaves the dossier."
-            : "The seq of an earlier post of yours that this one replaces: it is marked superseded and leaves the dossier.",
+          description: session
+            ? "The seq of an earlier post that this one replaces: it is marked superseded and leaves the dossier."
+            : pins
+              ? "The seq of an earlier post that this one replaces (not one the human wrote or pinned): it is marked superseded and leaves the dossier."
+              : "The seq of an earlier post of yours that this one replaces: it is marked superseded and leaves the dossier.",
         },
         ...(pins ? { pin: { type: "boolean", description: "Pin this post into the board's dossier, which every member is given." } } : {}),
       },
-      ["thread", "body", "wake"],
+      session ? ["body", "wake"] : ["thread", "body", "wake"],
     ),
   };
 }
@@ -582,13 +587,14 @@ function passSchema(worker: boolean): { name: string; description: string; param
   };
 }
 
-const JOB_WAIT_SCHEMA = {
+/** `job_wait`: a member is sent the ends of its jobs, the human's own session (`session`) a member's job's end only when it waits for it. */
+const jobWaitSchema = (session: boolean): { name: string; description: string; parameters: Record<string, unknown> } => ({
   name: "job_wait",
   description:
-    `Wait for jobs of this board to end. A job (\`j<n>\`) is a command that runs in the background: one the daemon moved there after ${FOREGROUND_WAIT_MS / 1000} s, or one that was started there. ` +
+    `Wait for jobs of this board to end. A job (\`j<n>\`) is a command ${session ? "of a member " : ""}that runs in the background: one the daemon moved there after ${FOREGROUND_WAIT_MS / 1000} s, or one that was started there. ` +
     'Returns when any of the listed jobs has ended (with until "all": when every one has), or after `timeout`. ' +
     "For each job it gives the result its command would have given, starting with `exit N, <time>, cwd <folder>`, or, when it still runs, `exit none (still running)` and the output so far. A job that ended earlier is given with its last lines and the file that holds all of its output. " +
-    "Use it in place of sleep or a loop. You need not wait at all: a job's end is sent to you as a message, and one you were given here is not sent again. " +
+    (session ? "Use it in place of sleep or a loop. " : "Use it in place of sleep or a loop. You need not wait at all: a job's end is sent to you as a message, and one you were given here is not sent again. ") +
     "The call is a failed one when a job it reports ended with anything but exit 0, or does not exist.",
   parameters: object(
     {
@@ -598,7 +604,8 @@ const JOB_WAIT_SCHEMA = {
     },
     ["jobs"],
   ),
-};
+});
+const JOB_WAIT_SCHEMA = jobWaitSchema(false);
 
 /** Stopping a job, said once: the daemon driver's `job_stop` and a Claude Code member's `TaskStop` are the same stop. */
 const STOP_DOC =
@@ -619,11 +626,6 @@ const JOB_STOP_SCHEMA = {
  */
 export const HOOKED_TOOLS: readonly string[] = ["job_stop"];
 
-/**
- * The board tools of the human's own Claude Code session (a client), as the member API serves
- * them. Its `thread` tool is the session plugin's own: it attaches the session again.
- */
-export const CLIENT_TOOLS: readonly string[] = ["board_read", "board_sql", "board_post", "job_wait", "member_spawn", "member_retire"];
 
 /**
  * Claude Code's own `Bash` and `TaskStop` as a Claude Code member has them: the member plugin's
@@ -740,6 +742,92 @@ const RETIRE_SCHEMA = {
   parameters: object({ handle: { type: "string", description: "The worker's handle." } }, ["handle"]),
 };
 
+// ------------------------------------------------------------ the human's own session
+
+/** The session's tool that moves it on the board; the session plugin answers it by attaching again. */
+export const THREAD_TOOL = "thread";
+
+/** `member_spawn` for the human's own session: the human's rights, so a lead too. */
+function sessionSpawnSchema(offer: SpawnOffer): { name: string; description: string; parameters: Record<string, unknown> } {
+  const base = spawnSchema(offer).parameters as { properties: Record<string, unknown> };
+  return {
+    name: "member_spawn",
+    description: 'Start a member and brief it: a worker, or with `permission: "orchestrator"` a lead. The brief is posted by you in #general and wakes it; a worker reports back by waking you. Returns its handle.',
+    parameters: object(
+      {
+        ...base.properties,
+        handle: { type: "string", description: "Its handle: lowercase, e.g. tests-1. Omit for the next free w<n> (a lead: lead)." },
+        permission: { type: "string", enum: ["worker", "orchestrator"], description: 'Default "worker". "orchestrator": a lead, which starts and coordinates workers of its own.' },
+      },
+      ["brief"],
+    ),
+  };
+}
+
+const SESSION_RETIRE_SCHEMA = {
+  name: "member_retire",
+  description: "Retire a member of this board, a worker or a lead, with the workers it started (a working one is stopped at once). Its trace stays readable; spawn a fresh member for new work.",
+  parameters: object({ handle: { type: "string", description: "The member's handle." } }, ["handle"]),
+};
+
+const THREAD_SCHEMA = {
+  name: THREAD_TOOL,
+  description:
+    "Move this session on the board. `join`: make a thread of this board your active thread, where board_post goes when it names none. `board_new`: start a new board and move to it. `board_switch`: move to another board, onto its #main. Returns where the session is now.",
+  parameters: object(
+    {
+      action: { type: "string", enum: ["join", "board_new", "board_switch"] },
+      thread: { type: "string", description: 'With join: the thread, e.g. "general" or "t3".' },
+      board: { type: "string", description: 'With board_switch: the board, e.g. "b3".' },
+      title: { type: "string", description: "With board_new: its title." },
+      cwd: { type: "string", description: "With board_new: its folder, an absolute path. Default: this session's folder." },
+    },
+    ["action"],
+  ),
+};
+
+/**
+ * The tools of the human's own Claude Code session (a client) on the board: reading, posting,
+ * waiting for a member's job, starting and retiring members with the human's rights, and moving
+ * between threads and boards. Its commands, files and tasks are Claude Code's own.
+ */
+export function clientToolSchemas(board: BoardRuntime, handle: Handle): { name: string; description: string; parameters: Record<string, unknown> }[] {
+  const offer = board.spawnOffer(handle);
+  return [
+    READ_SCHEMA,
+    SQL_SCHEMA,
+    postSchema(true, true),
+    jobWaitSchema(true),
+    ...(offer !== null ? [sessionSpawnSchema(offer)] : []),
+    SESSION_RETIRE_SCHEMA,
+    THREAD_SCHEMA,
+  ];
+}
+
+/**
+ * The briefing of the human's own Claude Code session, given at each attach: who it is on the
+ * board, and how the board works for it. It names only tools `clientToolSchemas` offers.
+ */
+export function clientBriefing(fold: BoardFold, handle: Handle, thread: { id: number; slug: string }): string {
+  return [
+    `You are @${handle}, the human's own Claude Code session on board ${formatBoardId(fold.id)}, a shared workspace where the human and AI agents work together through posts in threads. Its folder is ${fold.cwd}. Your active thread is #${thread.slug} (t${thread.id}).`,
+    "",
+    "How the board works for you:",
+    "- #main (t1) is the private room of the human and the lead. #general (t2) is the shared room every member is in. Topic threads have their own participants; you post in any thread, as the human does.",
+    "- Posts that wake you arrive as new prompts, each with its board, thread and seq. Never sleep or poll for them.",
+    "- A post wakes exactly the handles in its `wake` list; [] wakes nobody. Writing @name in the body only mentions; it never wakes. Waking someone in a thread adds them to it.",
+    "- board_post needs `wake`; its `thread` defaults to your active thread, which thread (join) changes.",
+    "- Your replies in this session reach only the human. If the board must see something, call board_post. Read the board with board_read (bounded and paged); query it with board_sql.",
+    PIN_RULE,
+    "- Supersede an outdated post instead of contradicting it: post the correction with `supersedes: <its seq>`.",
+    "",
+    "Delegating:",
+    '- Start a worker with member_spawn, or a lead with `permission: "orchestrator"`. The brief lands in #general and wakes it; a worker reports back by waking you. Give it everything it needs in its brief: it sees only the posts that reach it.',
+    "- One task, one worker: spawn a fresh worker instead of briefing an idle one again. Workers retire after their summary; retire any member yourself with member_retire (it takes the workers it started too). Spawning a retired handle gives `<name>-2`; the spawn's reply has the handle it got.",
+    "- A member's commands run as board jobs (`j<n>`): wait for one with job_wait. Your own commands, files and tasks are this session's, as before.",
+  ].join("\n");
+}
+
 const PostArgs = z.object({
   thread: z.string(),
   body: z.string(),
@@ -767,6 +855,7 @@ const PassArgs = z.strictObject({
 });
 const SpawnArgs = z.object({
   handle: z.string().optional(),
+  permission: z.enum(["worker", "orchestrator"]).optional(),
   brief: z.string(),
   model: z.string().optional(),
   effort: z.string().optional(),
@@ -846,8 +935,14 @@ export async function boardTool(
     case "member_spawn": {
       const a = parse(SpawnArgs, args);
       // The same limits its schema was built from, checked again: the schema is advice to the model.
+      const client = board.fold.members.get(handle)?.permission === "client";
       const offer = board.spawnOffer(handle);
-      if (offer === null) throw new BoardError("EPERM", "you cannot start a worker: there is no cheaper model tier than your own; ask your lead");
+      if (offer === null) {
+        throw new BoardError("EPERM", client ? "no member can be started here: no driver can run one" : "you cannot start a worker: there is no cheaper model tier than your own; ask your lead");
+      }
+      // Only the human starts a lead, and the human's own session.
+      const permission = a.permission ?? "worker";
+      if (permission !== "worker" && !client) throw new BoardError("EPERM", "only the human starts a lead");
       const driver = a.driver ?? offer.drivers[0]!;
       if (!offer.drivers.includes(driver)) {
         throw new BoardError("EINVALID", `driver "${driver}" cannot be used here; ${offer.drivers.length === 1 ? `leave driver out (it is "${offer.drivers[0]}")` : `use one of ${offer.drivers.join(", ")}`}`);
@@ -856,11 +951,11 @@ export async function boardTool(
       if (driver === "claude" && model !== undefined && !offer.claudeModels.includes(model)) {
         throw new BoardError("EINVALID", `model "${a.model}" cannot be used for a Claude Code worker here; use one of ${offer.claudeModels.join(", ")}, or leave model out for ${offer.claudeDefault}`);
       }
-      const name = a.handle ?? board.freeHandle("w");
+      const name = a.handle ?? (permission === "worker" ? board.freeHandle("w") : board.fold.members.has("lead") ? board.freeHandle("lead-") : "lead");
       if (!isMemberHandle(name)) throw new BoardError("EINVALID", `"${name}" is not a valid handle`);
       const added = await board.spawnMember({
         handle: name,
-        permission: "worker",
+        permission,
         owner: handle,
         driver,
         ...(a.model ? { model: a.model } : {}),
