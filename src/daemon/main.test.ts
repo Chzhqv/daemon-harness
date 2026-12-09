@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { processStartTime } from "../agent/tools/shell.js";
+import { BoardStore } from "../board/store.js";
 import { statePaths, type StatePaths } from "../paths.js";
 import { nativeToolCall } from "../proto/events.js";
 import { code } from "../proto/rpc.js";
@@ -425,6 +426,42 @@ describe("runDaemon in a real process", { timeout: 90_000 }, () => {
     expect(await daemon.exited).toEqual({ code: 0, signal: null });
     expect(existsSync(env.paths.socket)).toBe(false);
     await waitFor("the client to see the close", () => client.isClosed);
+  });
+
+  it("a restart waits for the member in a run: the daemon serves meanwhile, a SIGTERM waits for the drain, and it stops once the run has settled done, with a note that names nobody", async () => {
+    const env = await makeEnv();
+    scriptGatedRun(env);
+    const daemon = startDaemon(env);
+    const client = await waitReady(env, daemon);
+    const created = await client.call("board.create", { cwd: env.work, lead: true, text: "run it" });
+    await waitFor("the gated command to start", () => started(env));
+    expect((await client.call("daemon.status", {})).members_working).toBe(1);
+
+    expect(await client.call("daemon.shutdown", { force: false, reason: "restart" })).toEqual({});
+    daemon.proc.kill("SIGTERM");
+    await sleep(1_200);
+    // Still up, and serving as before: a new connection, the status, a new board.
+    expect(daemon.exitInfo).toBeNull();
+    const other = await openClient(env);
+    expect((await other.call("daemon.status", {})).members_working).toBe(1);
+    const second = await other.call("board.create", { cwd: env.work, lead: false, title: "made while it drains" });
+    expect(second.board.title).toBe("made while it drains");
+
+    release(env);
+    expect(await daemon.exited).toEqual({ code: 0, signal: null });
+    const log = readFileSync(env.paths.log, "utf8");
+    expect(log).toContain(`"msg":"restart: 1 member(s) working; waiting up to 300 s for their runs to end, starting no new run"`);
+    expect(log).toMatch(/"msg":"restart: the drain took \d+\.\d s; it cuts nothing"/);
+    expect(log).toContain(`"msg":"shutting down: restart"`);
+    expect(JSON.parse(readFileSync(join(env.paths.stateDir, "restart.json"), "utf8"))).toEqual({ from: expect.stringMatching(/^0\.1\.0/), members: [] });
+    // The run ended by itself before the daemon stopped: done, its cursor moved.
+    const store = BoardStore.open(env.paths.db);
+    try {
+      const settled = store.traceEnvelopes(created.board.id, "lead").flatMap((t) => (t.event.type === "run_settled" ? [t.event.reason] : []));
+      expect(settled).toEqual(["done"]);
+    } finally {
+      store.close();
+    }
   });
 
   it("refuses thread.create during shutdown with -32005 (or has closed the connection)", async () => {

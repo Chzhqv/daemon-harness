@@ -20,7 +20,8 @@ export interface DaemonControl {
   readonly info: { version: string; build: string; pid: number; started_ms: number };
   readonly connections: number;
   readonly stopping: boolean;
-  shutdown(reason: string | null): void;
+  /** Stops the daemon. With reason "restart" it first waits for the members in a run, unless `force`. */
+  shutdown(reason: string | null, force?: boolean): void;
 }
 
 export interface DaemonHandlerOptions {
@@ -144,7 +145,8 @@ export class DaemonHandler implements RpcHandler {
       }
       case "daemon.shutdown": {
         const reason = params["reason"];
-        context.afterReply(() => this.#control.shutdown(typeof reason === "string" ? reason : null));
+        const force = params["force"] === true;
+        context.afterReply(() => this.#control.shutdown(typeof reason === "string" ? reason : null, force));
         return {};
       }
       case "thread.create": {

@@ -21,7 +21,9 @@ import { attachSession } from "./session.js";
 import { acquireDaemonLock, type DaemonLock } from "./lock.js";
 import { sweepOrphans, type SweptJob } from "./orphans.js";
 import { ThreadRegistry } from "./registry.js";
-import { BoardHub } from "../board/hub.js";
+import { BoardHub, RESTART_DRAIN_MS, takeRestartNote, writeRestartNote } from "../board/hub.js";
+import type { RestartCut } from "../board/board.js";
+import { formatBoardId } from "../proto/board.js";
 import { GONE_WAIT_MS } from "../agent/tools/processes.js";
 import { Jobs, STOP_GRACE_MS } from "../jobs/jobs.js";
 import { BoardStore } from "../board/store.js";
@@ -51,6 +53,14 @@ function describe(err: unknown): string {
   } catch {
     return "(unprintable)";
   }
+}
+
+/** What a restart cuts, for the log: `b1 @w1 run 3 jobs j4, j5; b1 @w2 jobs j6`, or that it cuts nothing. */
+function describeCut(cut: readonly RestartCut[]): string {
+  if (cut.length === 0) return "it cuts nothing";
+  const one = (c: RestartCut): string =>
+    `${formatBoardId(c.board)} @${c.handle}${c.run !== null ? ` run ${c.run}` : ""}${c.jobs.length > 0 ? ` jobs ${c.jobs.map((j) => `j${j}`).join(", ")}` : ""}`;
+  return `it cuts ${cut.map(one).join("; ")}`;
 }
 
 function writeStdout(text: string): Promise<void> {
@@ -240,10 +250,47 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
     }
   };
 
+  /**
+   * A restart's drain: from now no board starts a run, and it waits up to `maxMs` until no member is
+   * in a run, serving as before meanwhile. Then it writes the note of whose runs and jobs the restart
+   * cuts, for the next daemon: on every restart, even when it names nobody. Never throws.
+   */
+  const drainForRestart = async (maxMs: number): Promise<void> => {
+    await startupSettled;
+    const started = Date.now();
+    const working = hub?.working ?? 0;
+    log(`restart: ${working} member(s) working; ${maxMs > 0 ? `waiting up to ${maxMs / 1000} s for their runs to end, starting no new run` : "--force: not waiting"}`);
+    let cut: RestartCut[] = [];
+    try {
+      if (hub !== null) cut = await hub.drain(maxMs);
+    } catch (err) {
+      log(`restart: the drain failed: ${describe(err)}`);
+    }
+    log(`restart: the drain took ${((Date.now() - started) / 1000).toFixed(1)} s; ${describeCut(cut)}`);
+    try {
+      writeRestartNote(paths.stateDir, { from: buildString(), members: cut });
+    } catch (err) {
+      log(`restart: could not write the note for the next daemon: ${describe(err)}`);
+    }
+  };
+
   let shutdownPromise: Promise<void> | null = null;
-  const shutdown = (reason: string): Promise<void> => {
-    stopping = true;
-    shutdownPromise ??= teardown(reason);
+  /**
+   * Stops the daemon, once: a later call, of any kind, waits for the first. A restart (`drainMs`)
+   * drains first, up to `drainMs` (0: not at all), and stops serving only after that; anything else
+   * stops at once.
+   */
+  const shutdown = (reason: string, restart?: { drainMs: number }): Promise<void> => {
+    if (shutdownPromise !== null) return shutdownPromise;
+    if (restart === undefined) {
+      stopping = true;
+      shutdownPromise = teardown(reason);
+    } else {
+      shutdownPromise = drainForRestart(restart.drainMs).then(() => {
+        stopping = true;
+        return teardown(reason);
+      });
+    }
     return shutdownPromise;
   };
   // A failure the daemon cannot go on from (a job's fact that could not be written): the same
@@ -325,8 +372,9 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
         get stopping(): boolean {
           return stopping;
         },
-        shutdown(reason: string | null): void {
-          void shutdown(reason ?? "requested");
+        shutdown(reason: string | null, force = false): void {
+          if (reason === "restart") void shutdown(reason, { drainMs: force ? 0 : RESTART_DRAIN_MS });
+          else void shutdown(reason ?? "requested");
         },
       };
       const handler = new DaemonHandler({
@@ -394,6 +442,16 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
           log(`http door open on ${door.url} (token in ${join(paths.stateDir, OWNER_TOKEN_FILE)})`);
         } catch (err) {
           log(`http door on ${address} failed: ${describe(err)}`);
+        }
+      }
+      // After a restart, each member whose run or jobs it cut is told so, before any board is
+      // scheduled: the post is in the member's first run, with the ends of its jobs and the posts
+      // of its cut run. Here and not at the load, since a Claude Code run needs the member socket.
+      if (hub !== null && !stopping) {
+        const note = takeRestartNote(paths.stateDir, log);
+        if (note !== null) {
+          const told = hub.tellRestart(note);
+          log(`restart note from ${note.from}: it names ${note.members.length} member(s); told ${told.length > 0 ? told.join(", ") : "nobody"}`);
         }
       }
       // Members whose runs a crash or stop cut short are woken again now.
