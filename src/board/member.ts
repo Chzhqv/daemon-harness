@@ -1197,6 +1197,7 @@ export function memberTools(board: BoardRuntime, handle: Handle): ToolSet {
         tools: innerNames,
         signal: ctx.signal,
         unread: board.unread(handle),
+        ...(board.quickjs !== undefined ? { quickjs: board.quickjs } : {}),
         call: (n, callArgs, signal) => runOne(innerContext(ctx, signal), n, callArgs),
       });
     },

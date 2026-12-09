@@ -41,6 +41,8 @@ export interface BoardHubOptions {
   healthStallMs?: number;
   /** For tests: how often every board is checked, instead of `IDLE_CHECK_MS` (or the shorter window). */
   checkMs?: number;
+  /** The folder the `js` tool loads QuickJS from: the daemon's copy pinned for its build. Unset: where it is installed. */
+  quickjs?: string;
 }
 
 /**
@@ -142,6 +144,8 @@ export class BoardHub {
   readonly healthStallMs: number;
   /** How often every board is checked for silent members and idle workers. */
   readonly checkMs: number;
+  /** The folder the `js` tool loads QuickJS from; undefined: where it is installed. */
+  readonly quickjs: string | undefined;
   /** The check for silent members and idle workers, every `checkMs` once `startAll` has run; the boards whose idle retire is under way. */
   #idleTimer: NodeJS.Timeout | undefined;
   readonly #idleChecking = new Set<BoardId>();
@@ -167,6 +171,7 @@ export class BoardHub {
     this.idleRetireMs = options.idleRetireMs ?? IDLE_RETIRE_MS;
     this.healthStallMs = options.healthStallMs ?? HEALTH_STALL_MS;
     this.checkMs = options.checkMs ?? Math.min(IDLE_CHECK_MS, this.idleRetireMs, this.healthStallMs);
+    this.quickjs = options.quickjs;
     this.jobs = options.jobs ?? new Jobs({ logsDir: this.#paths.jobsDir, recordsDir: this.#paths.processGroupsDir, log: this.#logMessage });
     this.#claude = options.claude;
     this.#defaultDriverOption = options.defaultDriver;
@@ -280,6 +285,7 @@ export class BoardHub {
       idleRetireMs: this.idleRetireMs,
       healthStallMs: this.healthStallMs,
       draining: () => this.#draining,
+      ...(this.quickjs !== undefined ? { quickjs: this.quickjs } : {}),
     });
   }
 

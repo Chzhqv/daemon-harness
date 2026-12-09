@@ -12,6 +12,7 @@
  * once a message is waiting for the member, the sleep ends with an error that says so. A tool call
  * the script waits for, such as a command, is not cut.
  */
+import { join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import type { ToolSchema } from "../provider.js";
@@ -51,12 +52,18 @@ export interface JsOptions {
   timeoutMs?: number;
   /** The member's messages, for `sleep`: without them a sleep runs to its end. */
   unread?: JsUnread;
+  /**
+   * The folder the worker loads quickjs-emscripten from, whose node_modules hold it: the daemon's
+   * pinned copy. Unset: from this module's own place, where it is installed.
+   */
+  quickjs?: string;
 }
 
 /**
  * Runs in a worker thread, so a script that loops forever blocks only its own thread, never the
  * daemon. Tool calls go to the main thread as messages and come back as results. Plain JavaScript,
- * evaluated as a string; `from` lets it load quickjs-emscripten from this project.
+ * evaluated as a string; `from` is where it loads quickjs-emscripten from: the daemon's pinned copy,
+ * or this project.
  */
 const WORKER_SOURCE = String.raw`
 const { parentPort, workerData } = require("node:worker_threads");
@@ -190,7 +197,8 @@ export function runJs(o: JsOptions): Promise<ToolOutcome> {
     const worker = new Worker(WORKER_SOURCE, {
       eval: true,
       workerData: {
-        from: fileURLToPath(import.meta.url),
+        // A folder is named by a path that ends in a separator.
+        from: o.quickjs !== undefined ? join(o.quickjs, sep) : fileURLToPath(import.meta.url),
         code: o.code,
         tools: [...o.tools],
         deadline: Date.now() + timeoutMs,

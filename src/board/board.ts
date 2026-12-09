@@ -118,6 +118,8 @@ export interface BoardDeps {
   healthStallMs?: number;
   /** Whether the daemon drains for a restart: then no run starts and no idle worker is retired. */
   draining?: () => boolean;
+  /** The folder the `js` tool loads QuickJS from: the daemon's copy pinned for its build. Unset: where it is installed. */
+  quickjs?: string;
 }
 
 /**
@@ -1561,6 +1563,11 @@ export class BoardRuntime {
   /** How long a worker is idle before the system retires it. */
   get idleWindowMs(): number {
     return this.#deps.idleRetireMs ?? IDLE_RETIRE_MS;
+  }
+
+  /** The folder the `js` tool loads QuickJS from; undefined: where it is installed. */
+  get quickjs(): string | undefined {
+    return this.#deps.quickjs;
   }
 
   /** How long a member in a run is silent before its owner is told. */

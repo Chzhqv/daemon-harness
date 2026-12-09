@@ -27,10 +27,16 @@ import { formatBoardId } from "../proto/board.js";
 import { GONE_WAIT_MS } from "../agent/tools/processes.js";
 import { Jobs, STOP_GRACE_MS } from "../jobs/jobs.js";
 import { BoardStore } from "../board/store.js";
+import { pinQuickjs, pruneBuilds } from "./pin.js";
 
 export interface RunDaemonOptions {
   /** Default: os.homedir(). */
   home?: string;
+  /**
+   * For tests: the folder the `js` tool's QuickJS is copied from at the start, laid out as a
+   * node_modules folder. Default: this package's own node_modules.
+   */
+  quickjsSource?: string;
 }
 
 /**
@@ -334,6 +340,24 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
     logging = true;
     log(`daemon starting: pid ${process.pid}, build ${buildString()}`);
 
+    // 3b. The js tool's QuickJS, pinned for this build: each js call loads it in a fresh worker, so
+    // an install under this daemon must not change it. Without the copy the tool loads it from where
+    // it is installed. The copies of other builds go: holding the lock, no daemon of theirs runs.
+    let quickjs: string | undefined;
+    try {
+      const pin = pinQuickjs(paths.stateDir, buildString(), options.quickjsSource);
+      quickjs = pin.dir;
+      log(`quickjs: ${pin.copied ? "copied to" : "already in"} ${pin.dir}`);
+    } catch (err) {
+      log(`quickjs: not pinned, so the js tool loads it from where it is installed: ${describe(err)}`);
+    }
+    try {
+      const pruned = pruneBuilds(paths.stateDir, buildString());
+      if (pruned.length > 0) log(`removed what other builds pinned: ${pruned.join(", ")}`);
+    } catch (err) {
+      log(`could not remove what other builds pinned: ${describe(err)}`);
+    }
+
     // 4. orphans
     // One job engine for the daemon: every command of a board member or a thread is one of its jobs.
     const engine = new Jobs({ logsDir: paths.jobsDir, recordsDir: paths.processGroupsDir, log, fatal: fail });
@@ -357,7 +381,7 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
       }
       // Boards: a store that cannot open is a startup error, so it never runs half-loaded.
       boardStore = BoardStore.open(paths.db);
-      hub = new BoardHub({ store: boardStore, paths, logMessage: log, jobs: engine });
+      hub = new BoardHub({ store: boardStore, paths, logMessage: log, jobs: engine, ...(quickjs !== undefined ? { quickjs } : {}) });
       const loaded = hub.loadAll(swept);
       log(`loaded ${loaded.boards} board(s), closed ${loaded.interrupted} interrupted run(s), recorded the end of ${loaded.jobs} job(s)`);
     }
