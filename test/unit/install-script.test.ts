@@ -3,9 +3,10 @@
  * origin, with stubs for `npm` and `daemon` that record their calls: no network, no real build, no
  * real daemon, and HOME is a scratch folder, so nothing reads or writes the real ~/.claude. It pulls
  * and builds; it upgrades a running daemon without --now, saying that the upgrade waits up to 30
- * minutes, that Ctrl-C leaves the old daemon running and that --now cuts the runs; it reports no
- * upgrade when that is refused; it sets the plugin up again only when it is installed; it refuses a
- * checkout that is not clean or not on main.
+ * minutes, that Ctrl-C leaves the old daemon running and that --now cuts the runs; after an upgrade
+ * that succeeded it prints no line of its own (part 9f), since the CLI's own line says what happened;
+ * it reports no upgrade when that is refused; it sets the plugin up again only when it is installed;
+ * it refuses a checkout that is not clean or not on main.
  */
 import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -64,6 +65,7 @@ case "$*" in
   "daemon status") [ -e "$STUBS/running" ] && exit 0; echo "no daemon running; start one with: daemon daemon run" >&2; exit 1 ;;
   "daemon upgrade")
     if [ -e "$STUBS/refuse" ]; then echo "1 run(s) active; an upgrade interrupts them. Use --now to upgrade anyway (daemon daemon upgrade --now), or wait for them" >&2; exit 1; fi
+    if [ -e "$STUBS/same" ]; then echo "daemon already runs this build (0.1.1+bbbbbbb)"; exit 0; fi
     echo "upgrading daemon 0.1.0+aaaaaaa -> 0.1.1+bbbbbbb"
     echo "daemon upgraded (pid 4242, build 0.1.1+bbbbbbb)" ;;
   "setup") if [ -e "$STUBS/plugin" ]; then echo "claude   installed  (daemon setup claude)"; else echo "claude   not installed  (daemon setup claude)"; fi ;;
@@ -80,8 +82,8 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-function install(o: { script?: string; src?: string; running?: boolean; refuse?: boolean; plugin?: boolean } = {}) {
-  for (const [name, on] of [["running", o.running], ["refuse", o.refuse], ["plugin", o.plugin]] as const) if (on === true) writeFileSync(join(stubs, name), "");
+function install(o: { script?: string; src?: string; running?: boolean; refuse?: boolean; same?: boolean; plugin?: boolean } = {}) {
+  for (const [name, on] of [["running", o.running], ["refuse", o.refuse], ["same", o.same], ["plugin", o.plugin]] as const) if (on === true) writeFileSync(join(stubs, name), "");
   const r = spawnSync("sh", [o.script ?? join(clone, "scripts", "install.sh")], {
     cwd: root,
     encoding: "utf8",
@@ -110,11 +112,25 @@ describe("E: scripts/install.sh", () => {
       ...UPGRADING,
       "upgrading daemon 0.1.0+aaaaaaa -> 0.1.1+bbbbbbb",
       "daemon upgraded (pid 4242, build 0.1.1+bbbbbbb)",
-      "daemon upgraded",
       "the plugin is installed for this user as daemon@daemon-local; nothing to change",
       "Claude Code plugin set up again",
       `installed: daemon-harness 0.1.1 (commit ${head}) in ${clone}`,
     ]);
+  });
+
+  it("prints no line of its own after an upgrade that succeeded: when the daemon already runs this build, the CLI's own line is all it says", () => {
+    const r = install({ running: true, same: true });
+    expect(r.err).toBe("");
+    expect(r.code).toBe(0);
+    const head = git(origin, "rev-parse", "--short", "HEAD");
+    expect(r.calls).toEqual([`npm ci (in ${clone})`, `npm run build (in ${clone})`, "daemon daemon status", "daemon daemon upgrade", "daemon setup"]);
+    expect(r.out.trim().split("\n")).toEqual([
+      `building daemon-harness at ${head}`,
+      ...UPGRADING,
+      "daemon already runs this build (0.1.1+bbbbbbb)",
+      `installed: daemon-harness 0.1.1 (commit ${head}) in ${clone}`,
+    ]);
+    expect(r.out).not.toContain("daemon upgraded");
   });
 
   it("reports no upgrade when the upgrade is refused, says how to try again, and leaves a plugin that is not installed alone; DAEMON_SRC names the checkout", () => {

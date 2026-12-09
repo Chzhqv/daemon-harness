@@ -63,12 +63,11 @@ npm run build || die "npm run build failed in $src"
 if command -v daemon >/dev/null 2>&1; then
     # 3. The daemon, only when one is running, and never with --now: the upgrade waits for the
     #    members' runs, and one that is refused, gives up or is stopped leaves the old build running.
+    #    When it succeeds, its own line says what it did (upgraded, started, or already this build).
     if daemon daemon status >/dev/null 2>&1; then
         echo "upgrading the daemon: it waits up to 30 minutes for the members' runs to end;"
         echo "Ctrl-C leaves the old daemon running, and daemon daemon upgrade --now cuts the runs"
-        if daemon daemon upgrade; then
-            echo "daemon upgraded"
-        else
+        if ! daemon daemon upgrade; then
             echo "daemon not upgraded; it is still running the old build." >&2
             echo "Run daemon daemon upgrade again once the runs have ended," >&2
             echo "or cut them with: daemon daemon upgrade --now" >&2
