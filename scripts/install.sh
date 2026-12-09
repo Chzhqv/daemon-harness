@@ -13,8 +13,9 @@ Updates daemon-harness on this machine from the main branch:
      it runs `git pull --ff-only`.
   2. Runs `npm ci`, then `npm run build`, with the checkout's pinned Node (.tools/node) when
      it has one.
-  3. Restarts the daemon if one is running, never with --force: while runs are active the
-     restart is refused, and the daemon goes on with the old build until it is restarted.
+  3. Restarts the daemon if one is running, never with --force: it waits up to 5 minutes for
+     the members' runs to end; while a thread's run is active the restart is refused, and the
+     daemon goes on with the old build until it is restarted.
   4. Runs `daemon setup claude` again if the Claude Code plugin is installed, so that the
      plugin follows this build.
 Steps 3 and 4 use the `daemon` command on PATH (README.md, Local install).
@@ -59,14 +60,14 @@ npm run build || die "npm run build failed in $src"
 
 if command -v daemon >/dev/null 2>&1; then
     # 3. The daemon, only when one is running, and never with --force: a restart refused because
-    #    runs are active leaves it on the old build.
+    #    a thread's run is active leaves it on the old build.
     if daemon daemon status >/dev/null 2>&1; then
         if daemon daemon restart; then
             echo "daemon restarted"
         else
             echo "daemon not restarted; it is still running the old build." >&2
-            echo "If runs are active, wait for them and run: daemon daemon restart" >&2
-            echo "or interrupt them with: daemon daemon restart --force" >&2
+            echo "If a thread's run is active, wait for it and run: daemon daemon restart" >&2
+            echo "or interrupt it with: daemon daemon restart --force" >&2
         fi
     fi
 

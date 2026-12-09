@@ -115,8 +115,8 @@ describe("E: scripts/install.sh", () => {
     expect(r.err.trim().split("\n")).toEqual([
       "1 run(s) active; a restart interrupts them. Use --force to restart anyway (daemon daemon restart --force), or wait for them",
       "daemon not restarted; it is still running the old build.",
-      "If runs are active, wait for them and run: daemon daemon restart",
-      "or interrupt them with: daemon daemon restart --force",
+      "If a thread's run is active, wait for it and run: daemon daemon restart",
+      "or interrupt it with: daemon daemon restart --force",
     ]);
     expect(r.out.trim().split("\n").at(-1)).toBe(`installed: daemon-harness 0.1.1 (commit ${git(clone, "rev-parse", "--short", "HEAD")}) in ${clone}`);
   });

@@ -26,7 +26,7 @@ Always put the pinned Node first: `export PATH=$PWD/.tools/node/bin:$PATH` (Node
 | `cd app && npx tsc --noEmit` | Typechecks the desktop app (its tests run with `npm test`) |
 | `cd app/src-tauri && cargo test` | Tests the app's Rust side |
 | `cd app && npm run e2e` | The app's window tests itself against a running daemon (one model call) |
-| `scripts/install.sh` | The user's own update: pulls `main`, builds, restarts a running daemon (`daemon daemon restart`, refused while runs are active) and sets an installed Claude Code plugin up again (`daemon setup claude`). The user runs it. A test runs it, `daemon setup claude` and `daemon daemon restart` only in a scratch home, never against the user's checkout, `~/.claude` or daemon |
+| `scripts/install.sh` | The user's own update: pulls `main`, builds, restarts a running daemon (`daemon daemon restart`, which waits up to 5 minutes for the members' runs to end and is refused while a thread's run is active) and sets an installed Claude Code plugin up again (`daemon setup claude`). The user runs it. A test runs it, `daemon setup claude` and `daemon daemon restart` only in a scratch home, never against the user's checkout, `~/.claude` or daemon |
 
 After a change, run `npm run release-check` (typecheck, `npm test`, acceptance, escape tests). All must
 pass. A test file that leaves a process running fails (`test/setup/leak-guard.ts`), and so does a run

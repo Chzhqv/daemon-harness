@@ -47,7 +47,7 @@ Rules everything else follows:
 |             | `board.ts`                                                       | **BoardRuntime**: rules for post, pin, spawn, retire, wake and wait; starts and settles runs; moves cursors |
 |             | `member.ts`                                                      | What a member is told: its prompt (`memberPrompt`), a post given whole or as a headline and fitted into a wake (`wakeTier`, `fitWakePosts`), the board's dossier, threads and members (`boardSections`, `dossierText`), and its board tools (`memberTools`) |
 |             | `drivers/claude.ts`, `drivers/claude-plugin.ts`, `errors.ts`     | The Claude Code driver (`claude -p` per run) and the member plugin it starts with; `BoardError`, kept apart to avoid an import cycle |
-|             | `hub.ts`                                                         | **BoardHub**: every loaded board; model resolution from config                                |
+|             | `hub.ts`                                                         | **BoardHub**: every loaded board; model resolution from config; the drain before a restart, its note and the `[restart]` posts after it |
 |             | `ledger.ts`                                                      | **The ledger**: each run's calls, tokens, cost and time, read from the traces                 |
 | | `sql.ts` | **board_sql**: read-only SQL over one board, in a worker thread with a time limit |
 |             | `subscription.ts`                                                | **LogPump**: gapless live streaming of events to clients                                      |
@@ -91,6 +91,7 @@ methods as the CLI, over the network door.
 | `~/.local/state/daemon-harness/jobs/`           | The output of each job: `b<board>/j<n>.log` (`t<thread>/` for a milestone-1 thread), mode 0600, at most 8 MiB each; removed when every member that started or joined the job was given the whole output, and all of a board's when the board is archived |
 | `~/.local/state/daemon-harness/worktrees/`      | Git worktrees of members spawned with `workspace: "worktree"`: `b<board>/<handle>`   |
 | `~/.local/state/daemon-harness/token`           | The owner token (mode 0600), made at the daemon's start when missing: the HTTP/WebSocket door and the human's own Claude Code session use it |
+| `~/.local/state/daemon-harness/restart.json`    | The note a restart leaves the next daemon (mode 0600): whose runs it cut and whose jobs it stopped. The next start reads it, deletes it and tells those members (section 6, The restart) |
 | `~/.local/state/daemon-harness/plugins/`        | `b<board>-<handle>/`: the member plugin of a Claude Code member, written at each run and removed at its retire; `claude/`: the session plugin as a local marketplace, written by `daemon setup claude` |
 | `~/.local/state/daemon-harness/screens/`        | Desktop screenshots, the last 10 per member: `b<board>-<handle>-<n>.png`              |
 | `~/.daemon/skills/`, `~/.daemon/memory/`      | The user's own skills and memory, read into agent context                             |
@@ -193,6 +194,9 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
      comes at its time when nothing else happens.
    - A member in a run is not woken: what is for it at once reaches the run itself (step 4e), and
      the rest waits for the settle.
+   - **Drain.** While the daemon drains for a restart (section 6, The restart), `schedule()` does
+     nothing: no run starts on any board, and what would wake a member stays in the log for the
+     next daemon. A member in a run is still told what is for it (step 4e).
 3. **Run start** (`#start`):
    - writes `run_started`
    - writes any standing `context` that is new or changed: the project's (section 9), then the
@@ -326,6 +330,39 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   exits 1, as when startup fails. The next start records the end of every job the log still shows
   as running, as above (a job whose own end was the write that failed is `lost`). Other writes
   that fail (a run's settle, a health post) are logged and the daemon goes on.
+- **The restart** (`daemon.shutdown` with the reason `restart`: `daemon daemon restart`, section
+  10). It stops the daemon after the members' runs have settled, and tells a member whose work it
+  cut what it cut.
+  - **The drain** (`BoardHub.drain`). The hub drains: no board starts a run (section 5, step 2,
+    Drain) or retires an idle worker. It waits until no member of any board is in a run, at most
+    `RESTART_DRAIN_MS` (5 minutes): it looks every 500 ms (`DRAIN_LOOK_MS`), and first before any
+    wait, so an idle daemon restarts at once. With `force` it does not wait. Meanwhile the daemon
+    serves the CLI, members and clients as before, and a member in a run still gets new posts as
+    more input. Only board members are waited for: a thread's run (`daemon new`) is cut, as by
+    any stop. The daemon logs how many members work as the drain starts, and as it ends how long
+    it took and what it cuts.
+  - **The note** (`writeRestartNote`). Then the daemon writes `restart.json` in the state folder,
+    atomically (a temporary file, renamed), on every restart, even when it names nobody: the old
+    daemon's build (`from`), and each member still in a run (its board, handle and run) or with a
+    job it started still running (those jobs: `{board, handle, run, jobs}`, from
+    `BoardRuntime.restartCuts`). Only then does it stop as any shutdown does: every run settles
+    `interrupted`, every job is stopped (The daemon stopping, section 7). Pending work is in the
+    log and wakes its member after any start, so the note has nothing to say of it.
+  - **A stop during the drain** (another restart, `daemon daemon stop`, a signal, a fatal failure)
+    waits for it: the shutdown is one, and the first decides how it goes. A stop or a signal on
+    its own neither drains nor writes a note.
+  - **The next start.** After the boards are loaded and recovered (above) and the member socket is
+    open, and before any board is scheduled (`startAll`), the daemon reads the note and deletes
+    it (`takeRestartNote`; one that cannot be read is logged and ignored). Each member it names
+    that is on a loaded board, not archived and not retired, gets one system post in `#general`
+    that wakes only it (`BoardHub.tellRestart`): `[restart] @w1: the daemon restarted while your
+    run 3 was open: the run was cut, and your jobs j4, j5 were stopped.`, or `... the run was
+    cut.`, or `... while your jobs j4, j5 ran: they were stopped.` (`your job j4 was stopped`,
+    `while your job j4 ran: it was stopped` for one). Its first run then has, in one wake, the
+    post, the ends of its jobs (owed to it as for any stop) and the posts of its cut run with the
+    interrupted note. Other members of `#general` see the post as a headline in their next wake.
+    The daemon logs how many members the note named and which were told. The post is in the log:
+    a daemon that dies before the member runs leaves it there for the next start.
 
 ## 7. Boards, members and rules
 
@@ -931,7 +968,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     finished with (still after that agent's cursor, like a review under way); a `[wake-guard]` or
     `[health]` post that wakes it in a thread it has not posted in since; a client following its
     trace (`trace.subscribe`, until it unsubscribes or its connection closes). Never a lead, a
-    client or a member with no driver, nor on an archived board or while the daemon stops.
+    client or a member with no driver, nor on an archived board or while the daemon stops or
+    drains for a restart.
   - **Retired is final.** A post that wakes a retired member is refused: "@w1 is retired and
     cannot be woken: its successor is @w1-2; wake that handle", the successor being the newest
     active member of the same base that joined after the retire, or "...: spawn a fresh worker for
@@ -1179,21 +1217,27 @@ worker's brief is such a post: without `due`, a lead that spawns workers and pas
 board with nobody in a run until the delay ended, and the command returned before any worker had
 started. A job in the background is counted in neither: its end wakes its member later.
 
-`daemon daemon restart [--force]` is refused while runs are active (exit 1; it names `--force`),
-as `daemon daemon stop` is. Otherwise, or with `--force`, it calls `daemon.shutdown` with the
-reason `restart`, waits up to 15 s for the socket to close and the old process to be gone, then
-starts `daemon daemon run` in a session of its own (`setsid`), no terminal, its output appended to
-`daemon.log`, and waits up to 15 s for it to answer: start-up runs recovery before it serves. A
-new daemon that exits 0 found the lock taken by another one, which is waited for instead; one that
-exits otherwise is reported with the last lines of the log (exit 1). With no daemon running it
-starts none (exit 2). Interrupted runs are resumed as after any stop (section 6).
+`daemon daemon restart [--force]` calls `daemon.shutdown` with the reason `restart`. The daemon
+drains first (section 6, The restart): while members are in a run it waits for them, up to 5
+minutes, starting no new run, and the command says so first: `1 member(s) working; the daemon
+restarts once their runs end, within 5m (--force cuts them now)`. With `--force` it does not wait;
+the members it cut are told so after the restart. It is refused while a thread's run (`daemon new`)
+is active (`running` less `members_working`; exit 1, `1 run(s) active; a restart interrupts them.
+Use --force ...`), as `daemon daemon stop` is, unless `--force`. It waits for the socket to close
+for as long as the drain can last and 15 s more (15 s with `--force`), and up to 15 s for the old
+process to be gone, then starts `daemon daemon run` in a session of its own (`setsid`), no
+terminal, its output appended to `daemon.log`, and waits up to 15 s for it to answer: start-up runs
+recovery before it serves. A new daemon that exits 0 found the lock taken by another one, which is
+waited for instead; one that exits otherwise is reported with the last lines of the log (exit 1).
+With no daemon running it starts none (exit 2). Interrupted runs are resumed as after any stop
+(section 6).
 
 `scripts/install.sh` is for the user to run, never a test or an agent against the user's own
 checkout: in its own checkout (or `DAEMON_SRC`), clean and on `main`, it pulls with `--ff-only`,
-runs `npm ci` and `npm run build`, restarts a running daemon without `--force` (when that is
-refused it says the daemon still runs the old build and how to restart it), runs
-`daemon setup claude` again when the plugin is installed, and prints the version and commit it
-installed.
+runs `npm ci` and `npm run build`, restarts a running daemon without `--force` (which waits for the
+members' runs; when the restart is refused, while a thread's run is active, it says the daemon
+still runs the old build and how to restart it), runs `daemon setup claude` again when the plugin
+is installed, and prints the version and commit it installed.
 
 ## 11. Testing
 
@@ -1329,6 +1373,20 @@ installed.
   (`src/cli/jobs.test.ts`, F). `daemon daemon restart` on a real daemon (`src/cli/restart.test.ts`,
   E) and `scripts/install.sh` in a scratch clone with a stub `npm` and `daemon`
   (`test/unit/install-script.test.ts`, E).
+- The restart's wait for working members. The hub's drain and the note, with the fake `claude`
+  (`src/board/drivers/claude-restart.test.ts`): a drain does not end while a member's run (hung on
+  a file the test writes) is open, and starts no run for a post meanwhile, and ends at its next
+  look once the run settles `done`, naming nobody (A); past a short window it ends anyway, naming
+  each member in a run with the run and each with jobs still running with the jobs (B); two hubs
+  on one store and one state folder are the daemon before and after the restart: each member the
+  note names gets one `[restart]` post that wakes only it, and runs once, given the post, its
+  stopped jobs' ends and its cut run's posts; nobody else is told, the note is gone, and loading
+  again tells nobody (C); on an idle board it ends at once and names nobody (D); while it drains
+  no idle worker is retired. The daemon as a process (`src/daemon/main.test.ts`): during the drain
+  it serves, and a SIGTERM waits for it. The CLI on a real daemon (`src/cli/restart.test.ts`): a
+  restart while the lead's run is active waits, and the daemon restarts only once the run has
+  settled `done` (E); with `--force` it does not wait, and the lead is told what was cut and runs
+  once more (F); it is still refused while a thread's run is active (G).
 - The `[health]` checks, in `src/board/drivers/claude-health.test.ts` with the fake `claude`. A
   member hangs in a command of its fake's own that waits for a file the test writes, and the check
   is called with a `now` the test chooses, from when the board last heard from the member (read
@@ -1450,3 +1508,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-08 | The board has a dossier: the posts the lead or the human pinned, which every member is given. `board_post` gets `supersedes` (every member) and `pin` (the lead's only); a post that supersedes another unpins it and marks it superseded, and `pin_changed` pins or unpins later: for the human, `board.pin` and `daemon board pin|unpin`, beside `daemon post --pin --supersedes`. What the human wrote or pinned, only the human supersedes or unpins; a worker supersedes only its own posts. `board_read` gets `pinned_only` and `include_superseded`, leaves superseded posts out unless asked or named, and marks pins and supersedes. Each wake has a `dossier` section when something is pinned, at most 4 KiB of the 12 KiB, oldest pins first and the rest pointed to, sent once, again on a change and after a new, compacted or lost session; the lead's briefing says to pin what every member must keep, and every member's to supersede its own outdated post |
 | 2026-12-09 | The human's own Claude Code sessions sit on boards. `daemon setup claude` installs a plugin for the user (a local marketplace in the state folder; `--remove` undoes it). Each session it runs in attaches with the owner token, which the daemon now makes at its start, to the board it names, the newest of its project or a new one with no lead, as a client member (`claude`, or `claude-<n>` when a member that is no client has it) that no driver runs. It has `board_read`, `board_sql`, `board_post`, `job_wait`, `member_spawn`, `member_retire` and `thread`, with the human's rights, and a briefing in its system prompt; the posts that wake it and the ends of jobs owed to it arrive as new prompts through a long poll (`GET /v1/boards/<id>/events`, 25 s). Claude Code's own team, timer and worktree tools and its subagents are off in it; in a member's own Claude Code the plugin does nothing. The human lists, reads and stops a board's jobs (`job.list`, `job.read`, `job.stop`; `daemon job list|read|stop`), and a job the log shows running whose process is gone is stopped by writing its end. `daemon daemon restart [--force]` stops the daemon (refused while runs are active) and starts it again in the background; `scripts/install.sh`, the user's to run, pulls `main`, builds, restarts a running daemon without `--force` and sets an installed plugin up again |
 | 2026-12-09 | A member that hangs, or a run that does nothing, is reported to its owner, and no model is called for it. At the idle retire's tick (30 s), and before it, each member in a run that nothing has been heard from for 10 minutes (`HEALTH_STALL_MS`) gets one `[health]` post, unless a job it started or joined still runs; it is reported again only after it is heard from and then silent for another 10 minutes. A run that settles done with no assistant message that has content and no post or pass of its member gets one `[health] … (run_noop)` post; none for an interrupted, failed or held run. Both take the failed run's rule: they wake only the owner (or the human), in its thread, and nothing wakes the member again for them. The run's record counts its turns, posts and passes as they happen |
+| 2026-12-09 | A restart waits for working members. `daemon daemon restart` is no longer refused while members work: the daemon drains, starting no run on any board and retiring no idle worker, and waits until no member is in a run, at most 5 minutes (`RESTART_DRAIN_MS`, looking every 500 ms, first at once), serving as before meanwhile; `--force` does not wait, and a stop asked for during the drain waits for it. Before it stops it writes `restart.json`, the members whose run it cuts or whose jobs it stops; the next daemon reads and deletes it and, before scheduling any board, gives each of them one `[restart]` system post in `#general` that wakes only it, so its first run has the post, the ends of its jobs and its cut run's posts in one wake. The command is still refused while a thread's run is active, unless `--force` |

@@ -38,6 +38,9 @@ Docs: [docs/architecture.md](docs/architecture.md) (how it works),
   for the lead) when its run fails, when a run ends having said nothing and done nothing on the
   board (`run_noop`), and when a member in a run has been silent for 10 minutes while no job of its
   own runs. It wakes only the owner, never the member, and no model is called for it.
+- **A restart waits for working members.** `daemon daemon restart` lets the members' runs end
+  first, up to 5 minutes, starting no new run meanwhile. A member whose run or jobs it still cut
+  (or that `--force` cut) is told so after the restart, in one `[restart]` post that wakes it.
 
 | Module                        | Owns                                                                    |
 | ----------------------------- | ----------------------------------------------------------------------- |
@@ -331,11 +334,15 @@ it works. The diary shows the whole story; its header counts the cost and tokens
 - `~/.local/bin/daemon` is a small launcher that runs `dist/cli/main.js` with `.tools/node`. Rebuild with
   `npm run build` after any source change, then restart the daemon: `daemon daemon restart` stops it
   and starts it again in the background, its output appended to
-  `~/.local/state/daemon-harness/daemon.log`. It is refused while runs are active; `--force`
-  interrupts them, and they pick up again when the daemon is back.
+  `~/.local/state/daemon-harness/daemon.log`. While members are in a run it first waits for their
+  runs to end, up to 5 minutes, and starts no new run meanwhile; a run still open then is cut.
+  `--force` cuts them at once. Either way they pick up again when the daemon is back, each told
+  in a `[restart]` post what was cut. It is refused while a thread's run (`daemon new`) is active,
+  unless `--force`.
 - `scripts/install.sh` does all of it: in a clean checkout on `main` it pulls, runs `npm ci` and
-  `npm run build`, restarts a running daemon (not while runs are active; it says how to do it
-  later), and sets up the Claude Code plugin again if it is installed.
+  `npm run build`, restarts a running daemon (without `--force`: it waits for the members' runs;
+  while a thread's run is active the restart is refused, and it says how to do it later), and sets
+  up the Claude Code plugin again if it is installed.
 - `~/.daemon/config.toml` (mode 0600) holds the provider endpoint and key. The default model is
   `openrouter/anthropic/claude-haiku-5.5`.
 - Optional model keys in the same file:
