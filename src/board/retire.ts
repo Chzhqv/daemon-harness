@@ -112,8 +112,8 @@ export function successor(members: ReadonlyMap<Handle, FoldMember>, retired: Han
   return best?.handle ?? null;
 }
 
-/** The idle window as the note says it: `15m`, or seconds for a window under a minute (tests). */
-function windowText(ms: number): string {
+/** A window as a note says it: `15m`, or seconds for a window under a minute (tests). */
+export function windowText(ms: number): string {
   return ms % 60_000 === 0 ? `${ms / 60_000}m` : `${ms / 1000}s`;
 }
 

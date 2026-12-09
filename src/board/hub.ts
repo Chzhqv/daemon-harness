@@ -7,7 +7,7 @@ import { isAbsolute, join } from "node:path";
 import { ConfigError, loadConfig, modelTier, resolveModel, type ClaudeDriverConfig, type ResolvedModel } from "../config.js";
 import type { StatePaths } from "../paths.js";
 import { HUMAN, MAIN_THREAD, SYSTEM, formatBoardId, type BoardId, type BoardInfo } from "../proto/board.js";
-import { AGENT_WAKE_DELAY_MAX_MS, AGENT_WAKE_DELAY_MS, BoardError, BoardRuntime, type Driver, type MemberAccess, type MemberSocket } from "./board.js";
+import { AGENT_WAKE_DELAY_MAX_MS, AGENT_WAKE_DELAY_MS, BoardError, BoardRuntime, HEALTH_STALL_MS, type Driver, type MemberAccess, type MemberSocket } from "./board.js";
 import { IDLE_RETIRE_MS } from "./retire.js";
 import { Desktop } from "../desktop/desktop.js";
 import type { SweptJob } from "../daemon/orphans.js";
@@ -36,9 +36,16 @@ export interface BoardHubOptions {
   agentWakeDelayMaxMs?: number;
   /** For tests: how long a worker is idle before the system retires it, instead of 15 minutes. */
   idleRetireMs?: number;
+  /** For tests: how long a member in a run is silent before its owner is told, instead of 10 minutes. */
+  healthStallMs?: number;
+  /** For tests: how often every board is checked, instead of `IDLE_CHECK_MS` (or the shorter window). */
+  checkMs?: number;
 }
 
-/** How often every board is checked for idle workers (at most; a shorter idle window checks as often). */
+/**
+ * How often every board is checked for silent members and idle workers (at most; a shorter idle or
+ * silence window checks as often).
+ */
 export const IDLE_CHECK_MS = 30_000;
 
 function describe(err: unknown): string {
@@ -55,7 +62,11 @@ export class BoardHub {
   readonly agentWakeDelay: { ms: number; maxMs: number };
   /** How long a worker is idle before the system retires it. */
   readonly idleRetireMs: number;
-  /** The check for idle workers, every `IDLE_CHECK_MS` once `startAll` has run; the boards it is checking now. */
+  /** How long a member in a run is silent before its owner is told. */
+  readonly healthStallMs: number;
+  /** How often every board is checked for silent members and idle workers. */
+  readonly checkMs: number;
+  /** The check for silent members and idle workers, every `checkMs` once `startAll` has run; the boards whose idle retire is under way. */
   #idleTimer: NodeJS.Timeout | undefined;
   readonly #idleChecking = new Set<BoardId>();
   readonly #boards = new Map<BoardId, BoardRuntime>();
@@ -76,6 +87,8 @@ export class BoardHub {
     this.#tier = options.modelTier ?? ((id) => this.#tierFromConfig(id));
     this.agentWakeDelay = { ms: options.agentWakeDelayMs ?? AGENT_WAKE_DELAY_MS, maxMs: options.agentWakeDelayMaxMs ?? AGENT_WAKE_DELAY_MAX_MS };
     this.idleRetireMs = options.idleRetireMs ?? IDLE_RETIRE_MS;
+    this.healthStallMs = options.healthStallMs ?? HEALTH_STALL_MS;
+    this.checkMs = options.checkMs ?? Math.min(IDLE_CHECK_MS, this.idleRetireMs, this.healthStallMs);
     this.jobs = options.jobs ?? new Jobs({ logsDir: this.#paths.jobsDir, recordsDir: this.#paths.processGroupsDir, log: this.#logMessage });
     this.#claude = options.claude;
     this.#defaultDriverOption = options.defaultDriver;
@@ -187,6 +200,7 @@ export class BoardHub {
       agentWakeDelayMs: this.agentWakeDelay.ms,
       agentWakeDelayMaxMs: this.agentWakeDelay.maxMs,
       idleRetireMs: this.idleRetireMs,
+      healthStallMs: this.healthStallMs,
     });
   }
 
@@ -210,19 +224,28 @@ export class BoardHub {
     return { boards: this.#boards.size, interrupted, jobs };
   }
 
-  /** Wakes whoever has something pending on every board, and starts the check for idle workers. */
+  /** Wakes whoever has something pending on every board, and starts the check for silent members and idle workers. */
   startAll(): void {
     for (const b of this.#boards.values()) b.schedule();
     void this.tidyWorktrees();
     if (this.#idleTimer === undefined) {
-      this.#idleTimer = setInterval(() => this.#retireIdle(), Math.min(IDLE_CHECK_MS, this.idleRetireMs));
+      this.#idleTimer = setInterval(() => this.#check(), this.checkMs);
       this.#idleTimer.unref();
     }
   }
 
-  /** Retires the idle workers of every board; a board still busy with its last check is left for the next. */
-  #retireIdle(): void {
+  /**
+   * On every board: reports the members that have been silent in a run too long, then retires the
+   * idle workers; a board still busy with its last retire is left for the next.
+   */
+  #check(): void {
     for (const b of this.#boards.values()) {
+      try {
+        const silent = b.reportSilent();
+        if (silent.length > 0) this.#logMessage(`${formatBoardId(b.id)}: reported ${silent.map((h) => `@${h}`).join(", ")} to their owners: silent for ${b.healthWindowMs / 1000} s`);
+      } catch (err) {
+        this.#logMessage(`${formatBoardId(b.id)}: the check for silent members failed: ${describe(err)}`);
+      }
       if (this.#idleChecking.has(b.id)) continue;
       this.#idleChecking.add(b.id);
       b.retireIdle()

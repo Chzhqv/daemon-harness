@@ -64,7 +64,7 @@ import {
 } from "../proto/board.js";
 import { BoardError } from "./errors.js";
 import { BoardFold, deliverable, heldBy, immediate, postWakes, type Deliverable, type FoldJob, type FoldMember, type FoldThread, type FoldWait } from "./fold.js";
-import { IDLE_RETIRE_MS, isIdle, nextFreeHandle, retireNote, successor, threadSettled, type IdleFacts } from "./retire.js";
+import { IDLE_RETIRE_MS, isIdle, nextFreeHandle, retireNote, successor, threadSettled, windowText, type IdleFacts } from "./retire.js";
 import { boardLedger, type LedgerJob } from "./ledger.js";
 import { BOARD_KINDS, boardSections, boardToolSchemas, CLAUDE_SHELL_TOOLS, DOSSIER_KIND, fitWakePosts, JOB_END_KIND, memberIdentity, memberPrompt, memberTools, renderJobEnd, WAKE_BUDGET, WAKE_POSTS_FLOOR, wakeTier, type SpawnOffer, type WakeTier } from "./member.js";
 import { claudeBriefing, ENV_MEMBER_SOCKET, ENV_MEMBER_TOKEN, ENV_STRICT_TOOLS, memberBaseEnv, writeMemberPlugin } from "./drivers/claude-plugin.js";
@@ -112,6 +112,8 @@ export interface BoardDeps {
   agentWakeDelayMaxMs?: number;
   /** For tests: how long a worker is idle before the system retires it. Default IDLE_RETIRE_MS. */
   idleRetireMs?: number;
+  /** For tests: how long a member in a run is silent before its owner is told. Default HEALTH_STALL_MS. */
+  healthStallMs?: number;
 }
 
 export type Driver = "daemon" | "claude";
@@ -164,6 +166,8 @@ function guardStreak(fold: BoardFold, thread: number): number {
 export const AGENT_WAKE_DELAY_MS = 2_000;
 /** And never longer than this after the first of them, however many keep coming. */
 export const AGENT_WAKE_DELAY_MAX_MS = 8_000;
+/** A member in a run that nothing has been heard from for this long is reported to its owner, once. */
+export const HEALTH_STALL_MS = 10 * 60_000;
 /** The context kinds a new or compacted session is given again: the project's, then the board's. */
 const SESSION_KINDS: readonly string[] = [...STANDING_KINDS, ...BOARD_KINDS];
 
@@ -221,6 +225,8 @@ export function claudeSessionFresh(trace: readonly TraceEnvelope[], run: number)
 interface Working {
   run: number;
   since: number;
+  /** What started the run: a `[health]` post about it to the human goes in its thread. */
+  first: Deliverable;
   controller: AbortController;
   settled: Promise<void>;
   /** The last board seq this run has been given and has read: its settle moves the cursor here. */
@@ -367,6 +373,12 @@ export class BoardRuntime {
   readonly #loadedAt = Date.now();
   /** When each member was last heard from: an event of its own in the board's log or its trace. */
   readonly #heard = new Map<Handle, number>();
+  /**
+   * Each member reported as silent, and since when it was silent then: it is reported again only
+   * once it has been heard from since and is silent for another window. In memory, as `#heard` is:
+   * after a restart a member's silence counts from the load.
+   */
+  readonly #silentSince = new Map<Handle, number>();
   /** How many clients follow each member's trace (`trace.subscribe`). */
   readonly #followers = new Map<Handle, number>();
   /** Where the job engine writes this board's job facts: board events, numbered from the fold. */
@@ -1435,6 +1447,16 @@ export class BoardRuntime {
     return this.#deps.idleRetireMs ?? IDLE_RETIRE_MS;
   }
 
+  /** How long a member in a run is silent before its owner is told. */
+  get healthWindowMs(): number {
+    return this.#deps.healthStallMs ?? HEALTH_STALL_MS;
+  }
+
+  /** Whether a job that `handle` started or joined is still running. */
+  #runsJob(handle: Handle): boolean {
+    return [...this.fold.jobs.values()].some((j) => j.owner === handle || j.joined.includes(handle));
+  }
+
   /** Everything for `handle` after its cursor, a hold or not. */
   #unreadOf(handle: Handle): Deliverable[] {
     const out: Deliverable[] = [];
@@ -1468,7 +1490,7 @@ export class BoardRuntime {
       pending: unread(h).length > 0 || this.#delays.has(h),
       wait: this.fold.waits.has(h) || [...this.fold.waits.values()].some((w) => w.members.includes(h)),
       liveChild: members.some((c) => c.owner === h && c.retired === null),
-      job: [...this.fold.jobs.values()].some((j) => j.owner === h || j.joined.includes(h)),
+      job: this.#runsJob(h),
       // A cursor passes a post only when a run settles: a post still after a working reviewer's
       // cursor is one it has not finished answering.
       awaitsReply: members.some((x) => x.handle !== h && x.retired === null && x.permission !== "client" && unread(x.handle).some((d) => d.from === h)),
@@ -1504,6 +1526,30 @@ export class BoardRuntime {
     const idle = this.fold.activeMembers().filter((m) => isIdle(this.#idleFacts(m, now, unread), this.idleWindowMs));
     const out: Handle[] = [];
     for (const m of idle) out.push(...(await this.#retire(m.handle, SYSTEM, "idle")));
+    return out;
+  }
+
+  /**
+   * The silent-member check, at `now`: each member in a run that nothing has been heard from for the
+   * window (`HEALTH_STALL_MS`; since this daemon loaded the board at the earliest) gets one
+   * `[health]` post, which wakes only its owner. A member with a job of its own still running, one it
+   * started or joined, is not reported: it is waiting, not silent. A member is reported again only
+   * after it has been heard from and then silent for another window. Not while the daemon stops, nor
+   * on an archived board. Returns the handles reported.
+   */
+  reportSilent(now = Date.now()): Handle[] {
+    if (this.#stopping || this.fold.archived) return [];
+    const window = this.healthWindowMs;
+    const out: Handle[] = [];
+    for (const [handle, working] of [...this.#working]) {
+      const m = this.fold.members.get(handle);
+      if (m === undefined || m.retired !== null) continue;
+      const since = Math.max(this.#loadedAt, this.#heard.get(handle) ?? 0);
+      if (now - since < window || this.#silentSince.get(handle) === since || this.#runsJob(handle)) continue;
+      this.#silentSince.set(handle, since);
+      this.#health(m, working.first, `@${handle} has been working with no activity for ${windowText(window)}`);
+      out.push(handle);
+    }
     return out;
   }
 
@@ -1828,7 +1874,7 @@ export class BoardRuntime {
     const trigger: WakeReason = { kind: resumed ? "resumed" : "notified", seq: first.seq, from: first.from };
 
     const controller = new AbortController();
-    const working: Working = { run, since: Date.now(), controller, settled: Promise.resolve(), to, sent: to };
+    const working: Working = { run, since: Date.now(), first, controller, settled: Promise.resolve(), to, sent: to };
     this.#working.set(handle, working);
     try {
       this.#store.appendTrace(this.id, handle, {
@@ -2411,7 +2457,7 @@ export class BoardRuntime {
     if (result.hold === true && !this.#stopping && this.fold.members.get(handle)?.retired === null) {
       this.#holdNotice(m, run, result.error ?? "usage limit", first);
     } else if (result.reason === "error" && !this.#stopping && !this.#retired(handle)) {
-      this.#health(m, run, result.error ?? "unknown error", first);
+      this.#health(m, first, `@${handle} run ${run} failed: ${result.error ?? "unknown error"}`);
     }
     // A worker that passed with `retire` retires now that its run has settled, unless work for it
     // arrived after the pass: then the retire is dropped, and that work wakes it like any member.
@@ -2461,15 +2507,20 @@ export class BoardRuntime {
     }
   }
 
-  /** A failed run: one system post waking only the member's owner (the human for a lead). */
-  #health(m: FoldMember, run: number, error: string, first: Deliverable): void {
+  /**
+   * A `[health]` post about `m` (its run failed, or it has been silent too long): one system post
+   * that wakes only its owner, or the human when it has none or its owner is retired. For an owner
+   * that is a member it goes in #general; for the human, in #main for a lead, else in the thread of
+   * what started the run (`first`). It never wakes `m`: no member is woken again by its own alert.
+   */
+  #health(m: FoldMember, first: Deliverable, detail: string): void {
     const owner = m.owner !== null && this.fold.members.get(m.owner)?.retired === null ? m.owner : HUMAN;
     const thread = owner === HUMAN ? (m.permission === "orchestrator" ? MAIN_THREAD : first.thread) : GENERAL_THREAD;
     try {
       this.post({
         author: SYSTEM,
         thread,
-        body: `[health] @${m.handle} run ${run} failed: ${error}`,
+        body: `[health] ${detail}`,
         wake: [owner],
       });
     } catch (err) {
