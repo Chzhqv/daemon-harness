@@ -653,6 +653,30 @@ describe("the job engine", () => {
     expect(await searched(0)).toEqual({ every: 1, fresh: 0 });
   });
 
+  it("T-G3g. a job's run time is on the monotonic clock: with the wall clock moved an hour back once a command of a second has begun, its end looks for its tag among every pid, and records the whole time it ran", async () => {
+    // A limit far under the command's second: only a run time read from the moved wall clock is under it.
+    const jobs = engine({ freshPidsMs: 300 });
+    const { job } = jobs.start(spec("echo began; sleep 1", { fresh: true }));
+    await until(() => job.excerpt().text.includes("began"), "the command to begin");
+    const was = tagScans();
+    const wall = Date.now.bind(Date);
+    // The command has begun: the wall clock jumps an hour back. The only wait from here on is the
+    // engine's own, for the end.
+    const moved = vi.spyOn(Date, "now").mockImplementation(() => wall() - 60 * 60_000);
+    try {
+      await job.ended();
+    } finally {
+      moved.mockRestore();
+    }
+    const now = tagScans();
+    const end = ended(job.id);
+    // Each is told, should either fail: the search its end made, and the time it recorded.
+    expect.soft({ every: now.every - was.every, fresh: now.fresh - was.fresh }).toEqual({ every: 1, fresh: 0 });
+    expect.soft(end.ms).toBeGreaterThanOrEqual(1000);
+    // A time below zero is no valid job_ended: a later read of the board's log skips it.
+    expect.soft(BoardEventSchema.safeParse(end).success).toBe(true);
+  });
+
   it("a stopped or killed job leaves no process: a tree with a group child, a session child and one that cleared its tag", async () => {
     const jobs = engine({ graceMs: 300 });
     const out = join(root, "pids");

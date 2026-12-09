@@ -570,7 +570,12 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     source of Linux 6.12 (`alloc_pid`, `copy_process`). Outside the range whatever the count
     says: a process given a pid of its choice by a privileged program (`clone3` with `set_tid`). A job costs
     about 6 ms where a bare `sh -c` costs 3 (29 ms and 15 ms under 32 busy loops); reading every
-    process's environment at each end had made that 13 ms (68 ms).
+    process's environment at each end had made that 13 ms (68 ms). The run time that chooses the
+    search is measured on the monotonic clock (`performance.now()`), from the job's start to its
+    leader's exit, so a change of the wall clock during a long job cannot make its end trust the
+    short search; `job_ended.ms` records that time, in whole ms. The job's start (`spawnedMs`) and
+    the times of a job still running (`job_moved.after_ms`, a running result's ms) stay on the wall
+    clock.
     The record goes only when nothing remained. `job_ended` is committed, then the waiters are told.
   - **Wait** (`Job.wait`). The caller that started a job waits at most 25 s
     (`FOREGROUND_WAIT_MS`). Then, or when the caller goes away, the job moves to the background
@@ -1663,7 +1668,10 @@ the plugin is installed, and prints the version and commit it installed.
   test cannot place, so one could not tell the two apart under load. A hub with a 300 ms delay
   (1.2 s at most) still starts the run of a member woken by an agent's post within 3 s of the post
   when the wall clock jumps an hour back once the delay has opened, the member counted `due`
-  (T-G3f, `src/board/wake-delay.test.ts`).
+  (T-G3f, `src/board/wake-delay.test.ts`). An engine whose short search is for jobs under 300 ms
+  ends a command of a second, begun before the wall clock jumps an hour back, with one search of
+  every pid and none of the new pids only (`tagScans()`), and a `job_ended` whose `ms` is at least
+  that second and valid by the board's schema (T-G3g, `src/jobs/jobs.test.ts`).
 - The build's id. Its rules through `scripts/stamp-build.mjs --print`, in scratch repositories
   with the hash computed apart (`test/unit/stamp-build.test.ts`, T-FA0): clean, an edited tracked
   file, a second edit, an untracked file and its size and mtime, the same tree twice, no repository,
@@ -1826,3 +1834,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-09 | `daemon monitor`'s reconnect window (and `daemon new --follow`'s) is on the monotonic clock (`performance.now()`): a jump of the wall clock ahead no longer makes it give up at once, and one back no longer keeps it trying past the window. Its messages do not change |
 | 2026-12-09 | The Claude Code driver times its two gaps on the monotonic clock (`performance.now()`): the one between two activities it tells the board of, and the one between two looks below Claude Code on its output lines. A jump of the wall clock back used to hold the next activity back for as long as the jump, so a member that only streamed could be reported silent, and to hold a line's look back until the next look of every second. When the board last heard from a member, the silent-member check and the times of tool calls stay on the wall clock |
 | 2026-12-09 | The delay of a wake by agent posts is timed on the monotonic clock (`performance.now()`): a jump of the wall clock back by an hour while a delay was open held the member's wake for about an hour, and one ahead ended the delay at once. A wait's time limit stays on the wall clock, as the log stores it; the board's one timer is set for the earlier of the two, each measured on its own clock. With a steady wall clock the delay, its upper bound and every wake keep their timing |
+| 2026-12-09 | A job's run time is measured on the monotonic clock (`performance.now()`), from its start to its leader's exit: it chooses the search for the job's tag at its end and is `job_ended.ms`. A jump of the wall clock back during a long job used to make its end search only the pids given out since it began, the search a whole round of the pid counter can escape, and to record a time below zero, which the board's schema rejects, so a later read of the log skipped that end. The job's start and the times of a job still running stay on the wall clock |

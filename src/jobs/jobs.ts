@@ -74,6 +74,8 @@ const KNOWN_PRUNE = 64;
  * began; a longer one among every pid. The short search rests on the kernel's count of processes
  * created, which a whole round of the pid counter can escape (`givenOutSince`): in a second that
  * cannot happen, in an hour it can. And only a command that ends at once needs its end to be cheap.
+ * The run time is the monotonic clock's (`#onExit`), so a change of the wall clock cannot make a
+ * long job's end take it for one that ended at once.
  */
 export const FRESH_PIDS_MS = 1000;
 
@@ -271,6 +273,8 @@ export class Job {
   readonly start: string;
   readonly logPath: string;
   readonly spawnedMs = Date.now();
+  /** The same moment on the monotonic clock (`performance.now()`): its run time is measured from it. */
+  readonly #spawnedAt = performance.now();
   /** The limit the caller asked for, if any. */
   readonly timeoutMs: number | null;
 
@@ -482,7 +486,8 @@ export class Job {
     if (!this.#groupEmpty && !groupExists(this.pid)) this.#groupEmpty = true;
     const known = [...this.#known.values()].filter((m) => processStartTime(m.pid, this.#s.source) === m.start);
     // A job that ended at once: only among the pids given out since it began, since every process
-    // of it is one of those. One that ran for longer: among every pid.
+    // of it is one of those. One that ran for longer: among every pid. Its run time is on the
+    // monotonic clock.
     const since = this.#exited !== null && this.#exited.ms < this.#s.freshPidsMs ? this.#mark : null;
     for (const t of taggedProcesses(this.#tag, this.#s.source, undefined, since)) if (!known.some((k) => k.pid === t.pid)) known.push(t);
     if (this.#groupEmpty && known.length === 0) return null;
@@ -494,7 +499,10 @@ export class Job {
   #onExit(code: number | null, signal: NodeJS.Signals | null): void {
     // Who was stopping it is read now, the moment the leader is reaped: a command that had already
     // exited when someone stopped its tree ended by itself, and that stop was for what it left.
-    this.#exited = { code, signal, ms: Date.now() - this.spawnedMs, stopping: this.#stopping };
+    // Its run time is on the monotonic clock, in whole ms as `job_ended` stores it: a change of the
+    // wall clock while it ran neither chooses its end's search (`#leftovers`) nor makes the time
+    // it records wrong, or below zero.
+    this.#exited = { code, signal, ms: Math.round(performance.now() - this.#spawnedAt), stopping: this.#stopping };
     if (this.#limit !== null) clearTimeout(this.#limit.timer);
     clearTimeout(this.#lookTimer);
     void this.#finish();
