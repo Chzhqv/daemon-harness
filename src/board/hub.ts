@@ -2,12 +2,13 @@
  * Every board of the daemon. Boards are loaded and recovered at startup, before any client connects;
  * after recovery each board schedules, so members whose runs were cut short are woken again.
  */
-import { statSync } from "node:fs";
+import { readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
+import { z } from "zod";
 import { ConfigError, loadConfig, modelTier, resolveModel, type ClaudeDriverConfig, type ResolvedModel } from "../config.js";
 import type { StatePaths } from "../paths.js";
-import { HUMAN, MAIN_THREAD, SYSTEM, formatBoardId, type BoardId, type BoardInfo } from "../proto/board.js";
-import { AGENT_WAKE_DELAY_MAX_MS, AGENT_WAKE_DELAY_MS, BoardError, BoardRuntime, HEALTH_STALL_MS, type Driver, type MemberAccess, type MemberSocket } from "./board.js";
+import { GENERAL_THREAD, HUMAN, MAIN_THREAD, SYSTEM, formatBoardId, type BoardId, type BoardInfo } from "../proto/board.js";
+import { AGENT_WAKE_DELAY_MAX_MS, AGENT_WAKE_DELAY_MS, BoardError, BoardRuntime, HEALTH_STALL_MS, type Driver, type MemberAccess, type MemberSocket, type RestartCut } from "./board.js";
 import { IDLE_RETIRE_MS } from "./retire.js";
 import { Desktop } from "../desktop/desktop.js";
 import type { SweptJob } from "../daemon/orphans.js";
@@ -48,9 +49,84 @@ export interface BoardHubOptions {
  */
 export const IDLE_CHECK_MS = 30_000;
 
+/** How long a restart waits for the members in a run to settle before it cuts their runs. */
+export const RESTART_DRAIN_MS = 5 * 60_000;
+/** How often the drain looks whether a member is still in a run. */
+export const DRAIN_LOOK_MS = 500;
+/** The note a restart leaves the next daemon, in the state folder: what it cut. */
+export const RESTART_NOTE_FILE = "restart.json";
+
+const RestartNoteSchema = z.object({
+  /** The build of the daemon that wrote it. */
+  from: z.string(),
+  members: z.array(
+    z.object({
+      board: z.number().int().positive(),
+      handle: z.string().min(1),
+      run: z.number().int().positive().nullable(),
+      jobs: z.array(z.number().int().positive()),
+    }),
+  ),
+});
+
+/** What a restart cut: each member whose run it cut or whose jobs it stopped. */
+export interface RestartNote {
+  from: string;
+  members: RestartCut[];
+}
+
+/** Writes the restart's note for the next daemon, atomically: a temporary file, renamed. Throws when it cannot. */
+export function writeRestartNote(stateDir: string, note: RestartNote): void {
+  const file = join(stateDir, RESTART_NOTE_FILE);
+  const tmp = `${file}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(note, null, 2)}\n`, { mode: 0o600 });
+  renameSync(tmp, file);
+}
+
+/**
+ * Reads the note the last restart left, if there is one, and deletes it, so it is applied once. A note
+ * that cannot be read is logged and ignored. Null when there is none to apply.
+ */
+export function takeRestartNote(stateDir: string, log: (message: string) => void): RestartNote | null {
+  const file = join(stateDir, RESTART_NOTE_FILE);
+  let text: string;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    log(`ignoring the restart note ${file}: ${describe(err)}`);
+    text = "";
+  }
+  try {
+    rmSync(file, { force: true });
+  } catch (err) {
+    log(`could not delete the restart note ${file}: ${describe(err)}`);
+  }
+  if (text === "") return null;
+  try {
+    return RestartNoteSchema.parse(JSON.parse(text));
+  } catch (err) {
+    log(`ignoring the unreadable restart note ${file}: ${describe(err)}`);
+    return null;
+  }
+}
+
+/** The `[restart]` post that tells a member what a restart cut. */
+export function restartText(cut: RestartCut): string {
+  const one = cut.jobs.length === 1;
+  const ids = cut.jobs.map((j) => `j${j}`).join(", ");
+  if (cut.run !== null) {
+    const jobs = cut.jobs.length === 0 ? "" : `, and your ${one ? "job" : "jobs"} ${ids} ${one ? "was" : "were"} stopped`;
+    return `[restart] @${cut.handle}: the daemon restarted while your run ${cut.run} was open: the run was cut${jobs}.`;
+  }
+  return `[restart] @${cut.handle}: the daemon restarted while your ${one ? "job" : "jobs"} ${ids} ran: ${one ? "it was" : "they were"} stopped.`;
+}
+
 function describe(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 export class BoardHub {
   readonly #store: BoardStore;
@@ -70,6 +146,8 @@ export class BoardHub {
   #idleTimer: NodeJS.Timeout | undefined;
   readonly #idleChecking = new Set<BoardId>();
   readonly #boards = new Map<BoardId, BoardRuntime>();
+  /** Set by the drain before a restart: from then on no board starts a run or retires an idle worker. */
+  #draining = false;
   readonly #resolveOption: boolean;
   /** The job engine of every board: each command a member runs is one of its jobs. */
   readonly jobs: Jobs;
@@ -201,6 +279,7 @@ export class BoardHub {
       agentWakeDelayMaxMs: this.agentWakeDelay.maxMs,
       idleRetireMs: this.idleRetireMs,
       healthStallMs: this.healthStallMs,
+      draining: () => this.#draining,
     });
   }
 
@@ -330,6 +409,48 @@ export class BoardHub {
     let n = 0;
     for (const b of this.#boards.values()) n += b.working;
     return n;
+  }
+
+  /** Whether the daemon drains for a restart. */
+  get draining(): boolean {
+    return this.#draining;
+  }
+
+  /**
+   * The drain before a restart. From now on no board starts a run (what would wake a member stays in
+   * the log) or retires an idle worker; members in a run go on, and are still given what comes for
+   * them. It waits until no member of any board is in a run, at most `maxMs`: it looks every
+   * `DRAIN_LOOK_MS`, and first before any wait, so an idle hub returns at once. Returns what the
+   * restart then cuts: each member still in a run, with the run, and each with a job it started
+   * still running, with those jobs.
+   */
+  async drain(maxMs: number): Promise<RestartCut[]> {
+    this.#draining = true;
+    const deadline = Date.now() + maxMs;
+    while (Date.now() < deadline && this.working > 0) await sleep(DRAIN_LOOK_MS);
+    return [...this.#boards.values()].flatMap((b) => b.restartCuts());
+  }
+
+  /**
+   * After a restart, before `startAll`: tells each member the note names what was cut, if it is on a
+   * loaded board that is not archived and it is not retired. One system post in #general that wakes
+   * only that member, so its first run is given it with the ends of its jobs and the posts of its cut
+   * run. Returns the members told, as `b<n> @<handle>`.
+   */
+  tellRestart(note: RestartNote): string[] {
+    const told: string[] = [];
+    for (const cut of note.members) {
+      const b = this.#boards.get(cut.board);
+      const m = b?.fold.members.get(cut.handle);
+      if (b === undefined || b.fold.archived || m === undefined || m.retired !== null || (cut.run === null && cut.jobs.length === 0)) continue;
+      try {
+        b.post({ author: SYSTEM, thread: GENERAL_THREAD, body: restartText(cut), wake: [cut.handle] });
+        told.push(`${formatBoardId(cut.board)} @${cut.handle}`);
+      } catch (err) {
+        this.#logMessage(`${formatBoardId(cut.board)}: the restart post for @${cut.handle} failed: ${describe(err)}`);
+      }
+    }
+    return told;
   }
 
   get loaded(): number {

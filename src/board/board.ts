@@ -114,6 +114,19 @@ export interface BoardDeps {
   idleRetireMs?: number;
   /** For tests: how long a member in a run is silent before its owner is told. Default HEALTH_STALL_MS. */
   healthStallMs?: number;
+  /** Whether the daemon drains for a restart: then no run starts and no idle worker is retired. */
+  draining?: () => boolean;
+}
+
+/**
+ * A member that a restart cut, as the note the daemon leaves for the next one names it: the run it was
+ * in (null: none) and the jobs it started that still ran, which the restart stops.
+ */
+export interface RestartCut {
+  board: BoardId;
+  handle: Handle;
+  run: number | null;
+  jobs: number[];
 }
 
 export type Driver = "daemon" | "claude";
@@ -489,6 +502,11 @@ export class BoardRuntime {
 
   get #store(): BoardStore {
     return this.#deps.store;
+  }
+
+  /** The daemon drains for a restart: no run starts, and what would wake a member stays in the log. */
+  get #draining(): boolean {
+    return this.#deps.draining?.() === true;
   }
 
   // ------------------------------------------------------------ views
@@ -1529,11 +1547,11 @@ export class BoardRuntime {
 
   /**
    * Retires, as the system and with reason "idle", every worker that has been idle for the window
-   * with nothing holding it (`isIdle`). Not while the daemon stops, nor on an archived board.
-   * Returns the handles retired.
+   * with nothing holding it (`isIdle`). Not while the daemon stops or drains for a restart, nor on an
+   * archived board. Returns the handles retired.
    */
   async retireIdle(now = Date.now()): Promise<Handle[]> {
-    if (this.#stopping || this.fold.archived) return [];
+    if (this.#stopping || this.#draining || this.fold.archived) return [];
     const memo = new Map<Handle, Deliverable[]>();
     const unread = (h: Handle): Deliverable[] => {
       let d = memo.get(h);
@@ -1656,6 +1674,23 @@ export class BoardRuntime {
     return { interrupted, jobs };
   }
 
+  /**
+   * What a restart cuts on this board now, for the note it leaves the next daemon: each member in a
+   * run, with the run's number, and each with a job it started still running, with those jobs.
+   */
+  restartCuts(): RestartCut[] {
+    const out: RestartCut[] = [];
+    for (const m of this.fold.activeMembers()) {
+      const run = this.#working.get(m.handle)?.run ?? null;
+      const jobs = [...this.fold.jobs.values()]
+        .filter((j) => j.owner === m.handle)
+        .map((j) => j.id)
+        .sort((a, b) => a - b);
+      if (run !== null || jobs.length > 0) out.push({ board: this.id, handle: m.handle, run, jobs });
+    }
+    return out;
+  }
+
   // ------------------------------------------------------------ scheduling and runs
 
   /**
@@ -1665,13 +1700,16 @@ export class BoardRuntime {
    * A member with an armed wait is not woken by posts of the members it waits for alone: they stay
    * in the log until the wait ends. Anything else that is waiting for it (a human or system post, a
    * job's end, a post by a member it does not wait for) ends the wait and starts its run.
+   *
+   * While the daemon drains for a restart it does nothing: no run starts, and what would wake a
+   * member stays in the log for the next daemon.
    */
   schedule(): void {
     if (this.#scheduled || this.#stopping) return;
     this.#scheduled = true;
     queueMicrotask(() => {
       this.#scheduled = false;
-      if (this.#stopping || this.fold.archived || this.#removing !== null) return;
+      if (this.#stopping || this.#draining || this.fold.archived || this.#removing !== null) return;
       for (const h of [...this.#delays.keys()]) if (this.fold.members.get(h)?.retired !== null) this.#delays.delete(h);
       for (const m of this.fold.activeMembers()) {
         if (m.permission === "client" || this.#working.has(m.handle)) {
