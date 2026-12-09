@@ -878,16 +878,24 @@ const SESSION_RETIRE_SCHEMA = {
   parameters: object({ handle: { type: "string", description: "The member's handle." } }, ["handle"]),
 };
 
-const THREAD_SCHEMA = {
+/**
+ * The session's `thread`: `new`, `rename` and `archive` with the human's rights, which the daemon
+ * runs, and the three actions the session plugin answers itself by attaching again: `join`,
+ * `board_new` and `board_switch`.
+ */
+const SESSION_THREAD_SCHEMA = {
   name: THREAD_TOOL,
   description:
-    "Move this session on the board. `join`: make a thread of this board your active thread, where board_post goes when it names none. `board_new`: start a new board and move to it. `board_switch`: move to another board, onto its #main. Returns where the session is now.",
+    "Create (`new`, with `participants`), `rename` or `archive` a board thread. This session can also move on the board. `join`: make a thread of this board your active thread, where board_post goes when it names none. `board_new`: start a new board and move to it. `board_switch`: move to another board, onto its #main. Those three return where the session is now.",
   parameters: object(
     {
-      action: { type: "string", enum: ["join", "board_new", "board_switch"] },
-      thread: { type: "string", description: 'With join: the thread, e.g. "general" or "t3".' },
+      action: { type: "string", enum: ["new", "rename", "archive", "join", "board_new", "board_switch"] },
+      slug: { type: "string", description: "new: the thread's slug" },
+      participants: { type: "array", items: { type: "string" }, description: 'new: member handles, or `["all"]` for everyone' },
+      thread: threadArg('rename, archive: the thread. With join: the thread, e.g. "general" or "t3".'),
+      title: { type: "string", description: "new, rename: the title. With board_new: its title." },
+      archived: { type: "boolean", description: "archive: false unarchives (default true)" },
       board: { type: "string", description: 'With board_switch: the board, e.g. "b3".' },
-      title: { type: "string", description: "With board_new: its title." },
       cwd: { type: "string", description: "With board_new: its folder, an absolute path. Default: this session's folder." },
     },
     ["action"],
@@ -896,8 +904,9 @@ const THREAD_SCHEMA = {
 
 /**
  * The tools of the human's own Claude Code session (a client) on the board: reading, posting,
- * waiting for a member's job, starting and retiring members with the human's rights, and moving
- * between threads and boards. Its commands, files and tasks are Claude Code's own.
+ * waiting for a member's job, starting and retiring members and making, renaming and archiving
+ * threads with the human's rights, and moving between threads and boards. Its commands, files and
+ * tasks are Claude Code's own.
  */
 export function clientToolSchemas(board: BoardRuntime, handle: Handle): { name: string; description: string; parameters: Record<string, unknown> }[] {
   const offer = board.spawnOffer(handle);
@@ -908,9 +917,12 @@ export function clientToolSchemas(board: BoardRuntime, handle: Handle): { name: 
     jobWaitSchema(true),
     ...(offer !== null ? [sessionSpawnSchema(offer)] : []),
     SESSION_RETIRE_SCHEMA,
-    THREAD_SCHEMA,
+    SESSION_THREAD_SCHEMA,
   ];
 }
+
+/** The `thread` actions the session plugin answers itself, by attaching again; the daemon runs the rest. */
+export const SESSION_MOVES: readonly string[] = ["join", "board_new", "board_switch"];
 
 /** Every tool `clientToolSchemas` may offer, by name: the session's plugin answers calls of exactly these. */
 export const CLIENT_TOOL_NAMES: readonly string[] = ["board_read", "board_sql", "board_post", "job_wait", "member_spawn", "member_retire", THREAD_TOOL];
@@ -935,6 +947,7 @@ export function clientBriefing(fold: BoardFold, handle: Handle, thread: { id: nu
     "Delegating:",
     '- Start a worker with member_spawn, or a lead with `permission: "orchestrator"`. The brief lands in #general and wakes it; a worker reports back by waking you. Give it everything it needs in its brief: it sees only the posts that reach it.',
     "- One task, one worker: spawn a fresh worker instead of briefing an idle one again. Workers retire after their summary; retire any member yourself with member_retire (it takes the workers it started too). Spawning a retired handle gives `<name>-2`; the spawn's reply has the handle it got.",
+    THREAD_LEAD,
     "- A member's commands run as board jobs (`j<n>`): wait for one with job_wait. Your own commands, files and tasks are this session's, as before.",
   ].join("\n");
 }

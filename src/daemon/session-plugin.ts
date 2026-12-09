@@ -8,8 +8,8 @@
  *   it had (kept per session id, so a resumed session comes back to them), else to its folder's
  *   board. A daemon that is down is tried again at the next turn or tool call;
  * - adds the board tools the daemon gives at attach, with their schemas, and sends each call to
- *   the daemon as the session's handle; `thread` attaches again (another thread, another board, a
- *   new board);
+ *   the daemon as the session's handle; `thread`'s join, board_switch and board_new attach again
+ *   (another thread, another board, a new board), its new, rename and archive go to the daemon;
  * - long-polls the board and gives the session, through `$.prompt.submit`, each post that wakes it
  *   and each job end owed to it, once;
  * - removes Claude Code's own subagent, messaging, timer, goal and worktree tools, denies every
@@ -24,7 +24,7 @@
  */
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { CLIENT_TOOL_NAMES } from "../board/member.js";
+import { CLIENT_TOOL_NAMES, SESSION_MOVES } from "../board/member.js";
 import { BLOCKED_COMMANDS, ENV_MEMBER_TOKEN, REMOVED_TOOLS, STRIPPED_PROMPT_SECTIONS } from "../board/drivers/claude-plugin.js";
 import { SESSION_POLL_WAIT_MS } from "./member-api.js";
 
@@ -62,6 +62,8 @@ const BLOCKED_COMMANDS: string[] = __DAEMON_BLOCKED_COMMANDS__;
 const STRIPPED_PROMPT_SECTIONS = /__DAEMON_STRIPPED_SECTIONS__/i;
 /** The board tools this module answers; their schemas come from the daemon at attach. */
 const BOARD_TOOL_NAMES = new RegExp('^(' + (__DAEMON_BOARD_TOOL_NAMES__ as string[]).join('|') + ')$');
+/** The thread actions this module answers itself, by attaching again; the daemon runs the others. */
+const SESSION_MOVES: string[] = __DAEMON_SESSION_MOVES__;
 /** How long one poll asks the daemon to wait for something new, in ms. */
 const POLL_WAIT_MS: number = __DAEMON_POLL_WAIT_MS__;
 /** How long a request to the daemon may take: the longest the daemon holds one, and 10 s more. */
@@ -293,9 +295,11 @@ function text(v: unknown): string | undefined {
   return (typeof v === 'string' || typeof v === 'number') && String(v).trim() !== '' ? String(v).trim() : undefined;
 }
 
-/** The thread tool: the session's own attach, to another thread, another board or a new board. */
-async function threadTool($: EngineInterface, raw: Record<string, unknown>): Promise<{ result: string } | { deny: string }> {
-  const action = String(raw.action ?? '');
+/**
+ * The thread tool's moves (SESSION_MOVES), the session's own attach: to another thread, another
+ * board or a new board. Its other actions (new, rename, archive) are the daemon's.
+ */
+async function threadTool($: EngineInterface, action: string, raw: Record<string, unknown>): Promise<{ result: string } | { deny: string }> {
   let b: Binding;
   if (action === 'join') {
     const thread = text(raw.thread);
@@ -306,10 +310,8 @@ async function threadTool($: EngineInterface, raw: Record<string, unknown>): Pro
     const board = text(raw.board);
     if (board === undefined) return { deny: 'thread with action "board_switch" needs board, e.g. "b3".' };
     b = await attach($, { board });
-  } else if (action === 'board_new') {
-    b = await attach($, { new_board: true, title: text(raw.title), cwd: text(raw.cwd) ?? binding?.cwd });
   } else {
-    return { deny: 'thread takes action "join", "board_switch" or "board_new".' };
+    b = await attach($, { new_board: true, title: text(raw.title), cwd: text(raw.cwd) ?? binding?.cwd });
   }
   return { result: 'You are @' + b.handle + ' on board ' + b.board + '; your active thread is #' + b.slug + ' (t' + b.thread + ').' };
 }
@@ -356,17 +358,19 @@ export const register: Register = (on) => {
     return listed.value === undefined ? listed : { value: listed.value.filter((t) => !removed(t.name)) };
   });
 
-  // The board tools, to the daemon as the session's handle; thread attaches again.
+  // The board tools, to the daemon as the session's handle; thread's moves attach again.
   on('tool.call', { tool: BOARD_TOOL_NAMES }, async ($, e, next) => {
     if (await isMember($)) return next(e);
     try {
       const raw = e as unknown as Record<string, unknown>;
       const name = String(e.tool);
       const b = binding ?? (await attach($));
-      if (name === 'thread') return await threadTool($, raw);
+      const action = String(raw.action ?? '');
+      if (name === 'thread' && SESSION_MOVES.includes(action)) return await threadTool($, action, raw);
       const spec = tools.find((t) => t.name === name);
       if (!spec) return { deny: name + ' is not one of your board tools on ' + b.board + '.' };
-      const args = pick(raw, declared(spec));
+      // board and cwd are thread's moves' own.
+      const args = pick(raw, declared(spec).filter((k) => name !== 'thread' || (k !== 'board' && k !== 'cwd')));
       if (name === 'board_post' && args.thread === undefined) args.thread = 't' + b.thread;
       const res = await daemon<{ text?: string; is_error?: boolean }>(
         $,
@@ -441,6 +445,7 @@ export function sessionPluginFiles(p: SessionPluginPaths): [path: string, conten
     .replace("__DAEMON_BLOCKED_COMMANDS__", () => JSON.stringify(BLOCKED_COMMANDS))
     .replace("__DAEMON_STRIPPED_SECTIONS__", () => STRIPPED_PROMPT_SECTIONS)
     .replace("__DAEMON_BOARD_TOOL_NAMES__", () => JSON.stringify(CLIENT_TOOL_NAMES))
+    .replace("__DAEMON_SESSION_MOVES__", () => JSON.stringify(SESSION_MOVES))
     .replace("__DAEMON_MEMBER_TOKEN_VAR__", () => JSON.stringify(ENV_MEMBER_TOKEN))
     .replace("__DAEMON_POLL_WAIT_MS__", () => String(p.pollWaitMs ?? SESSION_POLL_WAIT_MS));
   const plugin = `plugins/${SESSION_PLUGIN}`;

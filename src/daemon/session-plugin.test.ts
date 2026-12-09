@@ -5,6 +5,9 @@
  * `clock.after` timers itself. B: the long poll gives each post that wakes the session and each job
  * end owed to it once. C: what is off in the session, and that in a member's own Claude Code the
  * module does nothing.
+ *
+ * Part 9d, J: the session's `thread` sends new, rename and archive to the daemon, which runs them
+ * with the human's rights; a thread the session makes lists it; its moves stay the module's own.
  */
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { request } from "node:http";
@@ -78,7 +81,7 @@ afterEach(async () => {
 
 type Hook = { event: string; matcher: Record<string, unknown> | undefined; fn: Function; onCatch?: Function };
 type Timer = { ms: number; fn: () => void; done: boolean };
-type Fetched = { path: string; started: number; ended: number };
+type Fetched = { path: string; body: string | undefined; started: number; ended: number };
 
 /** The module as the engine would load it, with a fake `on` and `$` that record what it does. */
 class Session {
@@ -116,7 +119,7 @@ class Session {
 
   #fetch(url: string, init: { socketPath: string; method: string; headers: Record<string, string>; body?: string; timeoutMs?: number }): Promise<{ status: number; ok: boolean; headers: Record<string, string>; text: string }> {
     const u = new URL(url);
-    const rec: Fetched = { path: u.pathname + u.search, started: Date.now(), ended: 0 };
+    const rec: Fetched = { path: u.pathname + u.search, body: init.body, started: Date.now(), ended: 0 };
     this.fetched.push(rec);
     this.#open += 1;
     this.maxOpen = Math.max(this.maxOpen, this.#open);
@@ -316,6 +319,48 @@ describe("B: the session's long poll, in the plugin", () => {
     expect(posted.result).toMatch(/^posted #\d+ in #main \(t1\)/);
     const last = s.fetched.slice(-2).map((f) => f.path);
     expect(last).toEqual([`/v1/boards/b1/tools/board_post?handle=claude`, `/v1/boards/b1/tools/board_post?handle=claude`]);
+  });
+});
+
+describe("J. the session's thread: new, rename and archive are the daemon's, with the human's rights", () => {
+  it("makes a thread that lists the session, renames and archives one it did not make, reads a refusal as a deny, and still moves", async () => {
+    const s = await load();
+    await start(s);
+    const b = hub.get(1);
+    b.addMember({ handle: "lead", permission: "orchestrator", model: "fake/fake-model" });
+    b.addMember({ handle: "w1", permission: "worker", owner: "lead", model: "fake/fake-model" });
+    const offered = (await s.raise("tool.list", {}, () => ({ value: [] }))).value.find((t: { name: string }) => t.name === "thread");
+    expect(offered.inputSchema.properties.action.enum).toEqual(["new", "rename", "archive", "join", "board_new", "board_switch"]);
+
+    // Sent to the daemon's board tool route with the declared arguments that are set, less the moves' board and cwd.
+    const made = await tool(s, "thread", { action: "new", slug: "side", participants: ["w1"], title: "Side work", archived: null, board: "b9", cwd: "/elsewhere" });
+    expect(made).toEqual({ result: "created #side (t3) — Side work · @claude @w1" });
+    const sent = s.fetched.at(-1)!;
+    expect(sent.path).toBe("/v1/boards/b1/tools/thread?handle=claude");
+    expect(JSON.parse(sent.body!)).toEqual({ action: "new", slug: "side", participants: ["w1"], title: "Side work" });
+    // The session is in the thread it made: listed first, as any creator but the human.
+    expect(b.threads().find((t) => t.slug === "side")).toMatchObject({ id: 3, created_by: "claude", participants: ["claude", "w1"], archived: false });
+
+    // The human's rights: an all thread, and a change to a thread someone else made.
+    expect(await tool(s, "thread", { action: "new", slug: "room", participants: ["all"] })).toEqual({ result: "created #room (t4) · everyone" });
+    store.appendBoard(b.id, [{ type: "thread_created", thread: 5, slug: "leads", title: null, created_by: "lead", participants: ["lead", "w1"] }]);
+    expect(await tool(s, "thread", { action: "rename", thread: "leads", title: "The lead's" })).toEqual({ result: "renamed #leads (t5) — The lead's · @lead @w1" });
+    expect(await tool(s, "thread", { action: "archive", thread: "t5" })).toEqual({ result: "archived #leads (t5) — The lead's · @lead @w1" });
+    expect(await tool(s, "thread", { action: "archive", thread: "t5", archived: false })).toEqual({ result: "reopened #leads (t5) — The lead's · @lead @w1" });
+
+    // The daemon's refusals, read as the error results a hook gives.
+    expect(await tool(s, "thread", { action: "new", slug: "x" })).toEqual({ deny: 'EINVALID: thread action="new" requires `participants` (handles, or ["all"]).' });
+    expect(await tool(s, "thread", { action: "archive", thread: "main" })).toEqual({ deny: "EINVALID: cannot archive the built-in thread t1" });
+    expect(await tool(s, "thread", { action: "new", slug: "side", participants: [] })).toEqual({ deny: "EINVALID: thread `side` already exists on board b1" });
+    expect(await tool(s, "thread", { action: "delete", thread: "side" })).toEqual({ deny: "EINVALID: unknown thread action `delete`; expected new, rename, or archive" });
+
+    // The moves are the module's own: join attaches again, to the thread it made.
+    const before = s.fetched.length;
+    const joined = await tool(s, "thread", { action: "join", thread: "side" });
+    expect(joined).toEqual({ result: "You are @claude on board b1; your active thread is #side (t3)." });
+    expect(s.fetched.slice(before).map((f) => f.path)).toEqual(["/v1/session/attach"]);
+    await tool(s, "board_post", { body: "in my thread", wake: [] });
+    expect(b.fold.posts.at(-1)).toMatchObject({ author: "claude", thread: 3, body: "in my thread" });
   });
 });
 

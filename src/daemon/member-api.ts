@@ -30,7 +30,9 @@
  *                              ends of jobs owed to it with the text a member is given, and the
  *                              seq to ask from next
  * - `POST /v1/boards/<id>/tools/<name>?handle=<client>`  a board tool of the session's, as that
- *                              client of that board; the body and the reply as for a member
+ *                              client of that board; the body and the reply as for a member.
+ *                              `thread` comes here for new, rename and archive; the plugin
+ *                              answers its join, board_new and board_switch by attaching
  *
  * A request that cannot be served is answered `{message}` with 400 (not JSON), 401 (no token, or
  * one whose run has ended), 403 (a board tool this member is not offered, a handle that is no
@@ -44,7 +46,7 @@
 import { chmodSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { BoardError, type BoardRuntime } from "../board/board.js";
-import { boardTool, boardToolSchemas, clientToolSchemas, HOOKED_TOOLS, THREAD_TOOL } from "../board/member.js";
+import { boardTool, boardToolSchemas, clientToolSchemas, HOOKED_TOOLS } from "../board/member.js";
 import { formatBoardId, parseBoardId, type BoardId } from "../proto/board.js";
 import { MAX_FRAME } from "../rpc/framing.js";
 import { AttachRequestSchema, type AttachReply, type AttachRequest } from "./session.js";
@@ -232,10 +234,9 @@ export async function openMemberApi(o: MemberApiOptions): Promise<MemberApi> {
     if (at === null) return;
     const { board, handle } = at;
     const name = tool![2]!;
-    // `thread` is the plugin's own: it attaches the session again.
-    const offered = clientToolSchemas(board, handle)
-      .map((t) => t.name)
-      .filter((n) => n !== THREAD_TOOL);
+    // `thread`'s join, board_new and board_switch are the plugin's own (it attaches the session
+    // again); its new, rename and archive come here, as any other board tool of the session's.
+    const offered = clientToolSchemas(board, handle).map((t) => t.name);
     if (!offered.includes(name)) return send(res, 403, { message: `${name} is not one of the session's board tools (${offered.join(", ")})` });
 
     const args = await readArgs(req);

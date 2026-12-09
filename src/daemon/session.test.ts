@@ -159,7 +159,7 @@ describe("A: a session attaches to a board as a client", () => {
     expect(Object.keys(post.parameters.properties)).toContain("pin");
     const spawn = r.body.tools.find((t: any) => t.name === "member_spawn");
     expect(spawn.parameters.properties.permission).toEqual({ type: "string", enum: ["worker", "orchestrator"], description: expect.any(String) });
-    expect(r.body.tools.find((t: any) => t.name === "thread").parameters.properties.action.enum).toEqual(["join", "board_new", "board_switch"]);
+    expect(r.body.tools.find((t: any) => t.name === "thread").parameters.properties.action.enum).toEqual(["new", "rename", "archive", "join", "board_new", "board_switch"]);
     expect(r.body.tools.find((t: any) => t.name === "job_wait").description).not.toMatch(/sent to you as a message/);
     const briefing: string = r.body.briefing;
     expect(briefing).toMatch(new RegExp(`^You are @claude, the human's own Claude Code session on board b${r.body.board}, .* Its folder is ${work}\\. Your active thread is #main \\(t1\\)\\.`));
@@ -316,7 +316,7 @@ describe("D: what the session's routes refuse", () => {
 
   it("refuses a tool the session is not offered before it reads the body", async () => {
     const r = await attach({ cwd: work });
-    for (const name of ["board_pass", "job_stop", "skill", "desktop_screenshot", "thread"]) {
+    for (const name of ["board_pass", "job_stop", "skill", "desktop_screenshot"]) {
       const refused = await clientTool(r.body.board, "claude", name, {});
       expect(refused.status, name).toBe(403);
       expect(refused.body.message).toMatch(new RegExp(`^${name} is not one of the session's board tools`));
