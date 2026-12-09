@@ -267,7 +267,21 @@ export interface PostParams {
   wake?: readonly string[];
   kind?: PostKind;
   replyTo?: BoardSeq | null;
+  /** Pin it into the board's dossier: the lead, the human or a client only. */
+  pinned?: boolean;
+  /** An earlier post this one replaces (`BoardRuntime.post` says whose posts each may replace). */
+  supersedes?: BoardSeq | null;
 }
+
+/**
+ * Why a post is the human's to supersede or unpin, as a refusal says it: the human wrote it or
+ * pinned it (rule B). `ask` is whom the refused member asks.
+ */
+function humanOnly(seq: BoardSeq, why: "wrote" | "pinned", ask: string): string {
+  return `the human ${why} #${seq}, so only the human supersedes or unpins it: ${ask}`;
+}
+/** Whom a lead asks when rule B refuses it. */
+const ASK_HUMAN = 'ask the human (a post in #main that wakes ["human"])';
 
 export interface PostReply {
   seq: BoardSeq;
@@ -1082,6 +1096,12 @@ export class BoardRuntime {
     if (params.replyTo !== undefined && params.replyTo !== null && !this.fold.posts.some((p) => p.seq === params.replyTo)) {
       throw new BoardError("EINVALID", `reply_to #${params.replyTo} is not a post on this board`);
     }
+    const pinned = params.pinned === true;
+    if (pinned && !(author === HUMAN || authorMember?.permission === "orchestrator" || authorMember?.permission === "client")) {
+      throw new BoardError("EPERM", "only the lead or the human pins a post; ask your lead to pin it");
+    }
+    const supersedes = params.supersedes ?? null;
+    if (supersedes !== null) this.#checkSupersede(author, authorMember, supersedes);
 
     const added = wake.filter((h) => h !== ALL && h !== HUMAN && !this.fold.participates(thread.id, h));
     // A post into an archived thread opens it again first. A post of the human's (or a client's)
@@ -1100,11 +1120,61 @@ export class BoardRuntime {
         refs: parseMentions(body),
         reply_to: params.replyTo ?? null,
         origin: author === SYSTEM ? "system" : "explicit",
+        ...(pinned ? { pinned: true } : {}),
+        ...(supersedes !== null ? { supersedes } : {}),
       },
     ]).at(-1)!;
     if (recheck) this.#archiveIfSettled(thread.id);
     if (authorMember?.permission === "worker" && wake.length > 0) this.#wakeGuard(thread.id, author);
     return { seq: env.seq, thread: thread.id, woke: wake, added };
+  }
+
+  /**
+   * Refuses a supersede of post `old` by `author` that the rules do not allow. The post must be
+   * there and not superseded yet. The human (or a client) supersedes any post. A worker supersedes
+   * only its own posts, and not one the human pinned. The lead supersedes any other post: not one
+   * the human wrote or pinned (rule B).
+   */
+  #checkSupersede(author: Handle, member: FoldMember | null, old: BoardSeq): void {
+    const target = this.fold.postAt(old);
+    if (target === undefined) throw new BoardError("EINVALID", `there is no post #${old} on ${formatBoardId(this.id)} to supersede`);
+    if (target.superseded_by !== null) {
+      throw new BoardError("EINVALID", `#${old} was already superseded by #${target.superseded_by}, and a superseded post is not superseded again: supersede #${target.superseded_by} instead`);
+    }
+    if (this.fold.isHumanLike(author)) return;
+    if (member?.permission === "worker") {
+      if (target.author !== author) throw new BoardError("EPERM", `a worker supersedes only its own posts, and #${old} is @${target.author}'s`);
+      if (this.fold.humanPins.has(old)) throw new BoardError("EPERM", humanOnly(old, "pinned", "tell your lead what changed"));
+      return;
+    }
+    this.#ruleB(target);
+  }
+
+  /** Rule B: what the human (or a client) wrote or pinned, only the human supersedes or unpins; a lead is told to ask the human. */
+  #ruleB(target: PostView): void {
+    if (this.fold.isHumanLike(target.author)) throw new BoardError("EPERM", humanOnly(target.seq, "wrote", ASK_HUMAN));
+    if (this.fold.humanPins.has(target.seq)) throw new BoardError("EPERM", humanOnly(target.seq, "pinned", ASK_HUMAN));
+  }
+
+  /**
+   * Pins post `target` into the board's dossier, or unpins it, as `by`: the lead, the human or a
+   * client. A pin by the human or a client makes the pin theirs. The lead pins any post, the
+   * human's included, and unpins any but one the human wrote or pinned (rule B). A superseded post
+   * is neither pinned nor unpinned.
+   */
+  pin(by: Handle, target: BoardSeq, pinned: boolean): { seq: BoardSeq; target: BoardSeq; pinned: boolean } {
+    this.#notArchived();
+    const member = by === HUMAN ? null : this.#activeMember(by);
+    if (member !== null && member.permission === "worker") throw new BoardError("EPERM", "only the lead or the human pins or unpins a post; ask your lead");
+    const post = this.fold.postAt(target);
+    if (post === undefined) throw new BoardError("EINVALID", `there is no post #${target} on ${formatBoardId(this.id)}`);
+    if (post.superseded_by !== null) {
+      const instead = pinned ? `: pin #${post.superseded_by} instead` : "";
+      throw new BoardError("EINVALID", `#${target} was superseded by #${post.superseded_by}, and a superseded post is neither pinned nor unpinned${instead}`);
+    }
+    if (!pinned && !this.fold.isHumanLike(by)) this.#ruleB(post);
+    const env = this.#commit([{ type: "pin_changed", target, pinned, by }]).at(-1)!;
+    return { seq: env.seq, target, pinned };
   }
 
   /**
