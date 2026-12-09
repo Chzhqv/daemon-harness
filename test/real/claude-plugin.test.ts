@@ -125,7 +125,12 @@ describe.runIf(enabled && process.platform === "linux")("real Claude Code: the m
     // The board tool was called as a plain tool of the session, through the plugin.
     expect(toolNames(b, "w1")).toContain("board_post");
     // The plugin holds this member's tools, and nothing of the run is left in the state folder but it.
-    expect(readdirSync(join(paths.stateDir, "plugins"))).toEqual(["b1-w1"]);
+    // A worker that passed with retire after its post (its briefing asks it to) retires as its run
+    // settles, and its plugin folder goes with it.
+    const armed = store.traceEnvelopes(b.id, "w1").some((t) => t.event.type === "retire_armed");
+    const plugins = (): string[] => readdirSync(join(paths.stateDir, "plugins"));
+    if (armed) await until(() => b.members().find((m) => m.handle === "w1")?.status.state === "retired" && plugins().length === 0, "the worker's own retire");
+    expect(plugins()).toEqual(armed ? [] : ["b1-w1"]);
     const ledger = b.ledger();
     expect(ledger.total.cost_usd_micros).toBeGreaterThan(0);
     expect(ledger.total.cache_read + ledger.total.cache_write).toBeGreaterThan(5000);
