@@ -30,11 +30,14 @@ function postHead(p: PostView, fold: BoardFold): string {
   return `#${slug} · post ${p.seq} · @${p.author}${kind}`;
 }
 
-/** One post as a member reads it. */
+/** One post as a member reads it: its head says whether it is pinned, what it supersedes and what superseded it. */
 export function renderPost(p: PostView, fold: BoardFold): string {
+  const pinned = p.pinned ? " · pinned" : "";
+  const replaces = p.supersedes !== null ? ` · supersedes #${p.supersedes}` : "";
+  const replaced = p.superseded_by !== null ? ` · superseded by #${p.superseded_by}` : "";
   const wake = p.wake.length > 0 ? ` -> wakes ${p.wake.map((h) => `@${h}`).join(" ")}` : "";
   const reply = p.reply_to !== null ? ` (reply to #${p.reply_to})` : "";
-  return `${postHead(p, fold)}${reply}${wake}\n${p.body}`;
+  return `${postHead(p, fold)}${pinned}${replaces}${replaced}${reply}${wake}\n${p.body}`;
 }
 
 /** The most bytes one wake gives a member: its posts and everything else it is told at the start of a run. */
@@ -175,6 +178,10 @@ export interface ReadRequest {
   since?: number;
   /** Only posts that wake the reader. */
   onlyWakingMe?: boolean;
+  /** Only the posts pinned now: the board's dossier. */
+  pinnedOnly?: boolean;
+  /** Also the posts a later post superseded; left out otherwise, unless named in `seqs`. */
+  includeSuperseded?: boolean;
   /** Skip this many of the matching posts: where a read that stopped early goes on. */
   offset?: number;
   /** The bound on the text, held between `READ_MIN` and `READ_MAX`; `READ_MAX` by default. */
@@ -253,7 +260,9 @@ export function readBoard(fold: BoardFold, me: Handle, req: ReadRequest, members
       (req.thread === undefined || p.thread === req.thread) &&
       (wanted.size === 0 || wanted.has(p.seq)) &&
       (req.since === undefined || p.seq > req.since) &&
-      (req.onlyWakingMe !== true || postWakes(fold, me, p)),
+      (req.onlyWakingMe !== true || postWakes(fold, me, p)) &&
+      (req.pinnedOnly !== true || p.pinned) &&
+      (req.includeSuperseded === true || p.superseded_by === null || wanted.has(p.seq)),
   );
   const total = matching.length;
   const offset = req.offset ?? 0;
@@ -447,20 +456,30 @@ const object = (properties: Record<string, unknown>, required: string[]): Record
   additionalProperties: false,
 });
 
-const POST_SCHEMA = {
-  name: "board_post",
-  description:
-    "Post to a board thread. `wake` lists who this post wakes ([] wakes nobody); @name in the body does not wake. Returns the post's seq and who was woken.",
-  parameters: object(
-    {
-      thread: { type: "string", description: 'Thread slug or id, e.g. "main", "general" or "t3".' },
-      body: { type: "string", description: "The post, in markdown." },
-      wake: { type: "array", items: { type: "string" }, description: 'Handles to wake, e.g. ["lead"], or ["all"].' },
-      kind: { type: "string", enum: ["chat", "finding", "decision", "artifact"], description: "Default chat." },
-    },
-    ["thread", "body", "wake"],
-  ),
-};
+/** `board_post` for one member: every member has `supersedes`; only a lead (or a client) has `pin`. */
+function postSchema(pins: boolean): { name: string; description: string; parameters: Record<string, unknown> } {
+  return {
+    name: "board_post",
+    description:
+      "Post to a board thread. `wake` lists who this post wakes ([] wakes nobody); @name in the body does not wake. Returns the post's seq and who was woken.",
+    parameters: object(
+      {
+        thread: { type: "string", description: 'Thread slug or id, e.g. "main", "general" or "t3".' },
+        body: { type: "string", description: "The post, in markdown." },
+        wake: { type: "array", items: { type: "string" }, description: 'Handles to wake, e.g. ["lead"], or ["all"].' },
+        kind: { type: "string", enum: ["chat", "finding", "decision", "artifact"], description: "Default chat." },
+        supersedes: {
+          type: "integer",
+          description: pins
+            ? "The seq of an earlier post that this one replaces (not one the human wrote or pinned): it is marked superseded and leaves the dossier."
+            : "The seq of an earlier post of yours that this one replaces: it is marked superseded and leaves the dossier.",
+        },
+        ...(pins ? { pin: { type: "boolean", description: "Pin this post into the board's dossier, which every member is given." } } : {}),
+      },
+      ["thread", "body", "wake"],
+    ),
+  };
+}
 
 const READ_SCHEMA = {
   name: "board_read",
@@ -472,6 +491,8 @@ const READ_SCHEMA = {
       seqs: { type: "array", items: { type: "integer" }, description: "Only these posts, by seq." },
       since: { type: "integer", description: "Only posts after this seq." },
       only_waking_me: { type: "boolean", description: "Only posts that wake you." },
+      pinned_only: { type: "boolean", description: "Only the posts pinned now: the board's dossier." },
+      include_superseded: { type: "boolean", description: "Also the posts a later post superseded, left out otherwise unless named in `seqs`." },
       offset: { type: "integer", description: "Skip this many of the posts the other arguments match: to go on from a mark, its offset with the same other arguments." },
       max_bytes: { type: "integer", description: "A smaller bound than the 8 KiB default, at least 512." },
     },
@@ -661,6 +682,9 @@ const PostArgs = z.object({
   body: z.string(),
   wake: z.array(z.string()),
   kind: z.enum(["chat", "finding", "decision", "artifact"]).optional(),
+  supersedes: z.number().int().positive().optional(),
+  // Checked by the board too: a worker's pin is refused there, whatever its schema offered.
+  pin: z.boolean().optional(),
 });
 const Count = z.number().int().nonnegative();
 const ReadArgs = z.object({
@@ -668,6 +692,8 @@ const ReadArgs = z.object({
   seqs: z.array(Count).optional(),
   since: Count.optional(),
   only_waking_me: z.boolean().optional(),
+  pinned_only: z.boolean().optional(),
+  include_superseded: z.boolean().optional(),
   offset: Count.optional(),
   max_bytes: Count.optional(),
 });
@@ -716,10 +742,20 @@ export async function boardTool(
   switch (name) {
     case "board_post": {
       const a = parse(PostArgs, args);
-      const r = board.post({ author: handle, thread: a.thread, body: a.body, wake: a.wake, ...(a.kind ? { kind: a.kind } : {}) });
+      const r = board.post({
+        author: handle,
+        thread: a.thread,
+        body: a.body,
+        wake: a.wake,
+        ...(a.kind ? { kind: a.kind } : {}),
+        ...(a.pin === true ? { pinned: true } : {}),
+        ...(a.supersedes !== undefined ? { supersedes: a.supersedes } : {}),
+      });
       const woke = r.woke.length > 0 ? r.woke.map((h) => `@${h}`).join(" ") : "nobody";
       const added = r.added.length > 0 ? `; added to the thread: ${r.added.map((h) => `@${h}`).join(" ")}` : "";
-      return { text: `posted #${r.seq} in #${board.resolveThread(r.thread).slug} (t${r.thread}); woke ${woke}${added}`, isError: false };
+      const pinned = a.pin === true ? ", pinned" : "";
+      const replaces = a.supersedes !== undefined ? `; #${a.supersedes} is superseded` : "";
+      return { text: `posted #${r.seq} in #${board.resolveThread(r.thread).slug} (t${r.thread})${pinned}${replaces}; woke ${woke}${added}`, isError: false };
     }
     case "board_read": {
       const a = parse(ReadArgs, args);
@@ -732,6 +768,8 @@ export async function boardTool(
         ...(a.seqs !== undefined ? { seqs: a.seqs } : {}),
         ...(a.since !== undefined ? { since: a.since } : {}),
         ...(a.only_waking_me !== undefined ? { onlyWakingMe: a.only_waking_me } : {}),
+        ...(a.pinned_only !== undefined ? { pinnedOnly: a.pinned_only } : {}),
+        ...(a.include_superseded !== undefined ? { includeSuperseded: a.include_superseded } : {}),
         ...(a.offset !== undefined ? { offset: a.offset } : {}),
         ...(a.max_bytes !== undefined ? { maxBytes: a.max_bytes } : {}),
       };
@@ -824,7 +862,7 @@ export function boardToolSchemas(board: BoardRuntime, handle: Handle): { name: s
   // A Claude Code member stops a job with its own TaskStop, which a hook answers; it has no second stop tool.
   const claude = board.fold.members.get(handle)?.driver === "claude";
   return [
-    POST_SCHEMA,
+    postSchema(board.fold.members.get(handle)?.permission !== "worker"),
     READ_SCHEMA,
     passSchema(board.fold.members.get(handle)?.permission === "worker"),
     SQL_SCHEMA,

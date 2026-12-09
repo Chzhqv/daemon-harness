@@ -134,6 +134,6 @@ describe("A. the pair recipe in a lead's briefing", () => {
     expect(props("board_pass")["await"]?.properties).toHaveProperty("members");
     // The Claude Code lead is shown those same tools in its briefing.
     const claude = prompts(b, "lead").claude;
-    for (const t of ["member_spawn {", "member_retire {handle}", "board_pass {await?}", "board_post {thread, body, wake, kind?}"]) expect(claude, t).toContain(`- ${t}`);
+    for (const t of ["member_spawn {", "member_retire {handle}", "board_pass {await?}", "board_post {thread, body, wake, kind?, supersedes?, pin?}"]) expect(claude, t).toContain(`- ${t}`);
   });
 });
