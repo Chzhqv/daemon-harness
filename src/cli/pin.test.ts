@@ -19,7 +19,7 @@ import { code } from "../proto/rpc.js";
 import { serveConnection } from "../rpc/server.js";
 import { listenUnix, type UnixServer } from "../rpc/unix.js";
 import { connectDaemon } from "./connect.js";
-import { main } from "./main.js";
+import { main } from "./cli.js";
 
 let home: string;
 let paths: StatePaths;

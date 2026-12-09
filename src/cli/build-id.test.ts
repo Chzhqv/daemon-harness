@@ -5,12 +5,14 @@
  * node_modules a link to the repository's; it lies outside the repository, is a git repository of its
  * own and runs its own `npm run build`. Its CLI starts its daemon (`daemon daemon run`, in a session of
  * its own) in a scratch home from `createEnv`, outside the copy, and every command is the copy's CLI.
- * No upgrade here passes --always.
+ * No upgrade here passes --always. Part 9g's T-G6 starts the copy's daemon with a module load hook of
+ * its own (Node's `--import`), which rewrites the copy's `dist/build.json` while the daemon loads.
  */
-import { execFile } from "node:child_process";
-import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFile, spawn } from "node:child_process";
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { VERSION } from "../version.js";
 import { createEnv, isProcessAlive, REPO_ROOT, waitFor, type Child, type RunResult, type TestEnv } from "../../test/helpers/harness.js";
@@ -139,6 +141,14 @@ const escaped = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\
 
 /** A copy committed and built, with its daemon started; the daemon runs the copy's first commit. */
 async function started(): Promise<{ e: TestEnv; copy: string; daemon: Child; rev: string }> {
+  const { e, copy, rev } = await built();
+  const daemon = await e.startDaemon(60_000);
+  daemons.add(daemon.pid);
+  return { e, copy, daemon, rev };
+}
+
+/** A copy committed and built, and a scratch home whose commands run the copy's CLI; no daemon yet. */
+async function built(): Promise<{ e: TestEnv; copy: string; rev: string }> {
   scratch = mkdtempSync(join(tmpdir(), "daemon-build-id-"));
   mkdirSync(join(scratch, "home"));
   const copy = join(scratch, "pkg");
@@ -149,12 +159,10 @@ async function started(): Promise<{ e: TestEnv; copy: string; daemon: Child; rev
   await git(copy, "add", "-A");
   await git(copy, "commit", "-q", "-m", "base");
   const rev = await git(copy, "rev-parse", "--short=7", "HEAD");
-  const built = await build(copy);
-  expect(built.code, `${built.out}${built.err}`).toBe(0);
+  const done = await build(copy);
+  expect(done.code, `${done.out}${done.err}`).toBe(0);
   const e = (env = await createEnv({ cli: join(copy, "dist", "cli", "main.js") }));
-  const daemon = await e.startDaemon(60_000);
-  daemons.add(daemon.pid);
-  return { e, copy, daemon, rev };
+  return { e, copy, rev };
 }
 
 describe("the build id comes from the build", () => {
@@ -240,5 +248,67 @@ describe("the build id comes from the build", () => {
     const before = await status(e);
     writeFileSync(join(copy, "dist", "build.json"), `${JSON.stringify({ build: "9.9.9+fffffff" })}\n`);
     expect(await status(e)).toMatchObject({ pid: daemon.pid, started_ms: before.started_ms, build: before.build });
+  });
+
+  it("T-G6. the daemon reads the id before it loads the code: dist/build.json rewritten as the daemon loads dist/daemon/main.js, as a build that finishes while it starts would, leaves it the id from before, older than its code; upgrade without --always then acts, and the daemon runs the rewritten id", { timeout: TEST_MS }, async () => {
+    const { e, copy, rev } = await built();
+    const first = `${VERSION}+${rev}`;
+    const rewritten = "9.9.9+fffffff";
+    const stamp = join(copy, "dist", "build.json");
+    expect(JSON.parse(readFileSync(stamp, "utf8"))).toEqual({ build: first });
+    // A module load hook of the test's, outside the copy: the first time a process loads the copy's
+    // dist/daemon/main.js, it writes another valid id into dist/build.json. The exec in place loads
+    // the hook again (it is in Node's exec arguments), so a marker makes it act once.
+    const marker = join(scratch!, "build-json-rewritten");
+    const hook = join(scratch!, "rewrite-build-json.mjs");
+    const target = pathToFileURL(realpathSync(join(copy, "dist", "daemon", "main.js"))).href;
+    writeFileSync(
+      hook,
+      [
+        `import { existsSync, writeFileSync } from "node:fs";`,
+        `import { registerHooks } from "node:module";`,
+        `registerHooks({`,
+        `  load(url, context, nextLoad) {`,
+        `    if (url === ${JSON.stringify(target)} && !existsSync(${JSON.stringify(marker)})) {`,
+        `      writeFileSync(${JSON.stringify(marker)}, "");`,
+        `      writeFileSync(${JSON.stringify(stamp)}, ${JSON.stringify(`${JSON.stringify({ build: rewritten })}\n`)});`,
+        `    }`,
+        `    return nextLoad(url, context);`,
+        `  },`,
+        `});`,
+        ``,
+      ].join("\n"),
+    );
+    const daemon = spawn(process.execPath, ["--import", pathToFileURL(hook).href, join(copy, "dist", "cli", "main.js"), "daemon", "run"], {
+      cwd: e.home,
+      env: { PATH: process.env["PATH"] ?? "/usr/bin:/bin", HOME: e.home },
+      detached: true,
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    const pid = daemon.pid ?? 0;
+    daemons.add(pid);
+    let stderr = "";
+    daemon.stderr?.on("data", (d: Buffer) => (stderr += d.toString()));
+    await waitFor(async () => {
+      if (daemon.exitCode !== null) throw new Error(`the daemon exited ${daemon.exitCode}: ${stderr}`);
+      return (await e.run(["daemon", "status", "--json"])).code === 0;
+    }, 60_000, "the daemon to answer");
+    // The hook acted while the daemon started.
+    expect({ marker: existsSync(marker), stamp: JSON.parse(readFileSync(stamp, "utf8")) as unknown }).toEqual({ marker: true, stamp: { build: rewritten } });
+
+    const before = await status(e);
+    const up = await upgrade(e);
+    expect({ status: before.build, code: up.code, out: up.stdout, err: up.stderr }).toEqual({
+      status: first,
+      code: 0,
+      out: [`upgrading daemon ${first} -> ${rewritten}`, `daemon upgraded (pid ${pid}, build ${rewritten})`],
+      err: [],
+    });
+    const after = await status(e);
+    expect(after).toMatchObject({ pid, build: rewritten });
+    expect(after.started_ms).toBeGreaterThan(before.started_ms);
+    const starts = logged(e).filter((m) => m.startsWith("daemon starting"));
+    expect(starts).toEqual([`daemon starting: pid ${pid}, build ${first}`, `daemon starting: pid ${pid}, build ${rewritten}`]);
+    console.log(`T-G6 daemon.log, the two starts:\n${starts.join("\n")}`);
   });
 });

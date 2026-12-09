@@ -20,9 +20,13 @@ let cachedBuild: string | undefined;
  * from src/ and from dist/. It is `<version>+<rev>`, with `.dirty-<hash>` when the tree it built
  * differed from HEAD. A missing, unreadable or invalid file gives VERSION alone. Never throws.
  *
- * It is read once per process and kept. The daemon's first call is its start line, before it serves,
- * so the daemon names the build it started with, even when a later build rewrites the file while it
- * runs; the new image of an upgrade's exec in place reads the file again at its own start.
+ * It is read once per process and kept. The entry (`src/cli/main.ts`) reads it first, before it loads
+ * any other module of the build, in every process of the CLI and of the daemon, the new image of an
+ * upgrade's exec in place included. `npm run build` writes the id only after its compile has written
+ * `dist/`, so a process's id names the code it loaded or an older build, never a newer one: a build
+ * that finishes while a daemon starts leaves the daemon an id older than its code, and the next
+ * `daemon daemon upgrade` acts on it. A build while a process runs changes no id it gives. This
+ * module must import only `node:` modules, so that reading the id loads no other module of the build.
  */
 export function buildString(): string {
   if (cachedBuild !== undefined) return cachedBuild;

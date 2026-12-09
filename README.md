@@ -360,7 +360,10 @@ it works. The diary shows the whole story; its header counts the cost and tokens
   rebuild of uncommitted changes is a new build for `daemon daemon upgrade`, and a `git pull` with
   no build is none. `scripts/install.sh` checks only tracked files for a clean checkout, so an
   untracked file in it gives a `.dirty-…` id, which `daemon daemon status` shows and which is
-  harmless.
+  harmless. A compile run by hand (`tsc -p tsconfig.build.json`) writes `dist/` but not its id, so
+  `daemon daemon upgrade` skips it unless `--always`: build with `npm run build`. The daemon reads
+  the id before it loads its code, so a build that finishes while it starts leaves it an older id,
+  which the next upgrade replaces.
 - `daemon daemon restart` stops the daemon and starts a new one in the background, with a new pid,
   its output appended to `~/.local/state/daemon-harness/daemon.log`. It waits for nobody: while a
   member is in a run, or a thread's run is active, it is refused unless `--force`, which cuts them

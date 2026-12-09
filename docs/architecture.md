@@ -33,7 +33,8 @@ Rules everything else follows:
 
 | Folder      | File                                                               | Job                                                                                                 |
 | ----------- | ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------- |
-| `cli/`    | `main.ts`                                                        | Parses `daemon ...` commands; `daemon daemon run` *is* the daemon                             |
+| `cli/`    | `main.ts`                                                        | The entry: reads the build's id, then loads `cli.ts` (`import()`)                                    |
+|             | `cli.ts`                                                         | Parses `daemon ...` commands; `daemon daemon run` *is* the daemon                             |
 |             | `board.ts`, `commands.ts`, `monitor.ts`, `connect.ts`      | Board, thread and daemon commands (`daemon daemon restart` and `upgrade` among them); live `--follow` output    |
 |             | `jobs.ts`, `setup.ts`                                            | The human's job commands (`daemon job`); `daemon setup claude`, which installs the session plugin for the user |
 | `daemon/` | `main.ts`                                                        | Start-up: lock, socket, recovery, then serving; shutdown; an upgrade's exec in place (`execInPlace`) |
@@ -1413,12 +1414,22 @@ daemon upgrade`` when the daemon runs another build than the CLI's; `--json` is 
 - `buildString()` (`src/version.ts`) reads `<package root>/dist/build.json`, the same file from `src/`
   and from `dist/`, and takes an id of 1 to 80 characters of `[0-9A-Za-z.+-]`, since it names the
   folder under `builds/`; a missing, unreadable or invalid file gives `VERSION` alone. Each process
-  reads it once and keeps it. The daemon's first read is its start line, after the lock and before
-  it serves, so a build while it runs changes no id it gives; the new image of an exec in place reads
-  the file again at its own start. Every reader takes it from there: the CLI's `upgrade` and
-  `status`, and the daemon's start line, QuickJS pin and prune, note (`from`) and `initialize`.
+  reads it once and keeps it, and reads it before it loads the code the id names: the entry,
+  `src/cli/main.ts` (the bin, what `restart` and `upgrade` start, and what the exec in place runs
+  again), imports statically only `node:` modules and `version.js` (which imports only `node:`
+  modules), calls `buildString()`, and only then loads the command, `src/cli/cli.ts`, and through
+  it the rest of `dist/`, with a dynamic `import()`. Since the stamp writes the id after the compile
+  has written `dist/`, a process's id names the code it loaded or an older build, never a newer one:
+  a build that finishes while a daemon starts leaves that daemon an id older than its code, and the
+  next `upgrade` acts on it. A build while a process runs changes no id it gives; the new image of
+  an exec in place reads the file again at its own start, first of all. Every reader takes it from
+  there: the CLI's `upgrade` and `status`, and the daemon's start line, QuickJS pin and prune, note
+  (`from`) and `initialize`.
 - So a rebuild of uncommitted changes is a new build to `upgrade`, and a `git pull` with no build is
   none until it is built.
+- A compile run by hand (`tsc -p tsconfig.build.json`, or `npx tsc` with that file) writes `dist/`
+  but not its id: `dist/build.json` keeps the id of the last `npm run build`, so `upgrade` says the
+  daemon already runs this build and does nothing, unless `--always`. Build with `npm run build`.
 
 `scripts/install.sh` is for the user to run, never a test or an agent against the user's own
 checkout: in its own checkout (or `DAEMON_SRC`), clean and on `main`, it pulls with `--ff-only`,
@@ -1636,8 +1647,12 @@ the plugin is installed, and prints the version and commit it installed.
   build pinned, and the same tree built again is the same build (T-FA1); a commit with no build is
   no upgrade and `status` says nothing differs, then built it is (T-FA2); a build with a type error
   fails and leaves the compiled file and `dist/build.json` byte for byte (T-FA3); the daemon keeps
-  the id of its start when the file is rewritten (T-FA4). `scripts/install.sh` prints no line of
-  its own after an upgrade that succeeded (`test/unit/install-script.test.ts`).
+  the id of its start when the file is rewritten (T-FA4); with a module load hook of the test's
+  (Node's `--import`, `module.registerHooks`) that rewrites the copy's `dist/build.json` the first
+  time the daemon loads `dist/daemon/main.js`, as a build that finishes while it starts would, the
+  daemon gives the id from before, `upgrade` acts, and after the exec in place, which loads the
+  hook again but rewrites nothing, it runs the rewritten id (T-G6). `scripts/install.sh` prints no
+  line of its own after an upgrade that succeeded (`test/unit/install-script.test.ts`).
 - The `js` tool's QuickJS pin (`src/daemon/pin.test.ts`, real daemons started from a script file):
   a daemon run from a copy of `dist/` whose `node_modules` hold no QuickJS, with the folder it was
   copied from removed, answers a `js` call (T12); the copy holds only what the worker loads, as
@@ -1778,3 +1793,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-09 | The waits left on the wall clock move to the monotonic clock (`performance.now()`): the CLI's wait for a daemon it starts and for an old daemon's process to be gone (`restart`, `stop`, `upgrade`), `daemon board wait`'s time limit, `stopTree`'s grace before SIGKILL and its wait after it, and the socket server's stall check. The `js` tool's deadline is set on the clock every thread reads alike (`process.hrtime`) and kept by the worker on its own `performance.now()`, so its interrupt still answers before the main thread's backstop. Times that are stored or compared with stored times, and durations that are only reported, stay on the wall clock |
 | 2026-12-09 | `src/board/worktree.test.ts` sets a git identity in the repository it makes, which its worktrees share, so it passes with no `~/.gitconfig`; the whole `npm test` passes with `HOME` an empty folder |
 | 2026-12-09 | A test env's teardown leaves no process of its scratch home: after its children and the gated commands' pids, it sends SIGKILL to every process of the user's whose environment holds exactly `HOME=<its home>`, by reading `/proc` and asking no socket, and looks again until none is left or 2 s pass. A daemon the CLI started detached (`restart`, `upgrade`) used to outlive it |
+| 2026-12-09 | The daemon reads the build's id before it loads the code the id names. `src/cli/main.ts` keeps its path (the bin, what `restart` and `upgrade` start, the exec in place) and becomes the entry: its only static imports are `node:` modules and `version.js`; it calls `buildString()`, then loads the command, now `src/cli/cli.ts`, with a dynamic `import()`. So a build that finishes while a daemon starts leaves it an id older than its code, never newer, and the next `daemon daemon upgrade` acts; before, the daemon could name a build newer than the code it ran, and `upgrade` then did nothing. A compile by hand (`tsc -p tsconfig.build.json`) writes no id: build with `npm run build` |
