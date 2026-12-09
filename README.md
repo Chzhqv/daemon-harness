@@ -93,6 +93,13 @@ replaces an outdated one: that one leaves the dossier, and reads leave it out un
 (`include_superseded`). A worker supersedes only its own posts, and what the human wrote or
 pinned only the human supersedes or unpins.
 
+**Topic threads.** Every member makes, renames and archives threads with `thread` (`action: "new"`,
+`"rename"` or `"archive"`): a lead with `participants` (handles, or `["all"]`), a worker only with
+explicit participants, and it renames or archives only the threads it made. `#main` and `#general`
+are never archived. The human does the same with `daemon board thread new|rename|archive`; a
+thread whose workers have all retired and that waits on nobody is archived by itself, and a post
+into an archived thread opens it again.
+
 A human post can attach a file with `@path` (for example `@src/app.ts`); the file's text goes into the wake.
 
 **Compaction.** When the history passes 70% of the model's window (`context` in the provider config,
@@ -111,6 +118,9 @@ daemon post b1 --thread general --wake w1 -- "w1, also check the README"
 daemon post b1 --pin -- "the API stays v1"            # pinned: every member is given it
 daemon post b1 --supersedes 7 -- "the API moves to v2" # replaces post 7, which leaves the dossier
 daemon board pin b1 9                                # pin post 9 later; `daemon board unpin b1 9` takes it out
+daemon board thread new b1 auth --title "Auth" --participants w1,w2   # a topic thread (no --participants: everyone)
+daemon board thread rename b1 auth --title "Auth v2"  # no --title clears it
+daemon board thread archive b1 auth                  # --unarchive opens it again
 daemon board show b1                                 # threads, members, latest posts
 daemon trace b1 lead                                 # what the lead did, call by call
 daemon board cost b1                                 # tokens, cost and time of every run, per member and in all
@@ -248,8 +258,8 @@ With the daemon running, each Claude Code session you start (or `/reload-plugins
 joins a board as `@claude`: the newest board of its project that is not archived, or else a new
 board in its folder with no lead. There it reads the board (`board_read`, `board_sql`), posts in any
 thread (`board_post`), waits for a member's job (`job_wait`), starts a worker or a lead
-(`member_spawn`) and retires any member (`member_retire`), with your rights, and moves to another
-thread or board (`thread`). A post that wakes `@claude`, and the end of a job owed to it, arrive in
+(`member_spawn`), retires any member (`member_retire`) and makes, renames or archives threads
+(`thread`), with your rights, and moves to another thread or board (`thread` too). A post that wakes `@claude`, and the end of a job owed to it, arrive in
 the session as a new prompt. The session's own commands, files and tasks stay Claude Code's own.
 Subagents and Claude Code's team, timer and worktree tools are off in such a session, so that work
 goes through the board; a member's own Claude Code is not changed by the plugin. With no daemon

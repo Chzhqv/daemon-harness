@@ -112,7 +112,8 @@ transaction so they can never disagree with the logs.
 | `meta`                  |            | Schema version (1)                                                                        |
 
 **Board events:** `created`, `thread_created`, `thread_participants_added`, `thread_archived` and
-`thread_reopened` (section 7, Thread archive), `member_added`, `member_retired`, `posted`,
+`thread_reopened` (section 7, Thread archive), `thread_renamed` (a thread's title, `null` clears it:
+section 7, The thread tool), `member_added`, `member_retired`, `posted`,
 `pin_changed` (section 7, The dossier), `archived`, `restored`, and the job events:
 
 | Type          | Meaning                                                                                                    |
@@ -372,7 +373,7 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   - **clients** (`client`): the human's own Claude Code sessions, with no driver (The human's own
     Claude Code session, below)
 - **Tools of every member** (`BOARD_TOOLS`): `board_post`, `board_read`, `board_pass`, `board_sql`,
-  `job_wait`, `job_stop`, `member_spawn`, `member_retire`, `skill`, and the `desktop_*` tools for a
+  `job_wait`, `job_stop`, `member_spawn`, `member_retire`, `thread`, `skill`, and the `desktop_*` tools for a
   member given the desktop. A Claude Code member reaches `job_stop` through its own `TaskStop`. A
   daemon-driver member also has `read`, `write`, `edit`, `shell` and `js`; a Claude Code member has
   Claude Code's own tools.
@@ -872,8 +873,10 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     attach: `board_read`, `board_sql`, `board_post` (its `thread` defaults to the session's active
     thread; it posts in any thread, as the human does), `job_wait`, `member_spawn` (a worker, or
     with `permission: "orchestrator"` a lead, any model, when the board can start one),
-    `member_retire` (any member) and `thread` (join a thread, start a board, switch boards: the
-    plugin answers it by attaching again), each with the human's rights. No `board_pass`. The
+    `member_retire` (any member) and `thread` (its `new`, `rename` and `archive` run by the daemon,
+    as a lead's are, a thread the session makes listing the session; its `join` a thread,
+    `board_new` and `board_switch` answered by the plugin, which attaches again), each with the
+    human's rights. No `board_pass`. The
     briefing says who the session is on the board and how the board works for it, and names only
     those tools. Members' tools and briefings are unchanged.
   - **The long poll** (`GET /v1/boards/<id>/events`, `BoardRuntime.clientFeed`): the plugin asks
@@ -885,7 +888,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   - **The plugin** (`sessionPluginFiles`): one hooks module for Claude Code's mod engine, with
     the member socket's and the token file's paths written in. It attaches at the session's start,
     and at each turn until that works; it adds the session's tools and sends their calls to the
-    daemon; it takes out Claude Code's own team, timer and worktree tools (the member plugin's
+    daemon, but for `thread`'s three moves (`SESSION_MOVES`), and sends `thread` neither `board` nor
+    `cwd`, which are the moves'; it takes out Claude Code's own team, timer and worktree tools (the member plugin's
     list, `ReportFindings`, `Poll`, `Yield` and the `self_hosted_runner_*` tools), denies every
     subagent, takes out and blocks the four commands that start them, strips the prompt sections
     about them, and adds the briefing to the system prompt. Every gating hook fails closed. A 401
@@ -982,10 +986,44 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     worker; an idle worker is retired after 15 minutes), and a lead that can start workers: one
     task, one worker; `member_retire` takes a worker's own workers too; a retired handle respawns
     as `<name>-2`. Each is said once, from `memberPrompt`, naming only tools the member has.
+- **The thread tool** (`thread`: `threadTool`, `threadSchema` and `threadLine` in `member.ts`; the
+  rules in `BoardRuntime.createThread` and `updateThread`): every lead's and worker's, of both
+  drivers, and the human's own session's (below). One tool with an `action`:
+  - `new` (`slug`, `participants`, `title`) writes `thread_created`. The slug matches
+    `[a-z0-9][a-z0-9_-]{0,31}` and is not the board's already, `main` and `general` included
+    ("invalid thread slug `X`: must match [a-z0-9][a-z0-9_-]{0,31}", "thread `auth` already
+    exists on board b1"). `participants` is a list of handles, or `["all"]` (or `"all"`) for
+    everyone; `all` beside a handle is refused ("handle `all` is reserved"), and so is a handle
+    that is no active member's ("unknown participant @w9; active handles: @human, @lead, @w1").
+    The creator is listed first, the human never (the human's thread with `[]` lists nobody); a
+    repeat and `human` are left out. A blank title is none. Without `participants` it is refused,
+    for every caller: 'thread action="new" requires `participants` (handles, or ["all"]).'
+  - `rename` (`thread`, `title`) writes `thread_renamed`; no title, or a blank one, clears it.
+  - `archive` (`thread`) writes `thread_archived`, and with `archived: false` `thread_reopened`;
+    neither looks at the thread's state first. `#main` and `#general` are refused ("cannot
+    archive the built-in thread t1"). A thread is named as `t3`, `3` or its slug.
+  - Who may: a lead, the human and a client all of it. A worker makes only threads with explicit
+    participants ("a worker creates only threads with explicit participants (`all` rooms are the
+    lead's)") and renames or archives only the threads it made ("a worker may rename or archive
+    only threads it created; t1 was created by @human"). A refusal is `EPERM`, `EINVALID` or
+    `ENOTFOUND` and writes nothing; every write is refused on an archived board.
+  - The reply says what was done, then the thread as the threads section lists it: `created #pair
+    (t3) · @lead @w1 @w2`, `archived #pair (t3) · @lead @w1 @w2` (`threadLine`, which the threads
+    section uses too).
+  - A worker's schema says that `all` is the lead's and that it renames or archives only a thread
+    it created. Every lead's briefing says, before the pair recipe, "Create topic threads with
+    `thread` (`action: "new"`) and `participants` (handles, or `["all"]`).", and so does the
+    session's, after its "One task, one worker" line; every worker's says "Create a topic thread
+    with `thread` (`action: "new"`) and explicit `participants` (you are always added); rename or
+    archive only threads you created."
+  - Nothing else changes with it: `member_spawn` briefs in `#general`, a post that wakes a member
+    outside the thread adds it there, and the threads section, the wake guard and the automatic
+    archive (below) take a thread the tool made as any other. The human has it as `board.thread`
+    (`daemon board thread new|rename|archive`, section 10), with the same rules and messages.
 - **The pair recipe** (`PAIR_RECIPE` in `member.ts`): one line of the prompt of a lead that can start
-  workers, after its lines on `await` and on retiring, said once in its whole prompt for both
-  drivers. A builder and a reviewer, both briefed in `#general` (`member_spawn` posts each brief
-  there; no tool makes a topic thread): the builder wakes the reviewer when ready; the reviewer
+  workers, after its lines on `await`, on retiring and on topic threads, said once in its whole
+  prompt for both drivers. A builder and a reviewer in one topic thread (made with `thread`;
+  `member_spawn` posts each brief in `#general`): the builder wakes the reviewer when ready; the reviewer
   answers waking only the builder (approve, or send back with findings); the builder wakes the lead
   only with the approved result. The lead awaits both, since the builder alone stops at every
   handoff, and is told that after `WAKE_GUARD_STREAK` worker-to-worker wakes in a row the
@@ -1009,11 +1047,12 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   that wakes the human after the human's (or a client's) last post there. It is checked after a
   retire, for each thread a retired member was in, and after a post of the human's or a client's
   into an open thread that was not settled before, so the human's answer to a question archives it.
-  `#main`, `#general` and a thread of everyone never are. An archived thread leaves the `threads`
+  `#main`, `#general` and a thread of everyone never are archived this way; the `thread` tool
+  archives and unarchives a topic thread too (above). An archived thread leaves the `threads`
   context; its posts stay, and `board.get` marks it `archived`. A post into it opens it first
   (`thread_reopened`, in the post's transaction), and nothing archives it again until the next
   check. Jobs belong to no thread, so an archived thread holds back no command, and a job's end
-  settles none. No tool makes a topic thread yet.
+  settles none.
 - **Archive:** `board.archive` appends an `archived {by}` board event, then stops the board's runs
   (they settle `interrupted`, so the cursor stays) and its jobs, and removes its job logs and its
   members' temp and plugin folders (no run starts on the board until that is done). While archived, `schedule` wakes nobody and
@@ -1130,13 +1169,18 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
 | ------- | ----------------------------------------------------------------------------------------------------------------------------- |
 | Daemon  | `initialize`, `daemon.status`, `daemon.shutdown`                                                                        |
 | Threads | `thread.create`, `thread.get`, `thread.events`, `thread.subscribe`, `thread.unsubscribe`                            |
-| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost` |
+| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost` |
 | Members | `member.add`, `member.retire`, `member.tool` (member token only)                                                          |
 | Jobs    | `job.list`, `job.read`, `job.stop` (the human's job control, section 7)                                                   |
 | Traces  | `trace.events`, `trace.subscribe`                                                                                         |
 
 Notifications: `thread.event`, `thread.delta`, `thread.snapshot`, `board.event`, `trace.event`,
 `daemon.shutting_down`.
+
+`board.thread {board, action, slug?, participants?, thread?, title?, archived?}` is the `thread` tool
+(section 7) as the human: `new`, `rename` or `archive`, with the tool's rules and messages, answered
+`{text, thread}` (`text` the tool's reply). A refusal is `REFUSED` (`BOARD_NOT_FOUND` for
+`ENOTFOUND`) with the board's message, and a stopping daemon takes none (`SHUTTING_DOWN`).
 
 **Transports:** the Unix socket (newline-framed JSON-RPC, mode 0600, no token), and, when the config
 has `[server] http = "host:port"`, the network door in `daemon/http.ts`:
@@ -1177,7 +1221,8 @@ has `[server] http = "host:port"`, the network door in `daemon/http.ts`:
     tools, briefing}`. `GET /v1/boards/<id>/events?handle=<client>&since=<seq>&wait_ms=<ms>` is
     the long poll (at most 25 s, 500 events) → `{events, head_seq, has_more, wakes_for_handle,
     jobs_ended_for_handle}`. `POST /v1/boards/<id>/tools/<name>?handle=<client>` runs one of the
-    session's tools as that client, the body and the reply as for a member. A handle that is not an
+    session's tools as that client, the body and the reply as for a member; `thread` comes here for
+    `new`, `rename` and `archive`. A handle that is not an
     active client of the board is refused (403), and so is a tool the session is not offered,
     before the body is read.
 - **Member tokens** (`MemberTokens`, in memory only): `BoardRuntime.#drive` mints one per run through
@@ -1186,7 +1231,7 @@ has `[server] http = "host:port"`, the network door in `daemon/http.ts`:
   `DAEMON_BOARD`, `DAEMON_MEMBER`. The handler lets such a caller (`RequestContext.principal`)
   call only `member.tool {name, args}`, which runs one board tool
   (`boardTool` in `member.ts`: `board_post`, `board_read`, `board_pass`, `board_sql`, `job_wait`,
-  `job_stop`, `member_spawn`, `member_retire`, `skill`, and the `desktop_*` tools) as that member, with the same rules and the same text it would see in a
+  `job_stop`, `member_spawn`, `member_retire`, `thread`, `skill`, and the `desktop_*` tools) as that member, with the same rules and the same text it would see in a
   run. A tool call still running is stopped when its token is revoked.
 - A bad `[server]` address is logged and the daemon serves the socket only. A non-loopback address
   is allowed, with a warning in the log.
@@ -1198,6 +1243,8 @@ daemon daemon run | status [--json] | stop [--force] | restart [--force]
 daemon board new [--cwd <dir>] [--model <id>] [--driver daemon|claude] [--title <t>] [--no-lead] [--] ["<first message>"]
 daemon board list | show <board> | watch <board> | wait <board> | cost <board> [--json]
 daemon board pin <board> <seq>  ·  daemon board unpin <board> <seq>
+daemon board thread new <board> <slug> [--title <t>] [--participants <h,h|all>]     # default: all
+daemon board thread rename <board> <thread> [--title <t>]  ·  daemon board thread archive <board> <thread> [--unarchive]
 daemon post <board> [--thread <slug>] [--wake <h,h|none>] [--pin] [--supersedes <seq>] [--] "<text>"
 daemon member add <board> <handle> [--model <id>] [--driver daemon|claude] [--lead] [--owner <handle>] [--worktree [--repo <dir>]]
 daemon member-tool <tool> ['<json>'|-]       # inside a daemon-driver run's shell: one board tool as that member
@@ -1207,6 +1254,13 @@ daemon job list <board> [--all] [--json]  ·  daemon job read <board> <job> [--l
 daemon setup  ·  daemon setup claude [--remove]     # the session plugin, for this user
 daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     (milestone-1 threads)
 ```
+
+`daemon board thread` calls `board.thread` and prints the tool's reply, such as `created #auth (t3) ·
+everyone`. `new` without `--participants` makes a thread of everyone; `rename` without `--title`
+clears the title; `archive --unarchive` opens a thread again. A refusal prints the board's message
+and exits 1, as `daemon board pin` does. `daemon board watch` shows the thread events as `thread #x
+created by @h`, `thread #x renamed "<title>"` (or `title cleared`), `thread #x archived` and `thread
+#x reopened`.
 
 `daemon board wait <board> [--timeout <seconds>]` returns once no member is in a run and none has a
 run still to come, seen three times in a row, 200 ms apart; exit 1 when the time limit (default 600 s)
@@ -1509,3 +1563,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-09 | The human's own Claude Code sessions sit on boards. `daemon setup claude` installs a plugin for the user (a local marketplace in the state folder; `--remove` undoes it). Each session it runs in attaches with the owner token, which the daemon now makes at its start, to the board it names, the newest of its project or a new one with no lead, as a client member (`claude`, or `claude-<n>` when a member that is no client has it) that no driver runs. It has `board_read`, `board_sql`, `board_post`, `job_wait`, `member_spawn`, `member_retire` and `thread`, with the human's rights, and a briefing in its system prompt; the posts that wake it and the ends of jobs owed to it arrive as new prompts through a long poll (`GET /v1/boards/<id>/events`, 25 s). Claude Code's own team, timer and worktree tools and its subagents are off in it; in a member's own Claude Code the plugin does nothing. The human lists, reads and stops a board's jobs (`job.list`, `job.read`, `job.stop`; `daemon job list|read|stop`), and a job the log shows running whose process is gone is stopped by writing its end. `daemon daemon restart [--force]` stops the daemon (refused while runs are active) and starts it again in the background; `scripts/install.sh`, the user's to run, pulls `main`, builds, restarts a running daemon without `--force` and sets an installed plugin up again |
 | 2026-12-09 | A member that hangs, or a run that does nothing, is reported to its owner, and no model is called for it. At the idle retire's tick (30 s), and before it, each member in a run that nothing has been heard from for 10 minutes (`HEALTH_STALL_MS`) gets one `[health]` post, unless a job it started or joined still runs; it is reported again only after it is heard from and then silent for another 10 minutes. A run that settles done with no assistant message that has content and no post or pass of its member gets one `[health] … (run_noop)` post; none for an interrupted, failed or held run. Both take the failed run's rule: they wake only the owner (or the human), in its thread, and nothing wakes the member again for them. The run's record counts its turns, posts and passes as they happen |
 | 2026-12-09 | A restart waits for working members. `daemon daemon restart` is no longer refused while members work: the daemon drains, starting no run on any board and retiring no idle worker, and waits until no member is in a run, at most 5 minutes (`RESTART_DRAIN_MS`, looking every 500 ms, first at once), serving as before meanwhile; `--force` does not wait, and a stop asked for during the drain waits for it. Before it stops it writes `restart.json`, the members whose run it cuts or whose jobs it stops; the next daemon reads and deletes it and, before scheduling any board, gives each of them one `[restart]` system post in `#general` that wakes only it, so its first run has the post, the ends of its jobs and its cut run's posts in one wake. The command is still refused while a thread's run is active, unless `--force` |
+| 2026-12-09 | Members make topic threads. Every lead and worker of both drivers, and the human's own session, has `thread`: `new` (slug, participants, title), `rename` (new event `thread_renamed`; no title clears it) and `archive` (`thread_archived`, or `thread_reopened` with `archived: false`). A worker makes only threads with explicit participants and renames or archives only its own; `#main` and `#general` are never archived; `new` without `participants` is refused for every caller. The reply is what was done and the thread as the threads section lists it (`created #pair (t3) · @lead @w1 @w2`). Leads and the session are told to make topic threads with it, workers too, with their limits, and the pair recipe puts the builder and the reviewer in one topic thread. The session's plugin still answers `join`, `board_new` and `board_switch` and sends the rest to the daemon. The human has it as `board.thread` (`daemon board thread new|rename|archive`); `daemon board watch` says `thread #x archived` and `thread #x reopened`, and the app's note on an archived thread "Archived. A post here opens it again." |
