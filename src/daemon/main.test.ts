@@ -307,7 +307,7 @@ describe("runDaemon in a real process", { timeout: 90_000 }, () => {
 
     const init = await client.call("initialize", { protocol: 1, client: CLIENT_INFO });
     expect(init.daemon.pid).toBe(daemon.pid);
-    expect(init.daemon.build).toMatch(/^0\.1\.0(\+[0-9a-f]{7})?$/);
+    expect(init.daemon.build).toMatch(/^0\.1\.0(\+[0-9a-f]{7}(\.dirty-[0-9a-f]{8})?)?$/);
     const status = await client.call("daemon.status", {});
     expect(status.connections).toBe(1);
     expect(status.threads_loaded).toBe(0);

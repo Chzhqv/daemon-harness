@@ -56,7 +56,7 @@ export interface RunResult extends ExitInfo {
   stderr: string[];
 }
 
-/** A spawned `node dist/cli/main.js ...` process with live line buffers. */
+/** A spawned `node dist/cli/main.js ...` process (or another CLI's) with live line buffers. */
 export class Child {
   /** Live stdout lines; grows while the process runs. */
   readonly stdout: string[] = [];
@@ -69,14 +69,14 @@ export class Child {
   private spawnError: Error | undefined;
   private readonly exitPromise: Promise<void>;
 
-  constructor(args: string[], home: string, detached: boolean) {
+  constructor(args: string[], home: string, detached: boolean, cli: string = CLI_PATH) {
     this.label = `daemon ${args.join(" ")}`;
     this.detached = detached;
     const env: Record<string, string> = {
       PATH: process.env["PATH"] ?? "/usr/local/bin:/usr/bin:/bin",
       HOME: home,
     };
-    this.proc = spawn(process.execPath, [CLI_PATH, ...args], {
+    this.proc = spawn(process.execPath, [cli, ...args], {
       cwd: home,
       env,
       stdio: ["ignore", "pipe", "pipe"],
@@ -377,20 +377,23 @@ export class TestEnv {
   readonly gatesDir: string;
   readonly stateDir: string;
   readonly fake: FakeModel;
+  /** The CLI every command runs: the repository's `dist/cli/main.js` unless `createEnv` was given another. */
+  readonly cli: string;
   private readonly children: Child[] = [];
 
-  constructor(home: string, workDir: string, gatesDir: string, fake: FakeModel) {
+  constructor(home: string, workDir: string, gatesDir: string, fake: FakeModel, cli: string = CLI_PATH) {
     this.home = home;
     this.workDir = workDir;
     this.gatesDir = gatesDir;
     this.fake = fake;
+    this.cli = cli;
     this.stateDir = join(home, ".local", "state", "daemon-harness");
     liveEnvs.add(this);
   }
 
-  /** Spawn `node dist/cli/main.js <args>` with an environment of only PATH and HOME. */
+  /** Spawn `node <cli> <args>` with an environment of only PATH and HOME. */
   spawn(args: string[], opts: { detached?: boolean } = {}): Child {
-    const child = new Child(args, this.home, opts.detached ?? false);
+    const child = new Child(args, this.home, opts.detached ?? false, this.cli);
     this.children.push(child);
     return child;
   }
@@ -441,7 +444,7 @@ export class TestEnv {
     throw new Error(
       `daemon process exited before it answered: ${daemon.label} ` +
         `(code=${String(daemon.exitCode)} signal=${String(daemon.signalCode)}). ` +
-        `Is ${CLI_PATH} built?\n` +
+        `Is ${this.cli} built?\n` +
         `daemon stderr:\n${daemon.stderr.join("\n") || "(empty)"}\n` +
         `daemon stdout:\n${daemon.stdout.join("\n") || "(empty)"}`,
     );
@@ -487,8 +490,11 @@ export class TestEnv {
   }
 }
 
-/** Create the temp HOME, config, work and gates dirs, and the fake model server. */
-export async function createEnv(): Promise<TestEnv> {
+/**
+ * Create the temp HOME, config, work and gates dirs, and the fake model server. `cli` names another
+ * built CLI for every command to run (a scratch copy's `dist/cli/main.js`).
+ */
+export async function createEnv(opts: { cli?: string } = {}): Promise<TestEnv> {
   const fake = await startFakeModel();
   let home: string | undefined;
   try {
@@ -504,7 +510,7 @@ export async function createEnv(): Promise<TestEnv> {
       join(home, ".daemon", "config.toml"),
       `default_model = "fake/scripted"\n\n[providers.fake]\nurl = ${JSON.stringify(fake.url)}\n`,
     );
-    return new TestEnv(home, workDir, gatesDir, fake);
+    return new TestEnv(home, workDir, gatesDir, fake, opts.cli);
   } catch (err) {
     await fake.close().catch(() => undefined);
     if (home) await rm(home, { recursive: true, force: true }).catch(() => undefined);
