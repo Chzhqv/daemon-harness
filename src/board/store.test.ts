@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { BoardEnvelope } from "../proto/board.js";
+import { BoardFold } from "./fold.js";
 import { BoardStore, StoreError } from "./store.js";
 
 let root: string;
@@ -77,6 +78,31 @@ describe("BoardStore", () => {
     db.close();
     expect(JSON.parse(row.participants_json)).toEqual(["human", "w1"]);
     store = BoardStore.open(file);
+  });
+
+  it("T-G2. never lists human as a topic thread's participant, in the fold or in participants_json: not for a post that wakes it, nor for a thread_participants_added that names it; human still takes part in every thread", () => {
+    const a = newBoard();
+    store.appendBoard(a, [
+      { type: "member_added", handle: "lead", permission: "orchestrator", cwd: "/w", options: {} },
+      { type: "member_added", handle: "w1", permission: "worker", owner: "lead", cwd: "/w", options: {} },
+      { type: "member_added", handle: "w2", permission: "worker", owner: "lead", cwd: "/w", options: {} },
+      { type: "thread_created", thread: 3, slug: "auth", title: null, created_by: "lead", participants: ["lead"] },
+      { type: "posted", thread: 3, author: "lead", kind: "chat", body: "look", wake: ["human", "w1"], refs: [], origin: "explicit" },
+      { type: "thread_participants_added", thread: 3, handles: ["human", "w2"] },
+    ]);
+    // The fold, rebuilt from the board's log as a loaded board's is.
+    const fold = new BoardFold(a);
+    for (const env of store.boardEnvelopes(a)) fold.apply(env);
+    store.close();
+    const db = new DatabaseSync(file);
+    const row = db.prepare("SELECT participants_json FROM threads WHERE board_id = ? AND id = 3").get(a) as { participants_json: string };
+    db.close();
+    store = BoardStore.open(file);
+    expect({ fold: fold.threads.get(3)?.participants, store: JSON.parse(row.participants_json) as unknown }).toEqual({ fold: ["lead", "w1", "w2"], store: ["lead", "w1", "w2"] });
+    expect(fold.wasParticipant(3, "human", fold.head)).toBe(true);
+    expect(fold.participates(3, "w1")).toBe(true);
+    // #main was created with human on its list, and keeps it.
+    expect(fold.threads.get(1)?.participants).toEqual(["human"]);
   });
 
   it("tells listeners only after the commit, and survives a throwing listener", () => {

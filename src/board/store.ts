@@ -370,14 +370,16 @@ export class BoardStore {
     }
   }
 
+  /** The fold's rule (`BoardFold`): each handle not yet on an explicit list, never `human`, who is in every thread. */
   #addParticipants(board: BoardId, thread: number, handles: readonly Handle[]): void {
-    if (handles.length === 0) return;
+    const adding = handles.filter((h) => h !== HUMAN);
+    if (adding.length === 0) return;
     const row = this.#stmt["threadParticipants"]!.get(board, thread) as { participants_json: string } | undefined;
     if (row === undefined) return;
     const current = JSON.parse(row.participants_json) as Participants;
     if (current === ALL) return;
     let changed = false;
-    for (const h of handles) {
+    for (const h of adding) {
       if (!current.includes(h)) {
         current.push(h);
         changed = true;

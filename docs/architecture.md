@@ -1075,6 +1075,15 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     outside the thread adds it there, and the threads section, the wake guard and the automatic
     archive (below) take a thread the tool made as any other. The human has it as `board.thread`
     (`daemon board thread new|rename|archive`, section 10), with the same rules and messages.
+  - **The human is never added to a list.** The human is in every thread (`wasParticipant`), so
+    neither a post that wakes it nor a `thread_participants_added` that names it puts `human` on a
+    thread's participants: the fold (`BoardFold.#addParticipants`) and the store's
+    `participants_json` (`BoardStore.#addParticipants`) skip it by the same rule, and the others
+    named are added as before. A thread created with `human` on its list keeps it (`#main`). Rows
+    already stored keep a `human` that an older build added: the fold, rebuilt from the board's log
+    at every load, no longer lists it, and the threads section, `board.get` and the app read the
+    fold, so none of them shows `@human` on a topic thread; the `sql` tool's `threads` view reads
+    the stored column, where such a row still shows it.
 - **The pair recipe** (`PAIR_RECIPE` in `member.ts`): one line of the prompt of a lead that can start
   workers, after its lines on `await`, on retiring and on topic threads, said once in its whole
   prompt for both drivers. A builder and a reviewer in one topic thread (made with `thread`;
@@ -1462,6 +1471,11 @@ the plugin is installed, and prints the version and commit it installed.
   (I). Its hubs give agent posts a delay of ten minutes, so a backlog by agents waits for the
   human's post, the job's end or the wait's end that starts the run. There is no G: a job has no
   thread in the fold, so a wake does not list the jobs still running in one.
+- A thread's participants never list the human (`src/board/store.test.ts`, T-G2): after a post in a
+  topic thread that wakes the human and a worker, and a `thread_participants_added` that names the
+  human and another worker, the fold rebuilt from the store's log and the stored
+  `participants_json` both list the creator and the two workers, not `human`; the human still takes
+  part, and `#main` keeps it.
 - The dossier, with the fake model and the fake `claude`: the fold (A, `src/board/dossier-fold.test.ts`);
   `board_post`'s `supersedes` and the lead's `pin` in both drivers' tool texts (B) and `board_read`'s
   filters and marks (G) in `dossier-tools`; the refusals with their text (C), what is allowed (D)
@@ -1727,3 +1741,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-09 | Restart and upgrade are split. `daemon daemon restart` waits for nobody: it is refused while a member is in a run, unless `--force`, and the daemon does not drain for it. `daemon daemon upgrade [--now] [--wait <s>] [--always]` waits in the CLI for the members' runs (the status every 2 s, up to 30 minutes, asking the daemon nothing else, so Ctrl-C leaves it as it was), then asks for a forced upgrade: the daemon writes the note, stops, and `daemon daemon run` starts it again in place with `process.execve` when `runDaemon` resolves `REEXEC` (the same Node, exec arguments, script, arguments and environment, so the same pid and the new build); when no daemon answers for 1.5 s the CLI starts one. `daemon daemon status` says when the daemon runs another build. An upgrade that is not forced still drains in the daemon, on the monotonic clock, though no command asks for it. A Claude Code member's model output as it is written (`--include-partial-messages`) counts as activity for the silent-member check, in memory only, and nothing of it is recorded. The `js` tool's QuickJS is copied per build into `<state>/builds/<build>/` at the start and loaded from there. `scripts/install.sh` upgrades instead of restarting |
 | 2026-12-09 | The build's id comes from the build. `npm run build` runs `tsc` through `scripts/stamp-build.mjs`, which takes the id of the tree before the compile (`<version>+<rev>`, with `.dirty-<hash>` when the tree differs from HEAD, untracked files included; git read with `--no-optional-locks`) and writes it to `dist/build.json` only once `tsc` has succeeded; `tsconfig.build.json` has `noEmitOnError`, so a failed compile leaves `dist/` and its id as they were. `buildString()` reads that file once per process, with no git call, so `daemon daemon upgrade` acts after a rebuild of uncommitted changes and does nothing after a `git pull` with no build, where it used to do the opposite of both. `scripts/install.sh` no longer prints its own `daemon upgraded` after the CLI's line |
 | 2026-12-09 | `daemon daemon upgrade` no longer cuts a thread's run in silence. Unless `--now`, the last status its wait read is checked for thread runs (`daemon new`) as the first one is: a thread's run that started during the wait refuses the upgrade (exit 1, `1 run(s) active; an upgrade interrupts them …`), and the old daemon keeps running. When `--now` cuts thread runs, the drain's two `daemon.log` lines count them (`0 member(s) working, 1 thread run(s) active`) and name each one cut by the id `daemon new` printed (`it cuts thread t1's run`); the note and the `[restart]` posts are as they were |
+| 2026-12-09 | The human is never added to a thread's participants. A post that wakes `human` in a topic thread, or a `thread_participants_added` that names it, lists only the others, in the fold and in the store's `participants_json` alike, since the human is in every thread; a thread created with `human` on its list (`#main`) keeps it. The threads section no longer shows `@human` on a topic thread. Rows already stored keep `human`; the fold, rebuilt from the log, does not list it |

@@ -335,9 +335,16 @@ export class BoardFold {
     this.superseded.set(old, by);
   }
 
+  /**
+   * Adds each handle not yet on an explicit list, from `seq` on. `human` is in every thread
+   * (`wasParticipant`), so it is never added: a post that wakes the human, or a
+   * `thread_participants_added` that names it, lists only the others. A thread created with
+   * `human` on its list (#main) keeps it. `BoardStore` writes `participants_json` by the same rule.
+   */
   #addParticipants(thread: FoldThread, handles: readonly Handle[], seq: BoardSeq): void {
     if (thread.participants === ALL) return;
     for (const h of handles) {
+      if (h === HUMAN) continue;
       if (!thread.participants.includes(h)) {
         thread.participants.push(h);
         thread.joinedAt.set(h, seq);
