@@ -1348,6 +1348,14 @@ worker's brief is such a post: without `due`, a lead that spawns workers and pas
 board with nobody in a run until the delay ended, and the command returned before any worker had
 started. A job in the background is counted in neither: its end wakes its member later.
 
+`daemon monitor <id>` and `daemon new --follow` print a thread's events as they come. When the
+connection to the daemon drops, they say so once on stderr (`daemon monitor: lost the connection to
+the daemon; reconnecting for up to 30 s (last seq N)`) and try again every 100 ms, subscribing from
+the last seq they printed, so nothing is printed twice; once subscribed again, a later drop starts a
+new window. When no daemon answers within the window they give up (`daemon monitor: gave up after 30
+s without a daemon ...`, exit 2). The window is on the monotonic clock (`performance.now()`), so a
+change of the wall clock neither gives it up early nor keeps it trying past it.
+
 `daemon daemon restart [--force]` waits for nobody. It is refused while a thread's run (`daemon
 new`) is active (`running` less `members_working`; exit 1, `1 run(s) active; a restart interrupts
 them. Use --force ...`), as `daemon daemon stop` is, and while members are in a run (exit 1, `1
@@ -1634,7 +1642,10 @@ the plugin is installed, and prints the version and commit it installed.
   earlier than the grace with the wall clock 10 minutes ahead, from `/proc` and from `ps` (T-G3b,
   `src/agent/tools/processes.test.ts`); a `js` script that loops runs its whole limit and is ended
   by the worker's own interrupt, with its console lines, when the worker's wall clock is 10
-  minutes ahead of the main thread's (T-G3c, `src/agent/tools/js.test.ts`).
+  minutes ahead of the main thread's (T-G3c, `src/agent/tools/js.test.ts`); `monitor()`, run in the
+  test's own process with a 1.5 s reconnect window, still tries for the whole window after its
+  daemon is killed, and only then gives up with exit 2, when the wall clock jumps an hour ahead as
+  it says it lost the connection (T-G3d, `src/cli/monitor.test.ts`).
 - The build's id. Its rules through `scripts/stamp-build.mjs --print`, in scratch repositories
   with the hash computed apart (`test/unit/stamp-build.test.ts`, T-FA0): clean, an edited tracked
   file, a second edit, an untracked file and its size and mtime, the same tree twice, no repository,
@@ -1794,3 +1805,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-09 | `src/board/worktree.test.ts` sets a git identity in the repository it makes, which its worktrees share, so it passes with no `~/.gitconfig`; the whole `npm test` passes with `HOME` an empty folder |
 | 2026-12-09 | A test env's teardown leaves no process of its scratch home: after its children and the gated commands' pids, it sends SIGKILL to every process of the user's whose environment holds exactly `HOME=<its home>`, by reading `/proc` and asking no socket, and looks again until none is left or 2 s pass. A daemon the CLI started detached (`restart`, `upgrade`) used to outlive it |
 | 2026-12-09 | The daemon reads the build's id before it loads the code the id names. `src/cli/main.ts` keeps its path (the bin, what `restart` and `upgrade` start, the exec in place) and becomes the entry: its only static imports are `node:` modules and `version.js`; it calls `buildString()`, then loads the command, now `src/cli/cli.ts`, with a dynamic `import()`. So a build that finishes while a daemon starts leaves it an id older than its code, never newer, and the next `daemon daemon upgrade` acts; before, the daemon could name a build newer than the code it ran, and `upgrade` then did nothing. A compile by hand (`tsc -p tsconfig.build.json`) writes no id: build with `npm run build` |
+| 2026-12-09 | `daemon monitor`'s reconnect window (and `daemon new --follow`'s) is on the monotonic clock (`performance.now()`): a jump of the wall clock ahead no longer makes it give up at once, and one back no longer keeps it trying past the window. Its messages do not change |

@@ -447,6 +447,8 @@ export async function monitor(paths: StatePaths, options: MonitorOptions, output
   const reconnectMs = options.reconnectMs ?? DEFAULT_RECONNECT_MS;
   const state = new MonitorState(options.after);
   let first = true;
+  // When the connection was lost, on the monotonic clock (`performance.now()`), as the reconnect
+  // window is: a change of the wall clock neither gives it up early nor keeps it trying past it.
   let lostSince: number | null = null;
   let lastReason = "";
 
@@ -486,7 +488,7 @@ export async function monitor(paths: StatePaths, options: MonitorOptions, output
     }
     first = false;
 
-    const now = Date.now();
+    const now = performance.now();
     if (lostSince === null) {
       lostSince = now;
       output.err(

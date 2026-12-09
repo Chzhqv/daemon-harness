@@ -11,7 +11,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { startFakeModel, type FakeModel } from "../../test/helpers/fake-model.js";
 import { eventsFile, statePaths } from "../paths.js";
 import { NO_DAEMON_MESSAGE, connectDaemon } from "./connect.js";
@@ -1176,6 +1176,69 @@ describe("monitor() in process", () => {
     expect(out.length).toBe(printed);
     expect(err.filter((l) => l.includes("lost the connection"))).toHaveLength(1);
     expect(err.at(-1)).toContain("gave up");
+  }, TEST_MS);
+
+  it("T-G3d. its reconnect window is on the monotonic clock: with the wall clock moved an hour ahead as it says it lost the connection, it still tries for the whole window, then gives up with exit 2", async () => {
+    const c = current();
+    const first = await startDaemon(c);
+    await startGatedRun(c);
+
+    const out: string[] = [];
+    const err: string[] = [];
+    const reconnectMs = 1500;
+    const wall = Date.now.bind(Date);
+    let moved: { mockRestore(): void } | undefined;
+    let lostAt: number | null = null;
+    let gaveUpAt: number | null = null;
+    // Every wait of this test from the kill on is on the monotonic clock: none reads the moved one.
+    const until = async (label: string, ms: number, pred: () => boolean): Promise<void> => {
+      const end = performance.now() + ms;
+      while (!pred()) {
+        if (performance.now() > end) throw new Error(`timed out after ${ms} ms waiting for ${label}`);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    };
+    try {
+      const run = monitor(
+        statePaths(c.home),
+        { thread: 1, after: 0, json: true, reconnectMs },
+        {
+          out: (l) => out.push(l),
+          err: (l) => {
+            err.push(l);
+            if (l.includes("lost the connection") && lostAt === null) {
+              // It has taken the time it lost the connection: the wall clock jumps an hour ahead.
+              lostAt = performance.now();
+              moved = vi.spyOn(Date, "now").mockImplementation(() => wall() + 60 * 60_000);
+            }
+            if (l.includes("gave up")) gaveUpAt = performance.now();
+          },
+        },
+      );
+      await waitFor("the replay", 15_000, () => out.length >= 4);
+      const printed = out.length;
+
+      // The daemon goes for good, killed as killDaemon does, and waited for on the monotonic clock.
+      process.kill(-first.pid, "SIGKILL");
+      await until(`daemon ${first.pid} to be gone`, 10_000, () => !isAlive(first.pid));
+      liveDaemons.delete(first);
+      const code = await Promise.race([
+        run,
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("monitor() did not give up")), 20_000)),
+      ]);
+
+      expect(code).toBe(2);
+      expect(out.length).toBe(printed);
+      expect(err.filter((l) => l.includes("lost the connection"))).toHaveLength(1);
+      expect(err.at(-1)).toContain("gave up");
+      expect(lostAt).not.toBeNull();
+      expect(gaveUpAt).not.toBeNull();
+      // On the monotonic clock, from the line that says it lost the connection: the whole window.
+      expect(Math.floor(gaveUpAt! - lostAt!)).toBeGreaterThanOrEqual(reconnectMs);
+      expect(gaveUpAt! - lostAt!).toBeLessThan(reconnectMs + 3_000);
+    } finally {
+      moved?.mockRestore();
+    }
   }, TEST_MS);
 
   it("exits 2 with the no-daemon message on the first connect, without retrying", async () => {
