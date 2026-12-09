@@ -12,7 +12,7 @@ import { parseThreadId, type ThreadId } from "../proto/ids.js";
 import { createThread, daemonStatus, daemonStop, describeError, threadShow, type Output } from "./commands.js";
 import { monitor } from "./monitor.js";
 import { parseBoardId, type BoardId } from "../proto/board.js";
-import { boardArchive, boardCost, boardList, boardNew, boardPost, boardShow, boardWait, followLog, memberAdd, memberRetire, memberTool } from "./board.js";
+import { boardArchive, boardCost, boardList, boardNew, boardPin, boardPost, boardShow, boardWait, followLog, memberAdd, memberRetire, memberTool } from "./board.js";
 
 const USAGE = `usage:
   daemon daemon run
@@ -31,7 +31,9 @@ boards (a lead and workers that talk through posts):
   daemon board watch <board> [--after <seq>] [--json] [--no-follow]
   daemon board wait <board> [--timeout <seconds>]
   daemon board cost <board> [--json]     (tokens, cost and time of every run)
-  daemon post <board> [--thread <slug>] [--wake <h,h|none>] [--] "<text>"
+  daemon board pin <board> <seq>     (into the board's dossier, which every member is given)
+  daemon board unpin <board> <seq>
+  daemon post <board> [--thread <slug>] [--wake <h,h|none>] [--pin] [--supersedes <seq>] [--] "<text>"
   daemon member add <board> <handle> [--model <id>] [--driver daemon|claude] [--lead] [--owner <handle>] [--worktree [--repo <dir>]] [--desktop]
   daemon member-tool <tool> ['<json>'|-]     (inside a member's run: one board tool, as that member)
   daemon member retire <board> <handle>
@@ -58,7 +60,8 @@ type Parsed =
   | { kind: "board-show"; board: BoardId; posts: number; json: boolean }
   | { kind: "board-watch"; board: BoardId; after: number; json: boolean; follow: boolean }
   | { kind: "board-wait"; board: BoardId; timeoutMs: number }
-  | { kind: "post"; board: BoardId; thread: string; wake?: string[]; text: string }
+  | { kind: "board-pin"; board: BoardId; seq: number; pinned: boolean }
+  | { kind: "post"; board: BoardId; thread: string; wake?: string[]; text: string; pinned?: boolean; supersedes?: number }
   | { kind: "member-add"; board: BoardId; handle: string; lead: boolean; model?: string; owner?: string; worktree: boolean; repo?: string; driver?: "daemon" | "claude"; desktop?: boolean }
   | { kind: "member-retire"; board: BoardId; handle: string }
   | { kind: "trace"; board: BoardId; handle: string; after: number; json: boolean; follow: boolean };
@@ -211,6 +214,14 @@ function boardArg(text: string | undefined, what: string): BoardId {
   return id;
 }
 
+/** A post's seq: a whole number above 0. */
+function seqArg(text: string | undefined, what: string): number {
+  if (text === undefined) throw new UsageError(`${what} needs a post's seq, such as 7`);
+  const n = /^#?\d+$/.test(text) ? Number(text.replace(/^#/, "")) : Number.NaN;
+  if (!Number.isSafeInteger(n) || n < 1) throw new UsageError(`not a post's seq: ${text}`);
+  return n;
+}
+
 function countFlag(flags: ReadonlyMap<string, string | true>, name: string, fallback: number): number {
   const text = stringFlag(flags, name);
   if (text === undefined) return fallback;
@@ -311,8 +322,16 @@ function parseBoard(rest: readonly string[]): Parsed {
       expectNoArgs(positionals.slice(1));
       return { kind: "board-cost", board, json: flags.has("--json") };
     }
+    case "pin":
+    case "unpin": {
+      const { positionals } = scanArgs(tail, new Map());
+      const board = boardArg(positionals[0], `board ${sub}`);
+      const seq = seqArg(positionals[1], `board ${sub}`);
+      expectNoArgs(positionals.slice(2));
+      return { kind: "board-pin", board, seq, pinned: sub === "pin" };
+    }
     case undefined:
-      throw new UsageError("board needs a command: new, list, show, watch, wait or cost");
+      throw new UsageError("board needs a command: new, list, show, watch, wait, cost, pin or unpin");
     default:
       throw new UsageError(`unknown board command ${sub}`);
   }
@@ -324,6 +343,8 @@ function parsePost(rest: readonly string[]): Parsed {
     new Map<string, FlagKind>([
       ["--thread", "value"],
       ["--wake", "value"],
+      ["--pin", "bool"],
+      ["--supersedes", "value"],
     ]),
   );
   const board = boardArg(positionals[0], "post");
@@ -341,7 +362,16 @@ function parsePost(rest: readonly string[]): Parsed {
             .split(",")
             .map((h) => h.trim())
             .filter((h) => h !== "");
-  return { kind: "post", board, thread: stringFlag(flags, "--thread") ?? "main", text, ...(wake !== undefined ? { wake } : {}) };
+  const supersedes = flags.has("--supersedes") ? seqArg(stringFlag(flags, "--supersedes"), "--supersedes") : undefined;
+  return {
+    kind: "post",
+    board,
+    thread: stringFlag(flags, "--thread") ?? "main",
+    text,
+    ...(wake !== undefined ? { wake } : {}),
+    ...(flags.has("--pin") ? { pinned: true } : {}),
+    ...(supersedes !== undefined ? { supersedes } : {}),
+  };
 }
 
 function driverFlag(value: string | undefined): "daemon" | "claude" | undefined {
@@ -523,6 +553,8 @@ export async function main(argv: string[], output: Output): Promise<number> {
       return followLog(paths, { board: parsed.board, after: parsed.after, json: parsed.json, follow: parsed.follow }, output);
     case "board-wait":
       return boardWait(paths, { board: parsed.board, timeoutMs: parsed.timeoutMs }, output);
+    case "board-pin":
+      return boardPin(paths, { board: parsed.board, seq: parsed.seq, pinned: parsed.pinned }, output);
     case "post": {
       const { kind: _k, ...opts } = parsed;
       return boardPost(paths, opts, output);

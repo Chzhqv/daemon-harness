@@ -122,6 +122,12 @@ export const PostViewSchema = z.looseObject({
   refs: z.array(HandleSchema),
   reply_to: SeqSchema.nullable(),
   origin: z.string(),
+  /** In the board's dossier now. */
+  pinned: z.boolean().default(false),
+  /** The earlier post it replaces. */
+  supersedes: SeqSchema.nullable().default(null),
+  /** The later post that replaced it. */
+  superseded_by: SeqSchema.nullable().default(null),
 });
 
 const WireBoardEnvelopeSchema = z.looseObject({ board: BoardIdSchema, seq: SeqSchema, at_ms: MillisSchema, event: WireEventSchema });
@@ -195,6 +201,10 @@ function boardMethods() {
         /** Who it wakes. Omitted in #main: the lead. Omitted elsewhere: nobody. */
         wake: z.array(z.string()).optional(),
         reply_to: SeqSchema.optional(),
+        /** Pin it into the board's dossier, which every member is given. */
+        pinned: z.boolean().optional(),
+        /** The seq of an earlier post this one replaces: it is unpinned and marked superseded. */
+        supersedes: SeqSchema.optional(),
       }),
       result: z.looseObject({
         seq: SeqSchema,
@@ -202,6 +212,12 @@ function boardMethods() {
         woke: z.array(HandleSchema),
         added: z.array(HandleSchema),
       }),
+    },
+    /** Pins post `seq` into the board's dossier, or unpins it (`pinned: false`), as the human. */
+    "board.pin": {
+      params: z.looseObject({ board: BoardIdSchema, seq: SeqSchema, pinned: z.boolean().default(true) }),
+      /** `seq`: the `pin_changed` event's own seq; `target`: the post's. */
+      result: z.looseObject({ seq: SeqSchema, target: SeqSchema, pinned: z.boolean() }),
     },
     "board.events": {
       params: z.looseObject({ board: BoardIdSchema, after_seq: SeqSchema.default(0), limit: CountSchema.max(500).optional() }),

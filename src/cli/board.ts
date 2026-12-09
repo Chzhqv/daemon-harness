@@ -59,8 +59,16 @@ export function renderBoardEvent(raw: Raw, slugs: Map<number, string>): string {
       const to = wake.length > 0 ? ` -> ${wake.map((h) => `@${h}`).join(" ")}` : "";
       const kind = e["kind"] && e["kind"] !== "chat" ? ` (${String(e["kind"])})` : "";
       const slug = slugs.get(e["thread"] as number) ?? `t${String(e["thread"])}`;
-      return `${at} [#${slug}] @${String(e["author"])}${kind}${to}\n${indent(String(e["body"] ?? ""))}`;
+      // A post from the log says whether it was pinned as posted; one from `board show` whether it is pinned now.
+      const marks = [
+        ...(e["pinned"] === true ? ["pinned"] : []),
+        ...(typeof e["supersedes"] === "number" ? [`supersedes #${e["supersedes"]}`] : []),
+        ...(typeof e["superseded_by"] === "number" ? [`superseded by #${e["superseded_by"]}`] : []),
+      ].map((m) => ` · ${m}`);
+      return `${at} [#${slug}] @${String(e["author"])}${kind}${marks.join("")}${to}\n${indent(String(e["body"] ?? ""))}`;
     }
+    case "pin_changed":
+      return `${at} @${String(e["by"])} ${e["pinned"] === true ? "pinned" : "unpinned"} #${String(e["target"])}`;
     case "job_spawned":
       return `${at} job j${String(e["job"])} started by @${String(e["owner"])}${e["foreground"] === false ? " in the background" : ""}: ${oneLine(String(e["command"] ?? ""), 100)}`;
     case "job_moved":
@@ -314,7 +322,7 @@ export async function boardShow(
 
 export async function boardPost(
   paths: StatePaths,
-  opts: { board: BoardId; thread: string; wake?: string[]; text: string },
+  opts: { board: BoardId; thread: string; wake?: string[]; text: string; pinned?: boolean; supersedes?: number },
   output: Output,
 ): Promise<number> {
   return withDaemon(paths, output, 2, async ({ client }) => {
@@ -323,9 +331,22 @@ export async function boardPost(
       thread: opts.thread,
       body: opts.text,
       ...(opts.wake !== undefined ? { wake: opts.wake } : {}),
+      ...(opts.pinned === true ? { pinned: true } : {}),
+      ...(opts.supersedes !== undefined ? { supersedes: opts.supersedes } : {}),
     });
     const woke = r.woke.length > 0 ? r.woke.map((h) => `@${h}`).join(" ") : "nobody";
-    output.out(`#${r.seq} posted in t${r.thread}; woke ${woke}`);
+    const pinned = opts.pinned === true ? ", pinned" : "";
+    const replaces = opts.supersedes !== undefined ? `; #${opts.supersedes} is superseded` : "";
+    output.out(`#${r.seq} posted in t${r.thread}${pinned}${replaces}; woke ${woke}`);
+    return 0;
+  });
+}
+
+/** `daemon board pin` and `unpin`: the human pins a post into the board's dossier, or takes it out. */
+export async function boardPin(paths: StatePaths, opts: { board: BoardId; seq: number; pinned: boolean }, output: Output): Promise<number> {
+  return withDaemon(paths, output, 2, async ({ client }) => {
+    const r = await client.call("board.pin", { board: opts.board, seq: opts.seq, pinned: opts.pinned });
+    output.out(`#${r.target} ${r.pinned ? "pinned: every member is given it" : "unpinned"}`);
     return 0;
   });
 }

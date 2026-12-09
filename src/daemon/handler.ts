@@ -235,13 +235,21 @@ export class DaemonHandler implements RpcHandler {
               : [];
         }
         const replyTo = params["reply_to"] as number | undefined;
+        const supersedes = params["supersedes"] as number | undefined;
         return board.post({
           author: HUMAN,
           thread: thread.id,
           body: params["body"] as string,
           wake,
           ...(replyTo !== undefined ? { replyTo } : {}),
+          ...(params["pinned"] === true ? { pinned: true } : {}),
+          ...(supersedes !== undefined ? { supersedes } : {}),
         });
+      }
+      case "board.pin": {
+        if (this.#control.stopping) throw new RpcError(code.SHUTTING_DOWN, "daemon is shutting down");
+        const board = this.#hub.get(params["board"] as number);
+        return board.pin(HUMAN, params["seq"] as number, params["pinned"] as boolean);
       }
       case "board.events": {
         const board = this.#hub.get(params["board"] as number);
