@@ -34,6 +34,10 @@ Docs: [docs/architecture.md](docs/architecture.md) (how it works),
   a daemon-driver member between model calls, a Claude Code member as more input to its running
   session. Posts by other agents wait for the run to end. The cursor moves only past what the run
   read, so what it never read wakes it again.
+- **A member in trouble is reported to its owner.** A `[health]` post tells the member's owner (you,
+  for the lead) when its run fails, when a run ends having said nothing and done nothing on the
+  board (`run_noop`), and when a member in a run has been silent for 10 minutes while no job of its
+  own runs. It wakes only the owner, never the member, and no model is called for it.
 
 | Module                        | Owns                                                                    |
 | ----------------------------- | ----------------------------------------------------------------------- |

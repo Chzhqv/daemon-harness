@@ -920,7 +920,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     pass (a post that wakes it, a job's end owed to it): then the retire is dropped, and that work
     wakes it as usual. A run interrupted after the pass leaves its posts after the cursor, so a
     crash drops it too.
-  - **Idle.** Every 30 s (`IDLE_CHECK_MS`; as often as the window when it is shorter) the hub
+  - **Idle.** Every 30 s (`IDLE_CHECK_MS`; as often as this window or the silent-member check's
+    when it is shorter), after that check (Health, below), the hub
     retires, as the system with reason `idle`, each worker quiet for 15 minutes (`IDLE_RETIRE_MS`;
     the hub option `idleRetireMs` shortens it for tests): no event of its own in the log or its
     trace since, nor since this daemon loaded the board, and no post of its own, or that wakes it
@@ -1011,9 +1012,34 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   - A model call is a row with input tokens. A Claude Code row written before rows carried
     `message_id` may repeat the call before it (same input, cache-read and cache-write tokens in
     the same run): its tokens are left out and its cost kept, so old boards read right too.
-- **Health:** a run that ends in `error` produces a `[health]` system post waking the owner (or the
-  human, for a lead). A run stopped by a usage limit is held instead (see the Claude Code driver),
-  and its `[health]` post wakes nobody, so the limit does not cascade up to the owner.
+- **Health** (`#health`, `reportSilent` in `board.ts`): a `[health]` system post about a member wakes
+  only its owner, or the human when it has none or its owner is retired: in `#general` for an owner
+  that is a member; for the human, in `#main` for a lead, else in the thread of what started the run.
+  It never wakes the member, and nothing wakes the member again because of it. The harness calls no
+  model for it. Three things bring one:
+  - A run that ends in `error`: `[health] @w1 run 3 failed: <error>`.
+  - **The empty-run guard.** A run that settles `done` with no assistant message that has content
+    and no post and no pass of its member: `[health] @w1 run 3 settled with no assistant turn and no
+    board action (run_noop)`. An assistant message with no content (a Claude Code result's cost
+    alone, a model's empty reply) is no turn. The run's record (`Working`) counts its turns as its
+    trace rows are written, and its member's posts and passes as the board makes them; nothing is
+    read back at the settle. None for an interrupted run, a failed one, a usage-limit hold, or while
+    the daemon stops.
+  - **The silent-member check.** A member in a run that nothing has been heard from for 10 minutes
+    (`HEALTH_STALL_MS`): `[health] @w1 has been working with no activity for 10m`. What is heard is
+    what the idle retire reads, an event of the member's own in the log or its trace, counted from
+    the board's load at the earliest. A Claude Code member is heard as the driver records the lines
+    of its session, a message's row once its next line comes, so a model call or a tool of Claude
+    Code's own that prints nothing for 10 minutes is silence. A member with a job of its own still
+    running, one it started or joined (the idle retire's `job` fact), is not reported: it waits, it
+    is not silent. It is reported once, and again only after it has been heard from and then silent
+    for another 10 minutes (kept in memory, as what is heard is: after a restart a silence counts
+    from the load). The hub runs the check on every board at the idle retire's tick, before the
+    retire (`IDLE_CHECK_MS`, Retire above); not while the daemon stops, nor on an archived board.
+    The hub's options `healthStallMs` and `checkMs` shorten the window and the tick for tests.
+
+  A run stopped by a usage limit is held instead (see the Claude Code driver), and its `[health]`
+  post wakes nobody, so the limit does not cascade up to the owner.
 
 ## 8. Models (`config.ts`, `provider.ts`, `loop.ts`)
 
@@ -1303,6 +1329,20 @@ installed.
   (`src/cli/jobs.test.ts`, F). `daemon daemon restart` on a real daemon (`src/cli/restart.test.ts`,
   E) and `scripts/install.sh` in a scratch clone with a stub `npm` and `daemon`
   (`test/unit/install-script.test.ts`, E).
+- The `[health]` checks, in `src/board/drivers/claude-health.test.ts` with the fake `claude`. A
+  member hangs in a command of its fake's own that waits for a file the test writes, and the check
+  is called with a `now` the test chooses, from when the board last heard from the member (read
+  from the log and the trace): it is reported at 10 minutes and not before, to its lead (A1) or,
+  for a lead, to the human in `#main` (A2), once, and again only after it is heard from and silent
+  for another 10 minutes; only the owner is woken. A member waiting on a job of its own, in the
+  foreground or the background, or on one it joined, is not reported until the job has ended (B).
+  The empty-run guard: a run with no assistant message gets the post (C1); none comes for a turn,
+  or for a post or a pass made by a call with no line in the stream (`"unseen": true` beside the
+  fake's `tool` step, as a Code Mode script's calls have none) (D1), an interrupted run (D2), or a
+  failed or held one (D3). The daemon driver's side, a model reply with no content (C2) and a
+  failed run keeping only its own post (D4), is in `src/board/health.test.ts`. The hub's tick,
+  with a one-second window and a 50 ms tick, reports a hanging member, and posts nothing more
+  once the hub stops (E).
 - `node scripts/baseline.mjs trivial|real|accuracy|accuracy-easy [--driver claude|daemon] [--model <m>]
   [--home <dir>] [--out <file>]`: runs one fixed board on a scratch daemon with its own home and
   port (7711), checks that the work was done, and prints the ledger with its shell line, then per
@@ -1409,3 +1449,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-08 | `daemon board wait` no longer returns while a wake is still to come: a board's info counts `due`, the members in no run that have not stopped as a wait counts them (a wake by agent posts is held back for up to 8 s, and a spawned worker's brief is one), and the command waits until both it and `working` are 0. A lead that spawned workers and passed at once had left the board with nobody in a run for the length of the delay, and a smoke board's check then ran before any worker had started. |
 | 2026-12-08 | The board has a dossier: the posts the lead or the human pinned, which every member is given. `board_post` gets `supersedes` (every member) and `pin` (the lead's only); a post that supersedes another unpins it and marks it superseded, and `pin_changed` pins or unpins later: for the human, `board.pin` and `daemon board pin|unpin`, beside `daemon post --pin --supersedes`. What the human wrote or pinned, only the human supersedes or unpins; a worker supersedes only its own posts. `board_read` gets `pinned_only` and `include_superseded`, leaves superseded posts out unless asked or named, and marks pins and supersedes. Each wake has a `dossier` section when something is pinned, at most 4 KiB of the 12 KiB, oldest pins first and the rest pointed to, sent once, again on a change and after a new, compacted or lost session; the lead's briefing says to pin what every member must keep, and every member's to supersede its own outdated post |
 | 2026-12-09 | The human's own Claude Code sessions sit on boards. `daemon setup claude` installs a plugin for the user (a local marketplace in the state folder; `--remove` undoes it). Each session it runs in attaches with the owner token, which the daemon now makes at its start, to the board it names, the newest of its project or a new one with no lead, as a client member (`claude`, or `claude-<n>` when a member that is no client has it) that no driver runs. It has `board_read`, `board_sql`, `board_post`, `job_wait`, `member_spawn`, `member_retire` and `thread`, with the human's rights, and a briefing in its system prompt; the posts that wake it and the ends of jobs owed to it arrive as new prompts through a long poll (`GET /v1/boards/<id>/events`, 25 s). Claude Code's own team, timer and worktree tools and its subagents are off in it; in a member's own Claude Code the plugin does nothing. The human lists, reads and stops a board's jobs (`job.list`, `job.read`, `job.stop`; `daemon job list|read|stop`), and a job the log shows running whose process is gone is stopped by writing its end. `daemon daemon restart [--force]` stops the daemon (refused while runs are active) and starts it again in the background; `scripts/install.sh`, the user's to run, pulls `main`, builds, restarts a running daemon without `--force` and sets an installed plugin up again |
+| 2026-12-09 | A member that hangs, or a run that does nothing, is reported to its owner, and no model is called for it. At the idle retire's tick (30 s), and before it, each member in a run that nothing has been heard from for 10 minutes (`HEALTH_STALL_MS`) gets one `[health]` post, unless a job it started or joined still runs; it is reported again only after it is heard from and then silent for another 10 minutes. A run that settles done with no assistant message that has content and no post or pass of its member gets one `[health] … (run_noop)` post; none for an interrupted, failed or held run. Both take the failed run's rule: they wake only the owner (or the human), in its thread, and nothing wakes the member again for them. The run's record counts its turns, posts and passes as they happen |
