@@ -727,14 +727,17 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     gets `DAEMON_RUN_TAG=<random hex>`, which everything it starts inherits; the record holds the tag.
     The driver looks below Claude Code every second and on Claude Code's output lines (at most every
     100 ms on Linux, 250 ms on macOS, with one more look at the end of that gap) and adds each
-    process it finds to the record.
+    process it finds to the record. That gap is timed on the monotonic clock (`performance.now()`),
+    so a change of the wall clock neither holds a line's look back nor sends one early.
   - The model's output as it is written (`--include-partial-messages`): Claude Code prints a
     `stream_event` line for each piece of a model call while it is written. One whose event is a
     `content_block_delta` with non-empty text (`text_delta`), thinking (`thinking_delta`) or a tool
     call's input (`input_json_delta`) tells the board the member is working (the sink's
-    `activity`), at most once every 100 ms (`TRACK_GAP_MS`) and once more at the end of that gap;
-    the board sets when it last heard from the member, in memory, for the silent-member check
-    (section 7, health). Nothing of it is written: no trace row, no board event, no wake, nothing
+    `activity`), at most once every 100 ms (`TRACK_GAP_MS`) and once more at the end of that gap,
+    a gap timed on the monotonic clock (`performance.now()`): a jump of the wall clock back does not
+    hold the next activity back for as long as the jump. The board sets when it last heard from the
+    member, in memory, for the silent-member check (section 7, health); that time stays on the wall
+    clock, since the check compares it with the times of stored events. Nothing of it is written: no trace row, no board event, no wake, nothing
     to trace followers. Such a line is read for that alone: no look below Claude Code, no turn, no
     session id; the `assistant`, `user` (replay) and `result` lines are handled as before.
   - Input: the `context` rows written at this run's start (the job ends and the wake, plus the
@@ -1645,7 +1648,12 @@ the plugin is installed, and prints the version and commit it installed.
   minutes ahead of the main thread's (T-G3c, `src/agent/tools/js.test.ts`); `monitor()`, run in the
   test's own process with a 1.5 s reconnect window, still tries for the whole window after its
   daemon is killed, and only then gives up with exit 2, when the wall clock jumps an hour ahead as
-  it says it lost the connection (T-G3d, `src/cli/monitor.test.ts`).
+  it says it lost the connection (T-G3d, `src/cli/monitor.test.ts`); `runClaude`, run alone with
+  the options a board gives it and the fake Claude writing a delta every 50 ms for 2.5 s, still
+  tells its sink of activity at least three times in the second after the wall clock jumps an hour
+  back at the stream's first activity (T-G3e, `src/board/drivers/claude.test.ts`). The look below
+  Claude Code after a line has no test of its own: the look every second still comes, at a moment a
+  test cannot place, so one could not tell the two apart under load.
 - The build's id. Its rules through `scripts/stamp-build.mjs --print`, in scratch repositories
   with the hash computed apart (`test/unit/stamp-build.test.ts`, T-FA0): clean, an edited tracked
   file, a second edit, an untracked file and its size and mtime, the same tree twice, no repository,
@@ -1806,3 +1814,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-09 | A test env's teardown leaves no process of its scratch home: after its children and the gated commands' pids, it sends SIGKILL to every process of the user's whose environment holds exactly `HOME=<its home>`, by reading `/proc` and asking no socket, and looks again until none is left or 2 s pass. A daemon the CLI started detached (`restart`, `upgrade`) used to outlive it |
 | 2026-12-09 | The daemon reads the build's id before it loads the code the id names. `src/cli/main.ts` keeps its path (the bin, what `restart` and `upgrade` start, the exec in place) and becomes the entry: its only static imports are `node:` modules and `version.js`; it calls `buildString()`, then loads the command, now `src/cli/cli.ts`, with a dynamic `import()`. So a build that finishes while a daemon starts leaves it an id older than its code, never newer, and the next `daemon daemon upgrade` acts; before, the daemon could name a build newer than the code it ran, and `upgrade` then did nothing. A compile by hand (`tsc -p tsconfig.build.json`) writes no id: build with `npm run build` |
 | 2026-12-09 | `daemon monitor`'s reconnect window (and `daemon new --follow`'s) is on the monotonic clock (`performance.now()`): a jump of the wall clock ahead no longer makes it give up at once, and one back no longer keeps it trying past the window. Its messages do not change |
+| 2026-12-09 | The Claude Code driver times its two gaps on the monotonic clock (`performance.now()`): the one between two activities it tells the board of, and the one between two looks below Claude Code on its output lines. A jump of the wall clock back used to hold the next activity back for as long as the jump, so a member that only streamed could be reported silent, and to hold a line's look back until the next look of every second. When the board last heard from a member, the silent-member check and the times of tool calls stay on the wall clock |

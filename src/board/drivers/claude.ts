@@ -291,13 +291,16 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
     let ending: Promise<unknown> | null = null;
     let countedMicros = 0; // of this run's cost, what its messages already carry
     let lastModel = "claude/unknown";
-    let trackedAt = 0;
+    // `trackedAt` and `heardAt` are on the monotonic clock (`performance.now()`), never yet at the
+    // start. They live in memory only and are compared only with it, so a change of the wall clock
+    // neither holds a look or an activity back nor sends one early.
+    let trackedAt = Number.NEGATIVE_INFINITY;
     let trackSoon: NodeJS.Timeout | undefined;
     // The model's output as it is written: told to the sink at most once a gap, and once more at its end.
-    let heardAt = 0;
+    let heardAt = Number.NEGATIVE_INFINITY;
     let heardSoon: NodeJS.Timeout | undefined;
     const heard = (): void => {
-      heardAt = Date.now();
+      heardAt = performance.now();
       o.sink.activity?.();
     };
     let recordPath: string | null = null;
@@ -359,7 +362,7 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
     /** Remembers what runs below Claude Code now, and rewrites the record when that grows. */
     const track = (): void => {
       if (child.pid === undefined || ending !== null) return;
-      trackedAt = Date.now();
+      trackedAt = performance.now();
       const table = processTable();
       const alive = new Map(table.map((p) => [p.pid, p.start]));
       for (const [pid, m] of known) if (alive.get(pid) !== m.start) known.delete(pid); // ended
@@ -433,7 +436,7 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
       // Claude Code, no new turn).
       if (m["type"] === "stream_event") {
         if (finished || !isOutputDelta(m)) return;
-        const gap = heardAt + TRACK_GAP_MS - Date.now();
+        const gap = heardAt + TRACK_GAP_MS - performance.now();
         if (gap <= 0) heard();
         else heardSoon ??= setTimeout(() => {
           heardSoon = undefined;
@@ -442,7 +445,7 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
         return;
       }
       // Throttled, with a look at the end of the gap, so a line right after another is not missed.
-      const wait = trackedAt + TRACK_GAP_MS - Date.now();
+      const wait = trackedAt + TRACK_GAP_MS - performance.now();
       if (wait <= 0) track();
       else trackSoon ??= setTimeout(() => {
         trackSoon = undefined;

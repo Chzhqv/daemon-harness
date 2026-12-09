@@ -8,9 +8,9 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { startFakeModel, type FakeModel } from "../../../test/helpers/fake-model.js";
-import { claudeDeniedTools, type ClaudeDriverConfig, type ResolvedModel } from "../../config.js";
+import { CLAUDE_DEFAULT_PERMISSION_MODE, claudeAllowedTools, claudeDeniedTools, type ClaudeDriverConfig, type ResolvedModel } from "../../config.js";
 import { DaemonHandler, type DaemonControl } from "../../daemon/handler.js";
 import { openHttpDoor, type HttpDoor } from "../../daemon/http.js";
 import { openMemberApi, type MemberApi } from "../../daemon/member-api.js";
@@ -23,8 +23,9 @@ import type { BoardLedger } from "../../proto/board.js";
 import type { BoardRuntime } from "../board.js";
 import { BoardHub } from "../hub.js";
 import { BoardStore } from "../store.js";
-import { claudeArgs } from "./claude.js";
+import { claudeArgs, runClaude } from "./claude.js";
 import * as claudeModule from "./claude.js";
+import { memberBaseEnv } from "./claude-plugin.js";
 import { boardTool, boardToolSchemas, memberPrompt } from "../member.js";
 import { Desktop, type DesktopRunner } from "../../desktop/desktop.js";
 import { NO_WAKE_DELAY } from "../../../test/helpers/wake-delay.js";
@@ -194,6 +195,56 @@ describe("the model's output as it is written", () => {
     ]) {
       expect(isDelta(l)).toBe(false);
     }
+  });
+
+  it("T-G3e. the gap between two activities is on the monotonic clock: with the wall clock moved an hour back once the stream has begun, a delta every 50 ms still tells the sink of activity at least three times in the next second", async () => {
+    // runClaude alone, with the options a board gives it: the board's own clocks would hide this.
+    await script({ w1: [[{ stream: { ms: 2500, every: 50 } }, { text: "done" }]] });
+    const wall = Date.now.bind(Date);
+    let moved: { mockRestore(): void } | undefined;
+    let movedAt: number | null = null;
+    const heard: number[] = [];
+    let r: claudeModule.ClaudeRunResult;
+    try {
+      r = await runClaude({
+        command: FAKE,
+        permissionMode: CLAUDE_DEFAULT_PERMISSION_MODE,
+        allowedTools: claudeAllowedTools(claudeConfig),
+        deniedTools: claudeDeniedTools(paths),
+        cwd: work,
+        baseEnv: memberBaseEnv(),
+        env: { DAEMON_BOARD: "b1", DAEMON_MEMBER: "w1", TMPDIR: root },
+        codeMode: true,
+        leanSession: false,
+        systemPrompt: "You are @w1.",
+        input: "write",
+        processGroupsDir: paths.processGroupsDir,
+        resultGraceMs: 500,
+        onFeed: () => {},
+        signal: new AbortController().signal,
+        sink: {
+          session: () => {},
+          assistant: () => {},
+          toolResult: () => {},
+          activity: () => {
+            heard.push(performance.now());
+            // The first activity is the stream's first delta: it has begun, and nothing more is due
+            // yet. The wall clock jumps an hour back.
+            if (moved === undefined) {
+              movedAt = performance.now();
+              moved = vi.spyOn(Date, "now").mockImplementation(() => wall() - 60 * 60_000);
+            }
+          },
+        },
+      });
+    } finally {
+      moved?.mockRestore();
+    }
+    expect(r.reason).toBe("done");
+    expect(movedAt).not.toBeNull();
+    // On the monotonic clock: the activities in the second after the jump, while the stream goes on.
+    const next = heard.filter((t) => t > movedAt! && t <= movedAt! + 1000);
+    expect(next.length).toBeGreaterThanOrEqual(3);
   });
 });
 
