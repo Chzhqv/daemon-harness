@@ -20,7 +20,11 @@ export interface DaemonControl {
   readonly info: { version: string; build: string; pid: number; started_ms: number };
   readonly connections: number;
   readonly stopping: boolean;
-  /** Stops the daemon. With reason "restart" it first waits for the members in a run, unless `force`. */
+  /**
+   * Stops the daemon. With reason "upgrade" it first waits for the members in a run, unless `force`,
+   * and then starts again in the same process; with "restart" it does not wait. Both leave the note
+   * of what they cut for the next daemon. The first call decides: a later one waits for it.
+   */
   shutdown(reason: string | null, force?: boolean): void;
 }
 

@@ -47,6 +47,12 @@ export interface RunDaemonOptions {
  * it is over is stopped at the next start.
  */
 export const INTERRUPT_CAP_MS = STOP_GRACE_MS + GONE_WAIT_MS + 1000;
+/**
+ * What `runDaemon` resolves with after an upgrade's shutdown: the daemon has stopped, its lock is
+ * given back, and the process must start it again in place (`execInPlace`). 75 is EX_TEMPFAIL, so a
+ * script that only exits with it says the stop was not the end.
+ */
+export const REEXEC = 75;
 /** How long ended connections get to close before they are destroyed. */
 const END_CONNECTIONS_MS = 500;
 
@@ -85,8 +91,33 @@ function writeStdout(text: string): Promise<void> {
 }
 
 /**
- * Runs the daemon until it has shut down. Resolves with the exit code: 0, or 1 when a failure it
- * cannot go on from ended it (`fail`). Rejects only when startup fails, after giving the lock back.
+ * Starts the daemon again in this process, after `runDaemon` resolved with `REEXEC`: the same Node
+ * (`process.execPath`) with the same exec arguments, script, arguments and environment, so the pid
+ * stays and whatever the script's path holds now is loaded. `runDaemon` never does it itself, as
+ * tests call it in their own process; `daemon daemon run` does, and a test's daemon script may. Never
+ * returns: when the exec fails, it is logged to `daemon.log` and the process exits 1.
+ */
+export function execInPlace(home?: string): never {
+  // execve's arguments start with the program's own name, as a process's argv does.
+  const args = [process.execPath, ...process.execArgv, ...process.argv.slice(1)];
+  let failure: unknown = new Error("process.execve is not available on this platform");
+  try {
+    process.execve?.(process.execPath, args, process.env);
+  } catch (err) {
+    failure = err;
+  }
+  try {
+    appendFileSync(statePaths(home).log, `${JSON.stringify({ at: new Date().toISOString(), msg: `upgrade: the exec in place failed, so the daemon is not running: ${describe(failure)}` })}\n`);
+  } catch {
+    // the log is the last place a failure can be reported
+  }
+  process.exit(1);
+}
+
+/**
+ * Runs the daemon until it has shut down. Resolves with the exit code: 0, 1 when a failure it cannot
+ * go on from ended it (`fail`), or `REEXEC` after an upgrade's shutdown, when the process must start
+ * the daemon again in place. Rejects only when startup fails, after giving the lock back.
  */
 export async function runDaemon(options: RunDaemonOptions = {}): Promise<number> {
   const paths = statePaths(options.home);
@@ -257,42 +288,51 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
   };
 
   /**
-   * A restart's drain: from now no board starts a run, and it waits up to `maxMs` until no member is
-   * in a run, serving as before meanwhile. Then it writes the note of whose runs and jobs the restart
-   * cuts, for the next daemon: on every restart, even when it names nobody. Never throws.
+   * Before a restart or an upgrade stops the daemon: from now no board starts a run, and it waits up
+   * to `maxMs` (0: not at all) until no member is in a run, serving as before meanwhile. Then it
+   * writes the note of whose runs and jobs the stop cuts, for the next daemon: every time, even when
+   * it names nobody. Never throws.
    */
-  const drainForRestart = async (maxMs: number): Promise<void> => {
+  const drainForRestart = async (kind: "restart" | "upgrade", maxMs: number, force: boolean): Promise<void> => {
     await startupSettled;
     const started = performance.now();
     const working = hub?.working ?? 0;
-    log(`restart: ${working} member(s) working; ${maxMs > 0 ? `waiting up to ${maxMs / 1000} s for their runs to end, starting no new run` : "--force: not waiting"}`);
+    const how =
+      maxMs > 0 ? `waiting up to ${maxMs / 1000} s for their runs to end, starting no new run`
+      : working > 0 && force ? `${kind === "upgrade" ? "--now" : "--force"}: not waiting`
+      : "not waiting";
+    log(`${kind}: ${working} member(s) working; ${how}`);
     let cut: RestartCut[] = [];
     try {
       if (hub !== null) cut = await hub.drain(maxMs);
     } catch (err) {
-      log(`restart: the drain failed: ${describe(err)}`);
+      log(`${kind}: the drain failed: ${describe(err)}`);
     }
-    log(`restart: the drain took ${((performance.now() - started) / 1000).toFixed(1)} s; ${describeCut(cut)}`);
+    log(`${kind}: the drain took ${((performance.now() - started) / 1000).toFixed(1)} s; ${describeCut(cut)}`);
     try {
       writeRestartNote(paths.stateDir, { from: buildString(), members: cut });
     } catch (err) {
-      log(`restart: could not write the note for the next daemon: ${describe(err)}`);
+      log(`${kind}: could not write the note for the next daemon: ${describe(err)}`);
     }
   };
 
   let shutdownPromise: Promise<void> | null = null;
+  /** Set by an upgrade's shutdown: once stopped, the process starts the daemon again in place. */
+  let reexec = false;
   /**
-   * Stops the daemon, once: a later call, of any kind, waits for the first. A restart (`drainMs`)
-   * drains first, up to `drainMs` (0: not at all), and stops serving only after that; anything else
-   * stops at once.
+   * Stops the daemon, once: a later call, of any kind, waits for the first. A restart or an upgrade
+   * (`then`) drains first, up to `drainMs` (0: not at all), writes the note for the next daemon, and
+   * stops serving only after that; an upgrade then has the process start the daemon again in place
+   * (`REEXEC`). Anything else stops at once.
    */
-  const shutdown = (reason: string, restart?: { drainMs: number }): Promise<void> => {
+  const shutdown = (reason: string, then?: { kind: "restart" | "upgrade"; drainMs: number; force: boolean }): Promise<void> => {
     if (shutdownPromise !== null) return shutdownPromise;
-    if (restart === undefined) {
+    if (then === undefined) {
       stopping = true;
       shutdownPromise = teardown(reason);
     } else {
-      shutdownPromise = drainForRestart(restart.drainMs).then(() => {
+      reexec = then.kind === "upgrade";
+      shutdownPromise = drainForRestart(then.kind, then.drainMs, then.force).then(() => {
         stopping = true;
         return teardown(reason);
       });
@@ -396,8 +436,11 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
         get stopping(): boolean {
           return stopping;
         },
+        // An upgrade drains unless forced, then starts the daemon again in this process; a restart
+        // never drains, and the CLI starts the next daemon. Both leave the note. Anything else stops.
         shutdown(reason: string | null, force = false): void {
-          if (reason === "restart") void shutdown(reason, { drainMs: force ? 0 : RESTART_DRAIN_MS });
+          if (reason === "upgrade") void shutdown(reason, { kind: "upgrade", drainMs: force ? 0 : RESTART_DRAIN_MS, force });
+          else if (reason === "restart") void shutdown(reason, { kind: "restart", drainMs: 0, force });
           else void shutdown(reason ?? "requested");
         },
       };
@@ -506,6 +549,12 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
     await stopped;
   } finally {
     removeHandlers();
+  }
+  // An upgrade that stopped cleanly: the stores are closed and the lock is given back ("stopped").
+  // A failure the daemon could not go on from wins: it exits 1, and nothing starts it again here.
+  if (reexec && exitCode === 0) {
+    log(`upgrade: starting the daemon again in place, as pid ${process.pid}`);
+    return REEXEC;
   }
   return exitCode;
 }

@@ -6,7 +6,7 @@
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { runDaemon } from "../daemon/main.js";
+import { REEXEC, execInPlace, runDaemon } from "../daemon/main.js";
 import { statePaths } from "../paths.js";
 import { parseThreadId, type ThreadId } from "../proto/ids.js";
 import { createThread, daemonRestart, daemonStatus, daemonStop, describeError, threadShow, type Output } from "./commands.js";
@@ -626,6 +626,8 @@ async function daemonRun(output: Output): Promise<never> {
     output.err(`daemon daemon run: ${describeError(err)}`);
     process.exit(1);
   }
+  // An upgrade: the daemon starts again in this process, from what its files hold now.
+  if (code === REEXEC) execInPlace();
   process.exit(code);
 }
 

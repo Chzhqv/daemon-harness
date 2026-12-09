@@ -428,7 +428,7 @@ describe("runDaemon in a real process", { timeout: 90_000 }, () => {
     await waitFor("the client to see the close", () => client.isClosed);
   });
 
-  it("a restart waits for the member in a run: the daemon serves meanwhile, a SIGTERM waits for the drain, and it stops once the run has settled done, with a note that names nobody", async () => {
+  it("an upgrade that is not forced waits for the member in a run: the daemon serves meanwhile, a SIGTERM waits for the drain, and it stops once the run has settled done, with a note that names nobody, and reports that it must start again in place", async () => {
     const env = await makeEnv();
     scriptGatedRun(env);
     const daemon = startDaemon(env);
@@ -437,7 +437,7 @@ describe("runDaemon in a real process", { timeout: 90_000 }, () => {
     await waitFor("the gated command to start", () => started(env));
     expect((await client.call("daemon.status", {})).members_working).toBe(1);
 
-    expect(await client.call("daemon.shutdown", { force: false, reason: "restart" })).toEqual({});
+    expect(await client.call("daemon.shutdown", { force: false, reason: "upgrade" })).toEqual({});
     daemon.proc.kill("SIGTERM");
     await sleep(1_200);
     // Still up, and serving as before: a new connection, the status, a new board.
@@ -448,11 +448,14 @@ describe("runDaemon in a real process", { timeout: 90_000 }, () => {
     expect(second.board.title).toBe("made while it drains");
 
     release(env);
-    expect(await daemon.exited).toEqual({ code: 0, signal: null });
+    // The script only exits with what runDaemon resolved: REEXEC, as `daemon daemon run` would exec.
+    expect(await daemon.exited).toEqual({ code: 75, signal: null });
     const log = readFileSync(env.paths.log, "utf8");
-    expect(log).toContain(`"msg":"restart: 1 member(s) working; waiting up to 300 s for their runs to end, starting no new run"`);
-    expect(log).toMatch(/"msg":"restart: the drain took \d+\.\d s; it cuts nothing"/);
-    expect(log).toContain(`"msg":"shutting down: restart"`);
+    expect(log).toContain(`"msg":"upgrade: 1 member(s) working; waiting up to 300 s for their runs to end, starting no new run"`);
+    expect(log).toMatch(/"msg":"upgrade: the drain took \d+\.\d s; it cuts nothing"/);
+    expect(log).toContain(`"msg":"shutting down: upgrade"`);
+    const msgs = log.split("\n").filter((l) => l !== "").map((l) => (JSON.parse(l) as { msg: string }).msg);
+    expect(msgs.slice(-2)).toEqual(["stopped", `upgrade: starting the daemon again in place, as pid ${daemon.pid}`]);
     expect(JSON.parse(readFileSync(join(env.paths.stateDir, "restart.json"), "utf8"))).toEqual({ from: expect.stringMatching(/^0\.1\.0/), members: [] });
     // The run ended by itself before the daemon stopped: done, its cursor moved.
     const store = BoardStore.open(env.paths.db);
@@ -462,6 +465,25 @@ describe("runDaemon in a real process", { timeout: 90_000 }, () => {
     } finally {
       store.close();
     }
+  });
+
+  it("a restart does not wait, even when not forced: it cuts the member in a run at once, names it in the note, and stops with 0, starting nothing in place", async () => {
+    const env = await makeEnv();
+    scriptGatedRun(env);
+    const daemon = startDaemon(env);
+    const client = await waitReady(env, daemon);
+    const created = await client.call("board.create", { cwd: env.work, lead: true, text: "run it" });
+    await waitFor("the gated command to start", () => started(env));
+
+    expect(await client.call("daemon.shutdown", { force: false, reason: "restart" })).toEqual({});
+    const exit = await Promise.race([daemon.exited, sleep(8_000).then(() => "still running after 8 s")]);
+    expect(exit).toEqual({ code: 0, signal: null });
+    const log = readFileSync(env.paths.log, "utf8");
+    expect(log).toContain(`"msg":"restart: 1 member(s) working; not waiting"`);
+    expect(log).toMatch(/"msg":"restart: the drain took 0\.\d s; it cuts \S+ @lead run 1 jobs j\d+"/);
+    expect(log).not.toContain("starting the daemon again in place");
+    const note = JSON.parse(readFileSync(join(env.paths.stateDir, "restart.json"), "utf8")) as { members: unknown[] };
+    expect(note.members).toEqual([{ board: created.board.id, handle: "lead", run: 1, jobs: [expect.any(Number)] }]);
   });
 
   it("refuses thread.create during shutdown with -32005 (or has closed the connection)", async () => {

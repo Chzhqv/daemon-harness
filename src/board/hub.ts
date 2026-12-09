@@ -51,11 +51,14 @@ export interface BoardHubOptions {
  */
 export const IDLE_CHECK_MS = 30_000;
 
-/** How long a restart waits for the members in a run to settle before it cuts their runs. */
+/**
+ * How long an upgrade that is not forced waits, in the daemon, for the members in a run to settle
+ * before it cuts their runs. A restart does not wait.
+ */
 export const RESTART_DRAIN_MS = 5 * 60_000;
 /** How often the drain looks whether a member is still in a run. */
 export const DRAIN_LOOK_MS = 500;
-/** The note a restart leaves the next daemon, in the state folder: what it cut. */
+/** The note a restart or an upgrade leaves the next daemon, in the state folder: what it cut. */
 export const RESTART_NOTE_FILE = "restart.json";
 
 const RestartNoteSchema = z.object({
@@ -150,7 +153,7 @@ export class BoardHub {
   #idleTimer: NodeJS.Timeout | undefined;
   readonly #idleChecking = new Set<BoardId>();
   readonly #boards = new Map<BoardId, BoardRuntime>();
-  /** Set by the drain before a restart: from then on no board starts a run or retires an idle worker. */
+  /** Set by the drain before a restart or an upgrade: from then on no board starts a run or retires an idle worker. */
   #draining = false;
   readonly #resolveOption: boolean;
   /** The job engine of every board: each command a member runs is one of its jobs. */
@@ -417,19 +420,20 @@ export class BoardHub {
     return n;
   }
 
-  /** Whether the daemon drains for a restart. */
+  /** Whether the daemon drains for a restart or an upgrade. */
   get draining(): boolean {
     return this.#draining;
   }
 
   /**
-   * The drain before a restart. From now on no board starts a run (what would wake a member stays in
-   * the log) or retires an idle worker; members in a run go on, and are still given what comes for
-   * them. It waits until no member of any board is in a run, at most `maxMs`: it looks every
-   * `DRAIN_LOOK_MS`, and first before any wait, so an idle hub returns at once. Returns what the
-   * restart then cuts: each member still in a run, with the run, and each with a job it started
-   * still running, with those jobs. The window is on the monotonic clock, so a change of the wall
-   * clock neither ends it early nor makes it longer.
+   * The drain before a restart or an upgrade stops the daemon. From now on no board starts a run
+   * (what would wake a member stays in the log) or retires an idle worker; members in a run go on,
+   * and are still given what comes for them. It waits until no member of any board is in a run, at
+   * most `maxMs` (0 for a restart or a forced upgrade): it looks every `DRAIN_LOOK_MS`, and first
+   * before any wait, so an idle hub returns at once. Returns what the stop then cuts: each member
+   * still in a run, with the run, and each with a job it started still running, with those jobs.
+   * The window is on the monotonic clock, so a change of the wall clock neither ends it early nor
+   * makes it longer.
    */
   async drain(maxMs: number): Promise<RestartCut[]> {
     this.#draining = true;
