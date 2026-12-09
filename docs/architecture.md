@@ -62,7 +62,7 @@ Rules everything else follows:
 | `proto/`  | `board.ts`, `events.ts`, `rpc.ts`, `ids.ts`                | Zod schemas: board, trace and thread events; RPC methods and errors                                 |
 | `rpc/`    | `server.ts`, `client.ts`, `framing.ts`, `unix.ts`          | JSON-RPC 2.0, newline-framed, over a 0600 Unix socket                                               |
 | `store/`  | `event-log.ts`, `thread-dir.ts`                                | Milestone-1 thread logs (fdatasynced JSONL)                                                         |
-|             | `config.ts`, `paths.ts`, `version.ts`                        | `~/.daemon/config.toml`; state paths; version                                                     |
+|             | `config.ts`, `paths.ts`, `version.ts`                        | `~/.daemon/config.toml`; state paths; version, and the build's id (`buildString()`, read from `dist/build.json`) |
 
 **The desktop app (`app/`)** is a separate package. It holds no board logic: it calls the same RPC
 methods as the CLI, over the network door.
@@ -1340,8 +1340,9 @@ as after any stop (section 6).
 
 `daemon daemon upgrade [--now] [--wait <s>] [--always]` has the daemon start again in place, with
 the same pid (section 6, The exec in place):
-- Unless `--always`, a daemon that runs this CLI's build (`buildString()`) is left as it is: `daemon
-  already runs this build (<build>)`, exit 0.
+- Unless `--always`, a daemon that runs this CLI's build (`buildString()`: what `npm run build`
+  wrote into `dist/build.json`, The build's id below) is left as it is: `daemon already runs this
+  build (<build>)`, exit 0.
 - Unless `--now`, it is refused while a thread's run is active (exit 1, `1 run(s) active; an upgrade
   interrupts them. Use --now to upgrade anyway (daemon daemon upgrade --now), or wait for them`),
   and while members are in a run it says once `1 member(s) working; upgrading once they settle
@@ -1361,6 +1362,32 @@ the same pid (section 6, The exec in place):
 
 `daemon daemon status` adds to its `build:` line ` · differs from this CLI (<build>); run `daemon
 daemon upgrade`` when the daemon runs another build than the CLI's; `--json` is as it was.
+
+**The build's id** is made by the build and read from it, never from git at run time:
+- `npm run build` runs `node scripts/stamp-build.mjs tsc -p tsconfig.build.json`. The stamp takes
+  the id of the tree before the compile, runs `tsc`, and only once `tsc` exits 0 writes
+  `dist/build.json` (`{"build":"<id>"}`, a temporary file renamed into place); it prints `build <id>
+  written to dist/build.json`. `tsconfig.build.json` has `noEmitOnError`, so a compile that fails
+  fails the build and leaves `dist/` and `dist/build.json` as they were. A stamp that cannot write
+  the file fails the build too. The id may be older than the code it names, never newer: a source
+  changed during a build gives the next build another id. `node scripts/stamp-build.mjs --print`
+  prints a folder's id and writes nothing.
+- The id is `<version>+<rev>`: `package.json`'s version (`VERSION`) and `git rev-parse --short=7
+  HEAD`. When `git status --porcelain=v1 -z --untracked-files=all` prints anything (untracked files
+  count) it is `<version>+<rev>.dirty-<hash>`: the top 32 bits, as 8 hex digits, of a 64-bit FNV-1a
+  over that status, then `git diff HEAD --binary`, then each untracked file's size (8 bytes) and
+  mtime in nanoseconds (16 bytes), little-endian. Every git call passes `--no-optional-locks`, so
+  reading the status never rewrites the index. Without git, outside a repository or before its first
+  commit the id is the version alone.
+- `buildString()` (`src/version.ts`) reads `<package root>/dist/build.json`, the same file from `src/`
+  and from `dist/`, and takes an id of 1 to 80 characters of `[0-9A-Za-z.+-]`, since it names the
+  folder under `builds/`; a missing, unreadable or invalid file gives `VERSION` alone. Each process
+  reads it once and keeps it. The daemon's first read is its start line, after the lock and before
+  it serves, so a build while it runs changes no id it gives; the new image of an exec in place reads
+  the file again at its own start. Every reader takes it from there: the CLI's `upgrade` and
+  `status`, and the daemon's start line, QuickJS pin and prune, note (`from`) and `initialize`.
+- So a rebuild of uncommitted changes is a new build to `upgrade`, and a `git pull` with no build is
+  none until it is built.
 
 `scripts/install.sh` is for the user to run, never a test or an agent against the user's own
 checkout: in its own checkout (or `DAEMON_SRC`), clean and on `main`, it pulls with `--ff-only`,
@@ -1434,8 +1461,10 @@ the plugin is installed, and prints the version and commit it installed.
   members, and again after a `compact_boundary`, a new session and a lost session (E) in
   `drivers/claude-dossier`; the human's RPC and CLI (H) in `src/cli/pin.test.ts`; and the two
   briefing lines in `dossier-briefing`.
-- `test/setup/build.ts` builds `dist/` once before any test file. Tests start the built CLI, and
-  three files used to build it themselves while others ran it, which now and then failed tests.
+- `test/setup/build.ts` builds `dist/` once before any test file, `dist/build.json` with it. Tests
+  start the built CLI, and three files used to build it themselves while others ran it, which now
+  and then failed tests. Only it builds in the repository: a test that needs another build makes a
+  scratch copy of its own (below).
 - `test/setup/node-version.ts` stops a run on Node < 26 with one message. `test/setup/leak-guard.ts`
   gives each test file its own TMPDIR and fails the file if any process still carries it (or runs
   inside it) afterwards, then kills it (Linux).
@@ -1534,6 +1563,20 @@ the plugin is installed, and prints the version and commit it installed.
   apart, sends the upgrade once no member works and starts a daemon itself after 1.5 s of no
   answer (T4); a stop during its wait stops the daemon at once (T5); the status line's build
   note, the same build, a thread's run, `--wait 0` and a bad `--wait`.
+- The build's id. Its rules through `scripts/stamp-build.mjs --print`, in scratch repositories
+  with the hash computed apart (`test/unit/stamp-build.test.ts`, T-FA0): clean, an edited tracked
+  file, a second edit, an untracked file and its size and mtime, the same tree twice, no repository,
+  no git, no commit, and an index left byte for byte where a plain `git status` rewrites it. The
+  user's flow in a scratch copy of the package (`src`, `scripts`, the `tsconfig`s, `package.json`,
+  `.gitignore`, a link to `node_modules`) that is a git repository of its own, with its own `npm run
+  build`, its CLI (`createEnv({ cli })`) and its daemon in a scratch home
+  (`src/cli/build-id.test.ts`), each `upgrade` without `--always`: an uncommitted edit, built, is
+  upgraded into, with the same pid, `<old>.dirty-<8 hex>`, the edited start line and only that
+  build pinned, and the same tree built again is the same build (T-FA1); a commit with no build is
+  no upgrade and `status` says nothing differs, then built it is (T-FA2); a build with a type error
+  fails and leaves the compiled file and `dist/build.json` byte for byte (T-FA3); the daemon keeps
+  the id of its start when the file is rewritten (T-FA4). `scripts/install.sh` prints no line of
+  its own after an upgrade that succeeded (`test/unit/install-script.test.ts`).
 - The `js` tool's QuickJS pin (`src/daemon/pin.test.ts`, real daemons started from a script file):
   a daemon run from a copy of `dist/` whose `node_modules` hold no QuickJS, with the folder it was
   copied from removed, answers a `js` call (T12); the copy holds only what the worker loads, as
@@ -1668,3 +1711,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-09 | A restart waits for working members. `daemon daemon restart` is no longer refused while members work: the daemon drains, starting no run on any board and retiring no idle worker, and waits until no member is in a run, at most 5 minutes (`RESTART_DRAIN_MS`, looking every 500 ms, first at once), serving as before meanwhile; `--force` does not wait, and a stop asked for during the drain waits for it. Before it stops it writes `restart.json`, the members whose run it cuts or whose jobs it stops; the next daemon reads and deletes it and, before scheduling any board, gives each of them one `[restart]` system post in `#general` that wakes only it, so its first run has the post, the ends of its jobs and its cut run's posts in one wake. The command is still refused while a thread's run is active, unless `--force` |
 | 2026-12-09 | Members make topic threads. Every lead and worker of both drivers, and the human's own session, has `thread`: `new` (slug, participants, title), `rename` (new event `thread_renamed`; no title clears it) and `archive` (`thread_archived`, or `thread_reopened` with `archived: false`). A worker makes only threads with explicit participants and renames or archives only its own; `#main` and `#general` are never archived; `new` without `participants` is refused for every caller. The reply is what was done and the thread as the threads section lists it (`created #pair (t3) · @lead @w1 @w2`). Leads and the session are told to make topic threads with it, workers too, with their limits, and the pair recipe puts the builder and the reviewer in one topic thread. The session's plugin still answers `join`, `board_new` and `board_switch` and sends the rest to the daemon. The human has it as `board.thread` (`daemon board thread new|rename|archive`); `daemon board watch` says `thread #x archived` and `thread #x reopened`, and the app's note on an archived thread "Archived. A post here opens it again." |
 | 2026-12-09 | Restart and upgrade are split. `daemon daemon restart` waits for nobody: it is refused while a member is in a run, unless `--force`, and the daemon does not drain for it. `daemon daemon upgrade [--now] [--wait <s>] [--always]` waits in the CLI for the members' runs (the status every 2 s, up to 30 minutes, asking the daemon nothing else, so Ctrl-C leaves it as it was), then asks for a forced upgrade: the daemon writes the note, stops, and `daemon daemon run` starts it again in place with `process.execve` when `runDaemon` resolves `REEXEC` (the same Node, exec arguments, script, arguments and environment, so the same pid and the new build); when no daemon answers for 1.5 s the CLI starts one. `daemon daemon status` says when the daemon runs another build. An upgrade that is not forced still drains in the daemon, on the monotonic clock, though no command asks for it. A Claude Code member's model output as it is written (`--include-partial-messages`) counts as activity for the silent-member check, in memory only, and nothing of it is recorded. The `js` tool's QuickJS is copied per build into `<state>/builds/<build>/` at the start and loaded from there. `scripts/install.sh` upgrades instead of restarting |
+| 2026-12-09 | The build's id comes from the build. `npm run build` runs `tsc` through `scripts/stamp-build.mjs`, which takes the id of the tree before the compile (`<version>+<rev>`, with `.dirty-<hash>` when the tree differs from HEAD, untracked files included; git read with `--no-optional-locks`) and writes it to `dist/build.json` only once `tsc` has succeeded; `tsconfig.build.json` has `noEmitOnError`, so a failed compile leaves `dist/` and its id as they were. `buildString()` reads that file once per process, with no git call, so `daemon daemon upgrade` acts after a rebuild of uncommitted changes and does nothing after a `git pull` with no build, where it used to do the opposite of both. `scripts/install.sh` no longer prints its own `daemon upgraded` after the CLI's line |

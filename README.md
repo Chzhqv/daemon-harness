@@ -319,7 +319,7 @@ Always put the pinned Node first: `export PATH=$PWD/.tools/node/bin:$PATH` (Node
 | `npm test`                | unit tests                                           |
 | `npm run test:acceptance` | builds, then runs the acceptance tests               |
 | `DAEMON_REAL_CLAUDE=1 npx vitest run --config vitest.real.config.ts` | the Claude Code driver against the real `claude` (costs a few cents) |
-| `npm run build`           | builds `dist/`; the binary is `dist/cli/main.js` |
+| `npm run build`           | builds `dist/`, then writes the build's id into `dist/build.json` (not when the compile fails, which leaves `dist/` as it was); the binary is `dist/cli/main.js` |
 | `npm run test:escape`     | the escape tests: what a member's process can outlive (known holes are marked) |
 | `npm run release-check`   | all of the above except the real-Claude suite, one line per stage and a final PASS or FAIL; add `-- --real` for the real-Claude suite and `-- --baselines` for the three smoke boards, with `--accuracy` added for the optional `accuracy` benchmark (a few cents each); a stage that leaves a process behind fails |
 | `node scripts/baseline.mjs trivial\|real\|accuracy\|accuracy-easy` | runs one fixed board on a scratch daemon (its own home, port 7711) and prints its ledger, with the share of shell commands that start with `cd`, the board's job counts (started, moved to the background, `job_joined` events, calls that joined, ends sent as a message), failed tool calls by kind and how the shell was used (`accuracy`: three workers in worktrees, checked by hidden tests, with the cause of a failure); `trivial`, `real` and `accuracy-easy` are smoke checks that the harness did not break a real board, and `trivial` and `real` are compared before and after a change that should save tokens; `accuracy` is an optional benchmark, run on request, and no pass rate decides anything (a few cents) |
@@ -354,6 +354,12 @@ it works. The diary shows the whole story; its header counts the cost and tokens
   (`daemon new`) is active, unless `--now`, and does nothing when the daemon already runs this
   build, unless `--always`. `daemon daemon status` says on its `build:` line when the daemon runs
   another build than the CLI's.
+- The build is what `npm run build` wrote into `dist/build.json`: `<version>+<rev>`, with
+  `.dirty-<hash>` for a build of a tree that differs from HEAD, untracked files included. So a
+  rebuild of uncommitted changes is a new build for `daemon daemon upgrade`, and a `git pull` with
+  no build is none. `scripts/install.sh` checks only tracked files for a clean checkout, so an
+  untracked file in it gives a `.dirty-…` id, which `daemon daemon status` shows and which is
+  harmless.
 - `daemon daemon restart` stops the daemon and starts a new one in the background, with a new pid,
   its output appended to `~/.local/state/daemon-harness/daemon.log`. It waits for nobody: while a
   member is in a run, or a thread's run is active, it is refused unless `--force`, which cuts them
