@@ -422,11 +422,13 @@ export function deliverable(handle: Handle, env: BoardEnvelope, fold: BoardFold)
 
 /**
  * True when the post wakes `handle`: it names `handle` in its `wake` list, or names `all` and
- * `handle` (not the human) was in its thread when it was posted. A post never wakes its author.
+ * `handle` was in its thread when it was posted. `all` wakes neither the human nor a client (the
+ * human's own session): only a post that names them does. A post never wakes its author.
  */
 export function postWakes(fold: BoardFold, handle: Handle, post: { seq: BoardSeq; author: Handle; thread: number; wake: readonly Handle[] }): boolean {
   if (post.author === handle) return false;
-  return post.wake.includes(handle) || (handle !== HUMAN && post.wake.includes(ALL) && fold.wasParticipant(post.thread, handle, post.seq));
+  if (post.wake.includes(handle)) return true;
+  return !fold.isHumanLike(handle) && post.wake.includes(ALL) && fold.wasParticipant(post.thread, handle, post.seq);
 }
 
 /**

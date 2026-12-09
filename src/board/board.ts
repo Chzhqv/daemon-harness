@@ -624,6 +624,36 @@ export class BoardRuntime {
   }
 
   /**
+   * The member the human's own Claude Code session is on this board: a client, which no driver
+   * runs. `preferred` when nobody has had it or it is such a client already, so every session that
+   * asks for the same handle is the same member; otherwise the next `<base>-<n>` that is. Added
+   * the first time, by its own `member_added`. Returns the handle.
+   */
+  ensureClient(preferred: Handle): Handle {
+    this.#notArchived();
+    if (!isMemberHandle(preferred)) {
+      throw new BoardError("EINVALID", `handle "${preferred}" is not allowed: use lowercase letters, digits, - and _, start with a letter, at most 32 characters, and not human, system or all`);
+    }
+    const usable = (h: Handle): boolean => {
+      if (this.#spawning.has(h)) return false;
+      const m = this.fold.members.get(h);
+      return m === undefined || (m.retired === null && m.permission === "client" && m.driver === null);
+    };
+    const handle = usable(preferred) ? preferred : nextFreeHandle(preferred, (h) => !usable(h));
+    if (handle === null) throw new BoardError("EINVALID", `no free handle for @${preferred}; pick another name`);
+    if (!this.fold.members.has(handle)) {
+      this.#commit([{ type: "member_added", handle, driver: null, permission: "client", owner: null, cwd: this.fold.cwd, options: {} }]);
+    }
+    return handle;
+  }
+
+  /** True when `handle` is an active client of this board: the member of the human's own session. */
+  isClient(handle: Handle): boolean {
+    const m = this.fold.members.get(handle);
+    return m !== undefined && m.retired === null && m.permission === "client" && m.driver === null;
+  }
+
+  /**
    * The handle a new member asked for as `requested` gets: itself when nobody has had it; the next
    * free `<base>-<n>` when a retired member has it, for a retired handle is never reused. One held by
    * an active member, or by a spawn under way, is refused, so a spawn tried again never makes a
@@ -698,12 +728,13 @@ export class BoardRuntime {
   /**
    * What `handle` may ask of member_spawn, or null when it can start nobody. A driver is offered only
    * when it can run here (Claude Code needs the network door, the daemon driver a model that
-   * resolves), and a worker only the models on a lower tier than its own.
+   * resolves), and a worker only the models on a lower tier than its own. A client (the human's own
+   * session) has the human's rights: any model, and it may start a lead as well.
    */
   spawnOffer(handle: Handle): SpawnOffer | null {
     const m = this.fold.members.get(handle);
     if (m === undefined || m.retired !== null) return null;
-    const worker = m.permission !== "orchestrator";
+    const worker = m.permission === "worker";
     const mine = typeof m.options["model"] === "string" ? this.#deps.modelTier(m.options["model"]) : null;
     if (worker && mine === null) return null; // no known tier: nothing is provably cheaper
     let daemonDefault: string | null = null;
@@ -1069,7 +1100,8 @@ export class BoardRuntime {
     const thread = this.resolveThread(params.thread);
     const body = params.body;
     if (body.trim() === "") throw new BoardError("EINVALID", "the post body is empty");
-    if (authorMember !== null && !this.fold.participates(thread.id, author)) {
+    // A client (the human's own session) posts where the human does: in any thread.
+    if (authorMember !== null && authorMember.permission !== "client" && !this.fold.participates(thread.id, author)) {
       throw new BoardError(
         "EPERM",
         `@${author} is not a participant of #${thread.slug}; post where you participate, or ask a participant to wake you there`,

@@ -14,9 +14,20 @@
  *                             (`command`, `timeout`, `run_in_background`); the command runs as a
  *                             job of the daemon and the reply is `{text, is_error}`
  *
+ * The human's own Claude Code session (the session plugin of `daemon setup claude`) calls the
+ * same socket with the owner token (`<stateDir>/token`) in `Authorization: Bearer <token>`. A
+ * member token is refused there, and the owner token everywhere else:
+ *
+ * - `POST /v1/session/attach`  `{cwd, board?, thread?, handle?, new_board?, title?, session_id?}`:
+ *                              puts the session on a board as a client (session.ts); the reply is
+ *                              `{board, handle, thread: {id, slug, title}, head_seq}`
+ * - `POST /v1/boards/<id>/tools/<name>?handle=<client>`  a board tool of the session's, as that
+ *                              client of that board; the body and the reply as for a member
+ *
  * A request that cannot be served is answered `{message}` with 400 (not JSON), 401 (no token, or
- * one whose run has ended), 403 (a board tool this member is not offered), 404, 405, 413 or 500.
- * A tool that ran and failed is a 200 with `is_error: true`.
+ * one whose run has ended), 403 (a board tool this member is not offered, a handle that is no
+ * client of the board), 404, 405, 413 or 500. A tool that ran and failed is a 200 with
+ * `is_error: true`.
  *
  * A caller that goes away before it is answered (its connection closes: a hook's request that
  * gave up, a Claude Code that died) leaves no command behind unseen: the command it was waiting
@@ -25,10 +36,11 @@
 import { chmodSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { BoardError, type BoardRuntime } from "../board/board.js";
-import { boardTool, boardToolSchemas, HOOKED_TOOLS } from "../board/member.js";
-import type { BoardId } from "../proto/board.js";
+import { boardTool, boardToolSchemas, CLIENT_TOOLS, HOOKED_TOOLS } from "../board/member.js";
+import { formatBoardId, parseBoardId, type BoardId } from "../proto/board.js";
 import { MAX_FRAME } from "../rpc/framing.js";
-import type { MemberGrant, MemberTokens } from "./tokens.js";
+import { AttachRequestSchema, type AttachReply, type AttachRequest } from "./session.js";
+import { sameToken, type MemberGrant, type MemberTokens } from "./tokens.js";
 
 export const MEMBER_TOKEN_HEADER = "x-daemon-member-token";
 
@@ -43,6 +55,10 @@ export interface MemberApiOptions {
   /** The board of a token; throws when it is gone. */
   board: (id: BoardId) => BoardRuntime;
   tokens: MemberTokens;
+  /** What the human's own session calls with. Unset: the session's routes answer 401. */
+  ownerToken?: string;
+  /** Attaches the human's own session to a board (session.ts). Throws a BoardError when it cannot. */
+  attach?: (req: AttachRequest) => AttachReply;
   log: (message: string) => void;
 }
 
@@ -67,15 +83,107 @@ function readBody(req: IncomingMessage): Promise<string | null> {
   });
 }
 
+/** The body of a request as one JSON object; a string when it cannot be (the message to answer 400 or 413 with). */
+async function readArgs(req: IncomingMessage): Promise<Record<string, unknown> | { refused: 400 | 413; message: string }> {
+  const body = await readBody(req);
+  if (body === null) return { refused: 413, message: "the request is too large" };
+  let args: unknown;
+  try {
+    args = body.trim() === "" ? {} : JSON.parse(body);
+  } catch {
+    return { refused: 400, message: "the body must be the tool's arguments as one JSON object" };
+  }
+  if (typeof args !== "object" || args === null || Array.isArray(args)) {
+    return { refused: 400, message: "the body must be the tool's arguments as one JSON object" };
+  }
+  return args as Record<string, unknown>;
+}
+
+const refused = (a: Record<string, unknown> | { refused: 400 | 413; message: string }): a is { refused: 400 | 413; message: string } =>
+  typeof (a as { refused?: unknown }).refused === "number";
+
+/** Fires when the caller goes away before it is answered. */
+function goneSignal(res: ServerResponse): AbortSignal {
+  const gone = new AbortController();
+  res.on("close", () => {
+    if (!res.writableFinished) gone.abort();
+  });
+  return gone.signal;
+}
+
+/** The routes of the human's own session: `/v1/session/...` and `/v1/boards/...`. */
+const SESSION_PATH = /^\/v1\/(session|boards)(\/|$)/;
+
 export async function openMemberApi(o: MemberApiOptions): Promise<MemberApi> {
   const grantOf = (req: IncomingMessage): MemberGrant | null => {
     const h = req.headers[MEMBER_TOKEN_HEADER];
     return typeof h === "string" && h.trim() !== "" ? o.tokens.lookup(h.trim()) : null;
   };
+  /** True when the request carries the owner token. */
+  const owner = (req: IncomingMessage): boolean => {
+    const h = req.headers.authorization;
+    if (o.ownerToken === undefined || typeof h !== "string" || !h.startsWith("Bearer ")) return false;
+    return sameToken(h.slice(7).trim(), o.ownerToken);
+  };
+
+  /** A call of the human's own session. */
+  const serveSession = async (req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> => {
+    const path = url.pathname;
+    const attach = path === "/v1/session/attach";
+    const tool = /^\/v1\/boards\/([^/]+)\/tools\/([a-z_]+)$/.exec(path);
+    if (!attach && tool === null) {
+      return send(res, 404, { message: "not found: POST /v1/session/attach or POST /v1/boards/<id>/tools/<name>" });
+    }
+    if (req.method !== "POST") return send(res, 405, { message: "use POST" });
+    if (!owner(req)) return send(res, 401, { message: "the session's routes take the owner token: Authorization: Bearer <the token in the daemon's state folder>" });
+
+    if (attach) {
+      const args = await readArgs(req);
+      if (refused(args)) return send(res, args.refused, { message: args.message });
+      const parsed = AttachRequestSchema.safeParse(args);
+      if (!parsed.success) return send(res, 400, { message: `a bad attach: ${parsed.error.message}` });
+      if (o.attach === undefined) return send(res, 404, { message: "this daemon has no boards" });
+      try {
+        const reply = o.attach(parsed.data);
+        o.log(`session ${parsed.data.session_id ?? "(no id)"}: attached to ${formatBoardId(reply.board)} as @${reply.handle}`);
+        return send(res, 200, reply);
+      } catch (err) {
+        if (err instanceof BoardError) return send(res, err.code === "ENOTFOUND" ? 404 : 400, { message: `${err.code}: ${err.message}` });
+        throw err;
+      }
+    }
+
+    const id = parseBoardId(decodeURIComponent(tool![1]!));
+    const name = tool![2]!;
+    if (id === null) return send(res, 404, { message: `${tool![1]} is not a board id: a board id looks like b3` });
+    let board: BoardRuntime;
+    try {
+      board = o.board(id);
+    } catch {
+      return send(res, 404, { message: `board ${formatBoardId(id)} not found` });
+    }
+    // Refused before the body is read: a handle that is not this board's client, a tool it is not offered.
+    const handle = url.searchParams.get("handle") ?? "";
+    if (!board.isClient(handle)) return send(res, 403, { message: `@${handle} is not a client of ${formatBoardId(id)}: attach the session first` });
+    if (!CLIENT_TOOLS.includes(name)) return send(res, 403, { message: `${name} is not one of the session's board tools (${CLIENT_TOOLS.join(", ")})` });
+
+    const args = await readArgs(req);
+    if (refused(args)) return send(res, args.refused, { message: args.message });
+    try {
+      const out = await boardTool(board, handle, name, args, goneSignal(res));
+      if (out === null) return send(res, 404, { message: `${name} is not a board tool` });
+      send(res, 200, { text: out.text, is_error: out.isError });
+    } catch (err) {
+      if (err instanceof BoardError) return send(res, 200, { text: `${err.code}: ${err.message}`, is_error: true });
+      throw err;
+    }
+  };
 
   const serve = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-    const path = new URL(req.url ?? "/", "http://x").pathname;
+    const url = new URL(req.url ?? "/", "http://x");
+    const path = url.pathname;
     if (path === "/health") return send(res, 200, { ok: true });
+    if (SESSION_PATH.test(path)) return serveSession(req, res, url);
     const tool = /^\/v1\/tools\/([a-z_]+)$/.exec(path)?.[1];
     const shell = path === "/v1/shell";
     if (path !== "/v1/me" && tool === undefined && !shell) return send(res, 404, { message: "not found: GET /v1/me, POST /v1/tools/<name> or POST /v1/shell" });
@@ -101,30 +209,18 @@ export async function openMemberApi(o: MemberApiOptions): Promise<MemberApi> {
       return send(res, 403, { message: `${tool} is not one of your board tools (${offered.join(", ")})` });
     }
 
-    const body = await readBody(req);
-    if (body === null) return send(res, 413, { message: "the request is too large" });
-    let args: unknown;
-    try {
-      args = body.trim() === "" ? {} : JSON.parse(body);
-    } catch {
-      return send(res, 400, { message: "the body must be the tool's arguments as one JSON object" });
-    }
-    if (typeof args !== "object" || args === null || Array.isArray(args)) {
-      return send(res, 400, { message: "the body must be the tool's arguments as one JSON object" });
-    }
+    const args = await readArgs(req);
+    if (refused(args)) return send(res, args.refused, { message: args.message });
 
     // The call stops when the run ends (the token is revoked) or when the caller goes away.
-    const gone = new AbortController();
-    res.on("close", () => {
-      if (!res.writableFinished) gone.abort();
-    });
+    const gone = goneSignal(res);
     try {
       if (tool === undefined) {
         // A command: the caller going away moves it to the background, the run ending stops it.
-        const out = await board.memberBash(grant.handle, args, { gone: gone.signal, revoked: grant.signal });
+        const out = await board.memberBash(grant.handle, args, { gone, revoked: grant.signal });
         return send(res, 200, { text: out.text, is_error: out.isError });
       }
-      const out = await boardTool(board, grant.handle, tool, args, AbortSignal.any([grant.signal, gone.signal]));
+      const out = await boardTool(board, grant.handle, tool, args, AbortSignal.any([grant.signal, gone]));
       if (out === null) return send(res, 404, { message: `${tool} is not a board tool` });
       send(res, 200, { text: out.text, is_error: out.isError });
     } catch (err) {

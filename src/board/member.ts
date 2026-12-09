@@ -620,6 +620,12 @@ const JOB_STOP_SCHEMA = {
 export const HOOKED_TOOLS: readonly string[] = ["job_stop"];
 
 /**
+ * The board tools of the human's own Claude Code session (a client), as the member API serves
+ * them. Its `thread` tool is the session plugin's own: it attaches the session again.
+ */
+export const CLIENT_TOOLS: readonly string[] = ["board_read", "board_sql", "board_post", "job_wait", "member_spawn", "member_retire"];
+
+/**
  * Claude Code's own `Bash` and `TaskStop` as a Claude Code member has them: the member plugin's
  * hooks answer both from the daemon. They are catalog entries so that the member's briefing is
  * generated from them like every other tool's. Each names only the arguments the daemon reads, in

@@ -1,9 +1,10 @@
 /**
- * Tokens for the network door (HTTP and WebSocket). The Unix socket needs none: only its owner can
- * open it (mode 0600).
+ * Tokens for the network door (HTTP and WebSocket) and the member API's socket. The daemon's own
+ * socket needs none: only its owner can open it (mode 0600).
  *
- * - The **owner token** lives in `<stateDir>/token` (mode 0600), made at the first start. It can do
- *   everything the socket can. Whoever can read that file is the owner anyway.
+ * - The **owner token** lives in `<stateDir>/token` (mode 0600), made at the first start and kept.
+ *   It can do everything the socket can. Whoever can read that file is the owner anyway. The
+ *   human's own Claude Code session calls the member API with it (session.ts).
  * - A **member token** is minted for one run of one member and forgotten when the run ends. It is
  *   kept only in memory, so a restart revokes them all. It can call only `member.tool`, as that
  *   member on its board: the same board tools the member has inside the daemon.

@@ -17,6 +17,7 @@ import { openHttpDoor, type HttpDoor } from "./http.js";
 import { openMemberApi, type MemberApi } from "./member-api.js";
 import { MemberTokens, OWNER_TOKEN_FILE, ownerToken } from "./tokens.js";
 import { DaemonHandler, type DaemonControl } from "./handler.js";
+import { attachSession } from "./session.js";
 import { acquireDaemonLock, type DaemonLock } from "./lock.js";
 import { sweepOrphans, type SweptJob } from "./orphans.js";
 import { ThreadRegistry } from "./registry.js";
@@ -348,12 +349,27 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
         if (socket.closed) gone();
       });
       log(`listening on ${paths.socket}`);
+      // The owner token, made at the first start and kept: the human's own Claude Code session
+      // calls the member API with it, and the network door takes it. Without it those are refused.
+      let owner: string | undefined;
+      try {
+        owner = ownerToken(paths.stateDir);
+      } catch (err) {
+        log(`the owner token in ${join(paths.stateDir, OWNER_TOKEN_FILE)} could not be read or made: ${describe(err)}`);
+      }
       // The member API, on its own socket: always on, since it needs no port. A failure is logged.
       if (hub !== null && !stopping) {
         const boards = hub;
         try {
           assertSocketPathFits(paths.memberSocket);
-          memberApi = await openMemberApi({ socket: paths.memberSocket, board: (id) => boards.get(id), tokens: memberTokens, log });
+          memberApi = await openMemberApi({
+            socket: paths.memberSocket,
+            board: (id) => boards.get(id),
+            tokens: memberTokens,
+            ...(owner !== undefined ? { ownerToken: owner } : {}),
+            attach: (req) => attachSession(boards, req),
+            log,
+          });
           boards.memberSocket = { socket: paths.memberSocket, mint: (board, handle) => memberTokens.mint(board, handle) };
           log(`member api on ${paths.memberSocket}`);
         } catch (err) {
@@ -369,7 +385,8 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
       }
       if (address !== undefined && !stopping) {
         try {
-          door = await openHttpDoor({ address, handler, ownerToken: ownerToken(paths.stateDir), memberTokens, log });
+          if (owner === undefined) throw new Error("there is no owner token");
+          door = await openHttpDoor({ address, handler, ownerToken: owner, memberTokens, log });
           if (hub !== null) {
             const url = door.url;
             hub.memberAccess = { url, mint: (board, handle) => memberTokens.mint(board, handle) };
