@@ -318,6 +318,23 @@ export class DaemonHandler implements RpcHandler {
         const board = this.#hub.get(params["board"] as number);
         return { retired: await board.retire(params["handle"] as string, HUMAN) };
       }
+      case "job.list": {
+        const board = this.#hub.get(params["board"] as number);
+        return { jobs: board.jobList(params["all"] === true) };
+      }
+      case "job.read": {
+        const board = this.#hub.get(params["board"] as number);
+        const lines = params["lines"] as number | undefined;
+        const bytes = params["bytes"] as number | undefined;
+        return board.jobLog(params["job"] as number, { ...(lines !== undefined ? { lines } : {}), ...(bytes !== undefined ? { bytes } : {}) });
+      }
+      case "job.stop": {
+        const board = this.#hub.get(params["board"] as number);
+        const id = params["job"] as number;
+        const { report, already } = await board.stopJob(HUMAN, id, params["reason"] as string | undefined);
+        const job = board.jobList(true).find((j) => j.id === id)!;
+        return { job, already, output: report.state === "ended" ? report.output : null };
+      }
       case "trace.events": {
         const board = this.#hub.get(params["board"] as number);
         const handle = this.#memberOf(board, params["handle"] as string);

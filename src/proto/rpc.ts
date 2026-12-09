@@ -90,6 +90,32 @@ export const BoardInfoSchema = z.looseObject({
 
 export const MemberStateSchema = z.looseObject({ state: z.string() });
 
+/** A job of a board as the human lists it: see `JobView` in `src/board/board.ts`. */
+export const JobViewSchema = z.looseObject({
+  id: z.number().int().positive(),
+  owner: HandleSchema,
+  command: z.string(),
+  cwd: z.string(),
+  state: z.enum(["running", "ended"]),
+  pid: z.number().int(),
+  started_ms: MillisSchema,
+  log: z.string().nullable(),
+  foreground: z.boolean(),
+  joined: z.array(HandleSchema),
+  /** How it ended; null while it runs. */
+  end: z
+    .looseObject({
+      ended: z.string(),
+      exit_code: z.number().int().nullable(),
+      signal: z.string().nullable(),
+      stopped_by: HandleSchema.nullable(),
+      reason: z.string().nullable(),
+      ms: z.number().int().nullable(),
+    })
+    .nullable(),
+});
+export type JobViewWire = z.infer<typeof JobViewSchema>;
+
 export const MemberInfoSchema = z.looseObject({
   handle: HandleSchema,
   permission: z.string(),
@@ -250,6 +276,29 @@ function boardMethods() {
     "member.retire": {
       params: z.looseObject({ board: BoardIdSchema, handle: z.string() }),
       result: z.looseObject({ retired: z.array(HandleSchema) }),
+    },
+    /** A board's jobs, oldest first: the running ones, and with `all` the ended ones too. */
+    "job.list": {
+      params: z.looseObject({ board: BoardIdSchema, all: z.boolean().default(false) }),
+      result: z.looseObject({ jobs: z.array(JobViewSchema) }),
+    },
+    /** The tail of a job's log: its last `bytes` (default 64 KiB, at most 4 MiB), and of those its last `lines`. A log that is gone reads empty. */
+    "job.read": {
+      params: z.looseObject({
+        board: BoardIdSchema,
+        job: z.number().int().positive(),
+        lines: z.number().int().positive().optional(),
+        bytes: z.number().int().positive().max(4 * 1024 * 1024).optional(),
+      }),
+      result: z.looseObject({ job: z.number().int().positive(), text: z.string(), cut: z.boolean(), log: z.string().nullable() }),
+    },
+    /**
+     * Stops a job as the human, its whole tree. One whose process is gone has its end written; one
+     * that had ended is reported as it ended (`already`), and nothing is written.
+     */
+    "job.stop": {
+      params: z.looseObject({ board: BoardIdSchema, job: z.number().int().positive(), reason: z.string().optional() }),
+      result: z.looseObject({ job: JobViewSchema, already: z.boolean(), output: z.string().nullable() }),
     },
     /** One board tool, as the member whose token is used: only over HTTP/WS with a member token. */
     "member.tool": {

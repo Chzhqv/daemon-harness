@@ -14,6 +14,7 @@ import { monitor } from "./monitor.js";
 import { parseBoardId, type BoardId } from "../proto/board.js";
 import { boardArchive, boardCost, boardList, boardNew, boardPin, boardPost, boardShow, boardWait, followLog, memberAdd, memberRetire, memberTool } from "./board.js";
 import { claudeSetup, claudeStatusLine, installClaude, removeClaude, SETUP_TARGET, SetupError } from "./setup.js";
+import { jobList, jobRead, jobStop } from "./jobs.js";
 
 const USAGE = `usage:
   daemon daemon run
@@ -39,6 +40,11 @@ boards (a lead and workers that talk through posts):
   daemon member-tool <tool> ['<json>'|-]     (inside a member's run: one board tool, as that member)
   daemon member retire <board> <handle>
   daemon trace <board> <handle> [--after <seq>] [--json] [--follow]
+
+jobs (every command a member runs is a job of its board):
+  daemon job list <board> [--all] [--json]     (the running ones; --all: the ended ones too)
+  daemon job read <board> <job> [--lines <n>]     (the end of its log)
+  daemon job stop <board> <job> [--reason <text>]
 
 your own Claude Code sessions on boards:
   daemon setup     (says whether the plugin is installed)
@@ -70,7 +76,10 @@ type Parsed =
   | { kind: "member-add"; board: BoardId; handle: string; lead: boolean; model?: string; owner?: string; worktree: boolean; repo?: string; driver?: "daemon" | "claude"; desktop?: boolean }
   | { kind: "member-retire"; board: BoardId; handle: string }
   | { kind: "trace"; board: BoardId; handle: string; after: number; json: boolean; follow: boolean }
-  | { kind: "setup"; target: typeof SETUP_TARGET | null; remove: boolean };
+  | { kind: "setup"; target: typeof SETUP_TARGET | null; remove: boolean }
+  | { kind: "job-list"; board: BoardId; all: boolean; json: boolean }
+  | { kind: "job-read"; board: BoardId; job: number; lines?: number }
+  | { kind: "job-stop"; board: BoardId; job: number; reason?: string };
 
 type FlagKind = "bool" | "value";
 
@@ -457,6 +466,47 @@ function parseTrace(rest: readonly string[]): Parsed {
   };
 }
 
+/** A job id: j3 or 3. */
+function jobArg(text: string | undefined, what: string): number {
+  if (text === undefined) throw new UsageError(`${what} needs a job id, such as j3`);
+  const n = /^j?\d+$/.test(text) ? Number(text.replace(/^j/, "")) : Number.NaN;
+  if (!Number.isSafeInteger(n) || n < 1) throw new UsageError(`not a job id: ${text}`);
+  return n;
+}
+
+function parseJob(rest: readonly string[]): Parsed {
+  const [sub, ...tail] = rest;
+  switch (sub) {
+    case "list": {
+      const { flags, positionals } = scanArgs(tail, new Map<string, FlagKind>([["--all", "bool"], ["--json", "bool"]]));
+      const board = boardArg(positionals[0], "job list");
+      expectNoArgs(positionals.slice(1));
+      return { kind: "job-list", board, all: flags.has("--all"), json: flags.has("--json") };
+    }
+    case "read": {
+      const { flags, positionals } = scanArgs(tail, new Map<string, FlagKind>([["--lines", "value"]]));
+      const board = boardArg(positionals[0], "job read");
+      const job = jobArg(positionals[1], "job read");
+      expectNoArgs(positionals.slice(2));
+      const lines = stringFlag(flags, "--lines") === undefined ? undefined : countFlag(flags, "--lines", 0);
+      if (lines === 0) throw new UsageError("--lines must be 1 or more");
+      return { kind: "job-read", board, job, ...(lines !== undefined ? { lines } : {}) };
+    }
+    case "stop": {
+      const { flags, positionals } = scanArgs(tail, new Map<string, FlagKind>([["--reason", "value"]]));
+      const board = boardArg(positionals[0], "job stop");
+      const job = jobArg(positionals[1], "job stop");
+      expectNoArgs(positionals.slice(2));
+      const reason = stringFlag(flags, "--reason");
+      return { kind: "job-stop", board, job, ...(reason !== undefined ? { reason } : {}) };
+    }
+    case undefined:
+      throw new UsageError("job needs a command: list, read or stop");
+    default:
+      throw new UsageError(`unknown job command ${sub}`);
+  }
+}
+
 function parseSetup(rest: readonly string[]): Parsed {
   const { flags, positionals } = scanArgs(rest, new Map([["--remove", "bool"]]));
   const [target, ...more] = positionals;
@@ -487,6 +537,8 @@ function parse(argv: readonly string[]): Parsed {
       return parseTrace(rest);
     case "setup":
       return parseSetup(rest);
+    case "job":
+      return parseJob(rest);
     case "member-tool": {
       const [name, args, ...more] = rest;
       if (name === undefined || name.startsWith("-")) throw new UsageError("member-tool needs a tool name, e.g. member-tool board_read '{}'");
@@ -584,6 +636,12 @@ export async function main(argv: string[], output: Output): Promise<number> {
       return memberRetire(paths, { board: parsed.board, handle: parsed.handle }, output);
     case "member-tool":
       return memberTool({ name: parsed.name, args: parsed.args }, output);
+    case "job-list":
+      return jobList(paths, { board: parsed.board, all: parsed.all, json: parsed.json }, output);
+    case "job-read":
+      return jobRead(paths, { board: parsed.board, job: parsed.job, ...(parsed.lines !== undefined ? { lines: parsed.lines } : {}) }, output);
+    case "job-stop":
+      return jobStop(paths, { board: parsed.board, job: parsed.job, ...(parsed.reason !== undefined ? { reason: parsed.reason } : {}) }, output);
     case "setup": {
       const setup = claudeSetup(paths);
       if (parsed.target === null) {

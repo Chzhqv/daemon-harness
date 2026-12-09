@@ -9,10 +9,10 @@
  * A run holds no reference to any client connection: closing a client never stops a run.
  */
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readSync, realpathSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir, userInfo } from "node:os";
-import { join, resolve as resolvePath } from "node:path";
+import { join, resolve as resolvePath, sep } from "node:path";
 import {
   CLAUDE_DEFAULT_PERMISSION_MODE,
   CLAUDE_DEFAULT_WORKER_MODEL,
@@ -49,6 +49,7 @@ import {
   type BoardSeq,
   type Handle,
   type JobEndedEvent,
+  type JobSpawnedEvent,
   type MemberInfo,
   type MemberState,
   type Permission,
@@ -62,7 +63,7 @@ import {
   type WakeReason,
 } from "../proto/board.js";
 import { BoardError } from "./errors.js";
-import { BoardFold, deliverable, heldBy, immediate, postWakes, type Deliverable, type FoldMember, type FoldThread, type FoldWait } from "./fold.js";
+import { BoardFold, deliverable, heldBy, immediate, postWakes, type Deliverable, type FoldJob, type FoldMember, type FoldThread, type FoldWait } from "./fold.js";
 import { IDLE_RETIRE_MS, isIdle, nextFreeHandle, retireNote, successor, threadSettled, type IdleFacts } from "./retire.js";
 import { boardLedger, type LedgerJob } from "./ledger.js";
 import { BOARD_KINDS, boardSections, boardToolSchemas, CLAUDE_SHELL_TOOLS, DOSSIER_KIND, fitWakePosts, JOB_END_KIND, memberIdentity, memberPrompt, memberTools, renderJobEnd, WAKE_BUDGET, WAKE_POSTS_FLOOR, wakeTier, type SpawnOffer, type WakeTier } from "./member.js";
@@ -247,6 +248,38 @@ type MidRun = { texts: string[]; sections: WakeSection[]; posts: WakeText["posts
 
 /** How long a stop's own call waits for the job's end: the grace, the wait after SIGKILL, and the drain, with room. */
 const STOP_ANSWER_MS = 10_000;
+
+/** How much of a job's log `jobLog` reads by default, and at most. */
+export const JOB_READ_BYTES = 64 * 1024;
+export const JOB_READ_MOST_BYTES = 4 * 1024 * 1024;
+
+/** A job of the board as the human lists it (`jobList`). */
+export interface JobView {
+  id: number;
+  owner: Handle;
+  command: string;
+  cwd: string;
+  state: "running" | "ended";
+  pid: number;
+  /** When it started, in ms since the epoch. */
+  started_ms: number;
+  /** Its output's file; null once it was removed. */
+  log: string | null;
+  /** While it runs: its starter's call still waits for it. */
+  foreground: boolean;
+  /** The members that joined it by running the same command. */
+  joined: Handle[];
+  /** How it ended; null while it runs. */
+  end: Pick<JobEndedEvent, "ended" | "exit_code" | "signal" | "stopped_by" | "reason" | "ms"> | null;
+}
+
+/** The tail of a job's log (`jobLog`). `cut`: something before it was left out. */
+export interface JobLogRead {
+  job: number;
+  text: string;
+  cut: boolean;
+  log: string | null;
+}
 
 /** One job, as a `job_wait` or a stop reports it. */
 export type JobReport =
@@ -1970,16 +2003,19 @@ export class BoardRuntime {
     const job = this.#deps.jobs.get(formatBoardId(this.id), id);
     if (job === undefined) {
       const ended = this.fold.endedJobs.get(id);
-      if (ended === undefined) throw new BoardError("ENOTFOUND", `no job j${id} on ${formatBoardId(this.id)}`);
-      this.#gaveJobEnd(id, by);
-      return { report: { id, state: "ended", event: ended.event, output: null }, already: true };
+      if (ended !== undefined) {
+        this.#gaveJobEnd(id, by);
+        return { report: { id, state: "ended", event: ended.event, output: null }, already: true };
+      }
+      const running = this.fold.jobs.get(id);
+      if (running === undefined) throw new BoardError("ENOTFOUND", `no job j${id} on ${formatBoardId(this.id)}`);
+      this.#mayStopOrThrow(by, running.owner, id);
+      // The log shows it running and the engine does not have it: its process is gone. Its end is
+      // written here, so the board does not show it running for ever.
+      this.#jobBook.write(this.#goneJobEnd(running, by, reason ?? "no reason given"));
+      return { report: { id, state: "ended", event: this.fold.endedJobs.get(id)!.event, output: null }, already: false };
     }
-    if (!this.mayStopJob(by, job.owner)) {
-      throw new BoardError(
-        "EPERM",
-        `@${by} may not stop job j${id}: @${job.owner} started it. A job is stopped by the member that started it, by a member that started that member (up to the lead), or by the human. Ask @${job.owner}.`,
-      );
-    }
+    this.#mayStopOrThrow(by, job.owner, id);
     // Waiting first: the end then counts as given to the one that stops it.
     const over = new AbortController();
     const waiting = job.wait({ member: by, capMs: STOP_ANSWER_MS, stop: over.signal });
@@ -1991,6 +2027,117 @@ export class BoardRuntime {
       throw new BoardError("EFAILED", `job j${id} could not be stopped: pid ${stopped.remained.join(", ") || job.pid} is still running after SIGKILL`);
     }
     return { report: { id, state: "ended", event: ended.event, output: r.end.output.text }, already: false };
+  }
+
+  #mayStopOrThrow(by: Handle, owner: Handle, id: number): void {
+    if (this.mayStopJob(by, owner)) return;
+    throw new BoardError(
+      "EPERM",
+      `@${by} may not stop job j${id}: @${owner} started it. A job is stopped by the member that started it, by a member that started that member (up to the lead), or by the human. Ask @${owner}.`,
+    );
+  }
+
+  /**
+   * The end of a job whose process is gone, stopped by `by`: owed to its starter and each member
+   * that joined it, less the one that stops it, which is given it in its answer.
+   */
+  #goneJobEnd(job: FoldJob, by: Handle, reason: string): JobEndedEvent {
+    return {
+      type: "job_ended",
+      job: job.id,
+      owner: job.owner,
+      command: job.command,
+      cwd: job.cwd,
+      ended: "stopped",
+      exit_code: null,
+      signal: null,
+      stopped_by: by,
+      reason,
+      ms: Math.max(0, Date.now() - job.spawned_ms),
+      tail: lastLines(job.log),
+      log: existsSync(job.log) ? job.log : null,
+      delivered_to: [by],
+      owed: [...new Set([job.owner, ...job.joined])].filter((h) => h !== by),
+      remained: [],
+    };
+  }
+
+  /** The board's jobs, oldest first: the running ones, and with `all` the ended ones too. */
+  jobList(all: boolean): JobView[] {
+    const joined = new Map<number, Handle[]>();
+    const spawned: { env: BoardEnvelope; event: JobSpawnedEvent }[] = [];
+    for (const env of this.#log) {
+      const e = env.event;
+      if (e.type === "job_spawned") spawned.push({ env, event: e });
+      else if (e.type === "job_joined") joined.set(e.job, [...(joined.get(e.job) ?? []), e.member]);
+    }
+    const out: JobView[] = [];
+    for (const { env, event: e } of spawned) {
+      const running = this.fold.jobs.get(e.job);
+      const ended = this.fold.endedJobs.get(e.job)?.event;
+      if (running === undefined && (!all || ended === undefined)) continue;
+      out.push({
+        id: e.job,
+        owner: e.owner,
+        command: e.command,
+        cwd: e.cwd,
+        state: running !== undefined ? "running" : "ended",
+        pid: e.pid,
+        started_ms: env.at_ms,
+        log: ended !== undefined ? ended.log : e.log,
+        foreground: running?.foreground ?? false,
+        joined: running?.joined ?? joined.get(e.job) ?? [],
+        end: ended === undefined ? null : { ended: ended.ended, exit_code: ended.exit_code, signal: ended.signal, stopped_by: ended.stopped_by, reason: ended.reason, ms: ended.ms },
+      });
+    }
+    return out;
+  }
+
+  /**
+   * The tail of job `id`'s log: its last `bytes` (default 64 KiB, at most 4 MiB), and of those its
+   * last `lines` when that is asked. A log that is gone reads empty. Only a file in this board's
+   * folder of job logs is read.
+   */
+  jobLog(id: number, o: { lines?: number; bytes?: number } = {}): JobLogRead {
+    const view = this.jobList(true).find((j) => j.id === id);
+    if (view === undefined) throw new BoardError("ENOTFOUND", `no job j${id} on ${formatBoardId(this.id)}`);
+    const empty: JobLogRead = { job: id, text: "", cut: false, log: view.log };
+    if (view.log === null) return empty;
+    let file: string;
+    let dir: string;
+    try {
+      file = realpathSync(view.log);
+      dir = realpathSync(join(this.#deps.paths.jobsDir, formatBoardId(this.id)));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return empty;
+      throw err;
+    }
+    if (!file.startsWith(dir + sep)) throw new BoardError("EPERM", `job j${id}'s log ${view.log} is not in ${formatBoardId(this.id)}'s folder of job logs`);
+    const bytes = Math.min(Math.max(1, o.bytes ?? JOB_READ_BYTES), JOB_READ_MOST_BYTES);
+    const fd = openSync(file, "r");
+    try {
+      const st = fstatSync(fd);
+      if (!st.isFile()) throw new BoardError("EPERM", `job j${id}'s log ${view.log} is not a file`);
+      const start = Math.max(0, st.size - bytes);
+      const buf = Buffer.alloc(st.size - start);
+      const got = readSync(fd, buf, 0, buf.length, start);
+      // Read from the middle of the file: start at a whole character.
+      let at = 0;
+      if (start > 0) while (at < got && (buf[at]! & 0xc0) === 0x80) at += 1;
+      let text = buf.subarray(at, got).toString("utf8");
+      let cut = start > 0;
+      if (o.lines !== undefined) {
+        const ends = text.endsWith("\n");
+        const lines = (ends ? text.slice(0, -1) : text).split("\n");
+        if (lines.length > o.lines) {
+          cut = true;
+          text = lines.slice(-o.lines).join("\n") + (ends ? "\n" : "");
+        }
+      }
+      return { job: id, text, cut, log: view.log };
+    } finally {
+      closeSync(fd);
+    }
   }
 
   /** The ends of jobs in (from, to] that are owed to `m` and that it was not given: one message each. */

@@ -35,6 +35,9 @@ const specMethods = [
   "member.add",
   "member.retire",
   "member.tool",
+  "job.list",
+  "job.read",
+  "job.stop",
   "trace.events",
   "trace.subscribe",
 ];
