@@ -1505,6 +1505,15 @@ the plugin is installed, and prints the version and commit it installed.
   repository it makes (`src/board/worktree.test.ts` sets `user.name` and `user.email` there, which
   its worktrees share, since a worker's own `git commit` runs with the test's environment) or on
   the command line. `npm test` passes with `HOME` an empty folder.
+- A test env (`createEnv` in `test/helpers/harness.ts`: a scratch `HOME` under `/tmp`, the fake model,
+  every command a child with only `PATH` and `HOME`) is torn down by `teardown()`: it kills its
+  children and the pids its gated commands wrote, then sends SIGKILL to every process of the user's
+  whose `/proc/<pid>/environ` holds exactly `HOME=<its home>` (`processesWithHome`), looking again
+  until none is left or 2 s pass, since one may fork meanwhile. So a daemon its CLI started
+  detached (`daemon daemon restart`, `upgrade`), which no child tracks, goes too, and so does
+  anything that daemon started. It asks no socket, so a daemon that is wedged or mid-exec goes as
+  well; a process it cannot read is skipped. `test/unit/harness-teardown.test.ts` (T-G5) checks
+  it with a daemon `restart` started.
 - `test/setup/node-version.ts` stops a run on Node < 26 with one message. `test/setup/leak-guard.ts`
   gives each test file its own TMPDIR and fails the file if any process still carries it (or runs
   inside it) afterwards, then kills it (Linux).
@@ -1768,3 +1777,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-09 | The human is never added to a thread's participants. A post that wakes `human` in a topic thread, or a `thread_participants_added` that names it, lists only the others, in the fold and in the store's `participants_json` alike, since the human is in every thread; a thread created with `human` on its list (`#main`) keeps it. The threads section no longer shows `@human` on a topic thread. Rows already stored keep `human`; the fold, rebuilt from the log, does not list it |
 | 2026-12-09 | The waits left on the wall clock move to the monotonic clock (`performance.now()`): the CLI's wait for a daemon it starts and for an old daemon's process to be gone (`restart`, `stop`, `upgrade`), `daemon board wait`'s time limit, `stopTree`'s grace before SIGKILL and its wait after it, and the socket server's stall check. The `js` tool's deadline is set on the clock every thread reads alike (`process.hrtime`) and kept by the worker on its own `performance.now()`, so its interrupt still answers before the main thread's backstop. Times that are stored or compared with stored times, and durations that are only reported, stay on the wall clock |
 | 2026-12-09 | `src/board/worktree.test.ts` sets a git identity in the repository it makes, which its worktrees share, so it passes with no `~/.gitconfig`; the whole `npm test` passes with `HOME` an empty folder |
+| 2026-12-09 | A test env's teardown leaves no process of its scratch home: after its children and the gated commands' pids, it sends SIGKILL to every process of the user's whose environment holds exactly `HOME=<its home>`, by reading `/proc` and asking no socket, and looks again until none is left or 2 s pass. A daemon the CLI started detached (`restart`, `upgrade`) used to outlive it |

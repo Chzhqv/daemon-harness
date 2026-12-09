@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { Readable } from "node:stream";
@@ -337,6 +337,37 @@ export function parseEnvelopes(lines: readonly string[], where: string): Envelop
   return lines.map((line, i) => parseJsonLine(line, `${where} stdout line ${i + 1}`));
 }
 
+/** How long `TestEnv.killHomeProcesses` keeps looking for processes of its home. */
+const HOME_KILL_MS = 2000;
+
+/**
+ * Every process of this user, but this one, whose environment holds exactly `HOME=<home>` (Linux: it
+ * reads /proc; elsewhere none). A process that cannot be read is skipped, and so is a zombie, whose
+ * environment is gone: it runs nothing.
+ */
+export function processesWithHome(home: string): number[] {
+  if (process.platform !== "linux") return [];
+  const entry = `HOME=${home}`;
+  const uid = process.getuid?.();
+  let names: string[];
+  try {
+    names = readdirSync("/proc");
+  } catch {
+    return [];
+  }
+  const out: number[] = [];
+  for (const name of names) {
+    if (!/^\d+$/.test(name) || Number(name) === process.pid) continue;
+    try {
+      if (uid !== undefined && statSync(`/proc/${name}`).uid !== uid) continue;
+      if (readFileSync(`/proc/${name}/environ`, "latin1").split("\0").includes(entry)) out.push(Number(name));
+    } catch {
+      // gone, or not ours to read
+    }
+  }
+  return out;
+}
+
 /**
  * process.kill(pid, 0), plus: on Linux a zombie (state Z) whose parent never reaped it counts as dead,
  * because it no longer runs or holds anything.
@@ -477,12 +508,40 @@ export class TestEnv {
     }
   }
 
-  /** SIGKILL everything still tracked (daemon process groups included), close the fake, remove HOME. */
+  /**
+   * SIGKILLs every process of this user whose environment holds exactly `HOME=<this home>`: what the
+   * env started that no child tracks, such as a daemon its CLI started detached (`daemon daemon
+   * restart`, `upgrade`) and what that daemon started. It reads /proc and asks no socket, so a daemon
+   * that is wedged or mid-exec goes too. It looks again until none is left or `HOME_KILL_MS` pass,
+   * since one may fork meanwhile. A process it cannot read is skipped.
+   */
+  async killHomeProcesses(): Promise<void> {
+    const end = performance.now() + HOME_KILL_MS;
+    for (;;) {
+      const left = processesWithHome(this.home);
+      if (left.length === 0) return;
+      for (const pid of left) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // gone, or not ours to signal
+        }
+      }
+      if (performance.now() >= end) return;
+      await sleep(20);
+    }
+  }
+
+  /**
+   * SIGKILL everything still tracked (daemon process groups included), then every other process of
+   * this home (`killHomeProcesses`), close the fake, remove HOME.
+   */
   async teardown(): Promise<void> {
     for (const c of this.children) c.killNow();
     this.killGatePids();
     await Promise.all(this.children.map((c) => c.waitForExit(3000).catch(() => undefined)));
     this.killGatePids();
+    await this.killHomeProcesses();
     for (const c of this.children) allChildren.delete(c);
     liveEnvs.delete(this);
     await this.fake.close().catch(() => undefined);
