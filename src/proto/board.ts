@@ -434,7 +434,7 @@ const Whole = z.number().int().nonnegative();
 /**
  * What the board gave a run, by section: at its start (`at: "start"`), after the context rows of
  * that start, and with each inbox delivery (`at: "inbox"`), after its inbox rows. Each section is
- * named (`threads`, `roster`, `job j<n>`, `interrupted`, `wait`, `posts`, `files`) with its size in
+ * named (`dossier`, `threads`, `roster`, `job j<n>`, `interrupted`, `wait`, `posts`, `files`) with its size in
  * bytes, in the order given; `bytes` is their sum, the size of the texts of those rows. `posts` says
  * how the posts since the cursor were given: with their body, as a one-line headline, counted in
  * the closing note, or left out because the member is not in their thread. Standing project context

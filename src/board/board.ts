@@ -65,7 +65,7 @@ import { BoardError } from "./errors.js";
 import { BoardFold, deliverable, heldBy, immediate, type Deliverable, type FoldMember, type FoldThread, type FoldWait } from "./fold.js";
 import { IDLE_RETIRE_MS, isIdle, nextFreeHandle, retireNote, successor, threadSettled, type IdleFacts } from "./retire.js";
 import { boardLedger, type LedgerJob } from "./ledger.js";
-import { BOARD_KINDS, boardSections, boardToolSchemas, CLAUDE_SHELL_TOOLS, fitWakePosts, JOB_END_KIND, memberIdentity, memberPrompt, memberTools, renderJobEnd, WAKE_BUDGET, WAKE_POSTS_FLOOR, wakeTier, type SpawnOffer, type WakeTier } from "./member.js";
+import { BOARD_KINDS, boardSections, boardToolSchemas, CLAUDE_SHELL_TOOLS, DOSSIER_KIND, fitWakePosts, JOB_END_KIND, memberIdentity, memberPrompt, memberTools, renderJobEnd, WAKE_BUDGET, WAKE_POSTS_FLOOR, wakeTier, type SpawnOffer, type WakeTier } from "./member.js";
 import { claudeBriefing, ENV_MEMBER_SOCKET, ENV_MEMBER_TOKEN, ENV_STRICT_TOOLS, memberBaseEnv, writeMemberPlugin } from "./drivers/claude-plugin.js";
 import { boardSql, type SqlOutcome } from "./sql.js";
 import { cleanupWorktree, createWorktree, worktreeOf, WorktreeError, type WorktreeInfo } from "./worktree.js";
@@ -1717,9 +1717,9 @@ export class BoardRuntime {
         to_board_seq: to,
         trigger,
       });
-      // Standing context (environment, instructions, skills, memory, the board's threads and
-      // members) is recorded when it first appears or changes, so the trace holds exactly what the
-      // model read. The threads and members are part of what the wake gives; the project's are not.
+      // Standing context (environment, instructions, skills, memory, the board's dossier, threads
+      // and members) is recorded when it first appears or changes, so the trace holds exactly what
+      // the model read. The board's are part of what the wake gives; the project's are not.
       // A Claude Code session that holds none of it yet is given all of it, as rows of this run.
       const all = m.driver === "claude" && claudeSessionFresh(trace, run) !== null;
       const sections: WakeSection[] = [];
@@ -1921,7 +1921,8 @@ export class BoardRuntime {
 
   /**
    * The standing contexts whose text differs from the last one of their kind in the trace: the
-   * project's, then the board's threads and members. `all`: every one of them, changed or not.
+   * project's, then the board's dossier, threads and members. `all`: every one of them, changed or
+   * not. A member told of the dossier before is told when nothing is pinned any more.
    */
   #changedContext(m: FoldMember, trace: readonly TraceEnvelope[], all = false): { kind: string; text: string }[] {
     const last = new Map<string, string>();
@@ -1932,7 +1933,7 @@ export class BoardRuntime {
     } catch (err) {
       this.#deps.logMessage(`${formatBoardId(this.id)} @${m.handle}: could not read project context: ${describe(err)}`);
     }
-    const now = [...project, ...boardSections(this.fold, m.handle)];
+    const now = [...project, ...boardSections(this.fold, m.handle, last.has(DOSSIER_KIND))];
     return all ? now : now.filter((c) => last.get(c.kind) !== c.text);
   }
 
@@ -2259,7 +2260,7 @@ export class BoardRuntime {
         });
         const trace = store.traceEnvelopes(board, handle);
         // After a compaction the model sees: the standing context it had (the project's, then the
-        // board's threads and members), the summary, then what came after.
+        // board's dossier, threads and members), the summary, then what came after.
         let cut = -1;
         trace.forEach((t, i) => {
           if (t.event.type === "compacted") cut = i;

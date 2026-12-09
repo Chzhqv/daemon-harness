@@ -72,17 +72,64 @@ export function renderHeadline(p: PostView, fold: BoardFold): string {
   return `${postHead(p, fold)}: ${line} (${Buffer.byteLength(p.body)} B)`;
 }
 
-/** The kinds of the trace's `context` rows that tell a member the board's threads and members. */
-export const BOARD_KINDS = ["threads", "roster"] as const;
+/** The kinds of the trace's `context` rows that tell a member the board's dossier, threads and members. */
+export const BOARD_KINDS = ["dossier", "threads", "roster"] as const;
 export type BoardKind = (typeof BOARD_KINDS)[number];
+/** The kind of the context row of the board's dossier. */
+export const DOSSIER_KIND: BoardKind = "dossier";
+/** The most bytes the dossier's section takes in a wake. */
+export const DOSSIER_BYTES = 4 * 1024;
+
+/** The line that ends a dossier section whose `n` newest pins are not in it: `since` is the seq of the last one shown. */
+function dossierPointer(n: number, since: number): string {
+  return `[${n === 1 ? "1 more pinned post is" : `${n} more pinned posts are`} not shown here: board_read with pinned_only: true and since: ${since}]`;
+}
 
 /**
- * The board's threads and members as `me` is told them, each a context of its own. They hold static
- * facts only (no state, no time), so an unchanged board gives the same text, and a member is sent
- * each again only when it changed. A retired member leaves the roster and the threads' lists, and an
- * archived thread leaves the threads.
+ * The board's dossier as a member is told it: the posts pinned now, oldest first, each whole, in at
+ * most `DOSSIER_BYTES`. The pins that do not fit after the oldest are pointed to, with the read that
+ * gives them; an oldest pin larger than the section by itself is shown cut, with the query that
+ * reads the rest of it. Null when nothing is pinned.
  */
-export function boardSections(fold: BoardFold, me: Handle): { kind: BoardKind; text: string }[] {
+export function dossierText(fold: BoardFold): string | null {
+  const pins = fold.dossier;
+  if (pins.length === 0) return null;
+  const parts = [`The dossier of ${formatBoardId(fold.id)}: the posts the lead or the human pinned, for every member to keep, oldest first.`];
+  let size = bytes(parts[0]!);
+  const gap = bytes(POST_GAP);
+  let i = 0;
+  for (; i < pins.length; i++) {
+    const text = renderPost(pins[i]!, fold);
+    // Room is kept for the pointer that would follow this post if the next one did not fit.
+    const left = pins.length - i - 1;
+    const pointer = left > 0 ? gap + bytes(dossierPointer(left, pins[i]!.seq)) : 0;
+    if (size + gap + bytes(text) + pointer > DOSSIER_BYTES) break;
+    parts.push(text);
+    size += gap + bytes(text);
+  }
+  if (i === 0) {
+    const first = pins[0]!;
+    const pointer = pins.length > 1 ? gap + bytes(dossierPointer(pins.length - 1, first.seq)) : 0;
+    parts.push(cutPost(first, renderPost(first, fold), DOSSIER_BYTES - size - gap - pointer - CUT_ROOM));
+    i = 1;
+  }
+  if (i < pins.length) parts.push(dossierPointer(pins.length - i, pins[i - 1]!.seq));
+  return parts.join(POST_GAP);
+}
+
+/** What a member told of pinned posts before is told once the board has none pinned. */
+export function dossierEmpty(fold: BoardFold): string {
+  return `The dossier of ${formatBoardId(fold.id)} is empty: nothing is pinned now.`;
+}
+
+/**
+ * The board's dossier, threads and members as `me` is told them, each a context of its own. They
+ * hold static facts only (no state, no time), so an unchanged board gives the same text, and a
+ * member is sent each again only when it changed. A retired member leaves the roster and the
+ * threads' lists, and an archived thread leaves the threads. The dossier is there when something is
+ * pinned; when nothing is, it is there only for a member `told` of one before, to say so.
+ */
+export function boardSections(fold: BoardFold, me: Handle, told = false): { kind: BoardKind; text: string }[] {
   const b = formatBoardId(fold.id);
   const retired = (h: Handle): boolean => {
     const m = fold.members.get(h);
@@ -103,6 +150,8 @@ export function boardSections(fold: BoardFold, me: Handle): { kind: BoardKind; t
     return m.cwd !== cwd ? `${line} · workspace \`${m.cwd}\`` : line;
   });
   const out: { kind: BoardKind; text: string }[] = [];
+  const dossier = dossierText(fold) ?? (told ? dossierEmpty(fold) : null);
+  if (dossier !== null) out.push({ kind: DOSSIER_KIND, text: dossier });
   if (threads.length > 0) out.push({ kind: "threads", text: [`The threads of ${b}:`, ...threads].join("\n") });
   if (roster.length > 0) out.push({ kind: "roster", text: [`The members of ${b}:`, ...roster].join("\n") });
   return out;
