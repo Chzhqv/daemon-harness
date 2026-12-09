@@ -113,6 +113,27 @@ describe("the delay of a wake by agent posts (H)", () => {
     expect(fake.requests).toHaveLength(1);
   });
 
+  it("counts a member whose wake the delay holds back as due, not working, so that a board with it is not quiet", async () => {
+    let release!: () => void;
+    const hold = new Promise<void>((r) => (release = r));
+    fake.enqueueFor("You are @lead", { text: "read it", hold });
+    const b = openHub().create({ cwd: work });
+    b.addMember({ handle: "w1", permission: "worker", owner: "lead" });
+    // Read through a wider type, so that this file also typechecks against a board without `due`.
+    const counts = (): [number, number | undefined] => {
+      const info = b.info() as { working: number; due?: number };
+      return [info.working, info.due];
+    };
+    expect(counts()).toEqual([0, 0]);
+    report(b, "w1", "REPORT-ONE");
+    expect(counts()).toEqual([0, 1]);
+    await until(() => counts()[0] === 1, "the lead's run");
+    expect(counts()).toEqual([1, 0]);
+    release();
+    await until(() => settled(b, "lead") === 1, "the end of the lead's run");
+    expect(counts()).toEqual([0, 0]);
+  });
+
   it("agent posts that keep coming start the run at the upper bound after the first, while they still come", async () => {
     fake.enqueueFor("You are @lead", ...Array.from({ length: 30 }, () => ({ text: "read" })));
     const b = openHub().create({ cwd: work });

@@ -1028,6 +1028,15 @@ daemon trace <board> <handle> [--follow] [--json]
 daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     (milestone-1 threads)
 ```
 
+`daemon board wait <board> [--timeout <seconds>]` returns once no member is in a run and none has a
+run still to come, seen three times in a row, 200 ms apart; exit 1 when the time limit (default 600 s)
+passes first. A member has a run still to come when it is in no run and has not stopped, as a wait
+counts it: something for it is after its cursor. The board's info (`board.get`, `board.list`) gives
+both counts, `working` and `due`. A wake by agent posts is held back for up to 8 s, and a spawned
+worker's brief is such a post: without `due`, a lead that spawns workers and passes at once left the
+board with nobody in a run until the delay ended, and the command returned before any worker had
+started. A job in the background is counted in neither: its end wakes its member later.
+
 ## 11. Testing
 
 - `npm test`: unit and integration tests (vitest). Board tests drive real runs against
@@ -1053,7 +1062,9 @@ daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     
   `test/helpers/jobs.ts` gives a test an engine on a scratch folder.
 - Board tests open their hub with `NO_WAKE_DELAY` (`test/helpers/wake-delay.ts`), so a wake by
   agent posts starts at once; `src/board/wake-delay.test.ts` tests the delay with short numbers
-  given to the hub, and the daemon's own. A Claude Code member's wait is tested with the fake
+  given to the hub, and the daemon's own, and that a member whose wake the delay holds back is
+  counted `due`. `src/cli/cli.test.ts` runs `daemon board wait` against a real daemon whose lead
+  spawns a worker and passes: it returns only after the worker's run. A Claude Code member's wait is tested with the fake
   `claude`, through the member plugin and the member socket (`src/board/drivers/claude-wait.test.ts`):
   a worker that must not stop yet waits in a command for a file the test writes, so no case
   depends on how long a step takes.
@@ -1238,3 +1249,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-08 | A post or a loop cannot flood a member. `board_read` gives the posts its arguments match (`thread`, `seqs`, `since`, `only_waking_me`, `offset`, `max_bytes`) oldest first, in at most 8 KiB with its members line, ends a read that stops early with `[… N more posts: board_read offset=K]`, and shows a first post too large to fit cut, with the `board_sql` query that reads the rest; `limit` and "the newest posts" are gone, and a wake's closing note names `board_read since=N`. The wake guard tells the lead as soon as a thread's streak of waking worker posts reaches ten, checking again at every later one, so a tenth post by a worker with no lead no longer puts the notice off by ten. `board_sql` waits up to 500 ms for a busy database and then fails with `EBUSY` |
 | 2026-12-08 | No worker is left running or idle after its task. A retire is final and follows one rule for who may retire whom (the human, the system and a client anyone; a member only a worker it owns); it takes the subtree deepest first, writes `member_retired` and one note first, stops a member in a run at once (the 30 s grace is gone), then its jobs, then removes its temp and plugin folders and its clean, merged worktree. A worker retires itself with `board_pass` `retire: true`, held to the settle (`retire_armed`) and dropped by work that arrives first; the system retires a worker idle for 15 minutes with nothing holding it. A retired handle respawns as `<name>-<n>`, and a wake of it names its successor. A job's end after its starter retired goes to the first active member up the owner chain. A topic thread whose workers are all retired and that waits on nobody is archived (`thread_archived`; `thread_reopened` by a post). Both drivers' briefings say how retiring works |
 | 2026-12-08 | A lead that can start workers is told, once, how to run a builder and a reviewer as a pair: both briefed in `#general` (no tool makes a topic thread), the builder wakes the reviewer when ready, the reviewer answers waking only the builder, the builder wakes the lead only with the approved result, the lead awaits both since the builder alone stops at every handoff, the `[wake-guard]` notice comes after `WAKE_GUARD_STREAK` worker-to-worker wakes in a row (the number now declared in `proto/board.ts`, so that the line can quote it), and the lead retires the reviewer when the pair finishes. One line of `memberPrompt`, for both drivers; a worker and a lead that can start nobody are not given it. No new mechanism: tests with the fake `claude` show that the wake list, the wait and the idle retire's hold carry the recipe |
+| 2026-12-08 | `daemon board wait` no longer returns while a wake is still to come: a board's info counts `due`, the members in no run that have not stopped as a wait counts them (a wake by agent posts is held back for up to 8 s, and a spawned worker's brief is one), and the command waits until both it and `working` are 0. A lead that spawned workers and passed at once had left the board with nobody in a run for the length of the delay, and a smoke board's check then ran before any worker had started. |

@@ -531,6 +531,12 @@ export interface BoardInfo {
   updated_ms: number;
   /** Members currently in a run. */
   working: number;
+  /**
+   * Members in no run that have not stopped, as a wait counts it: something for them is after their
+   * cursor, such as a wake by agent posts that the delay still holds back (up to 8 s), so a run of
+   * theirs is still to come.
+   */
+  due: number;
   /** Put away: hidden from lists by default; nobody posts or runs until it is restored. */
   archived: boolean;
 }

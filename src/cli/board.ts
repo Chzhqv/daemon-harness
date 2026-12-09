@@ -365,8 +365,10 @@ export async function memberRetire(
 }
 
 /**
- * `daemon board wait`: returns once no member of the board is working, checked twice in a row so a
- * wake that is about to start is not missed. Exit 1 on timeout.
+ * `daemon board wait`: returns once no member of the board is working and none has a run still to
+ * come (`due`: a wake by agent posts is held back for up to 8 s, and a spawned worker's brief is
+ * such a post), seen three times in a row, 200 ms apart. A job in the background is not counted:
+ * its end wakes its member later. Exit 1 on timeout.
  */
 export async function boardWait(
   paths: StatePaths,
@@ -378,7 +380,7 @@ export async function boardWait(
     let quiet = 0;
     for (;;) {
       const { board } = await client.call("board.get", { board: opts.board, posts: 0 });
-      quiet = board.working === 0 ? quiet + 1 : 0;
+      quiet = board.working === 0 && board.due === 0 ? quiet + 1 : 0;
       if (quiet >= 3) return 0;
       if (Date.now() > end) {
         output.err(`${formatBoardId(opts.board)}: still working after ${Math.round(opts.timeoutMs / 1000)} s`);

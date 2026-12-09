@@ -336,6 +336,26 @@ describe("daemon with a daemon", () => {
     expect(c.fake.requests).toHaveLength(2);
   }, TEST_MS);
 
+  it("board wait returns only once a worker whose wake the delay holds back has run", async () => {
+    const c = current();
+    await startDaemon(c);
+    // The lead starts a worker and ends its run. The brief is an agent's post, so the worker's wake
+    // comes the daemon's 2 s later, and until then nobody is in a run.
+    c.fake.enqueueFor("You are @lead,", { toolCalls: [{ id: "s1", name: "member_spawn", arguments: { handle: "w1", brief: "W1 TASK: say done" } }] }, { text: "started w1" });
+    c.fake.enqueueFor("You are @w1,", { text: "W1 DONE" });
+    const created = await runCli(c, ["board", "new", "--cwd", c.home, "--", "start one worker"]);
+    expect(created.code, created.stderr).toBe(0);
+    expect(created.stdout).toBe("b1\n");
+
+    const waited = await runCli(c, ["board", "wait", "b1", "--timeout", "30"]);
+    expect(waited.code, waited.stderr).toBe(0);
+    // By then the worker had been asked and its run had ended.
+    expect(c.fake.requests.filter((r) => JSON.stringify(r.body.messages[0]).includes("You are @w1,"))).toHaveLength(1);
+    const trace = await runCli(c, ["trace", "b1", "w1", "--json"]);
+    expect(trace.code, trace.stderr).toBe(0);
+    expect(trace.stdout).toContain('"type":"run_settled"');
+  }, TEST_MS);
+
   it("new defaults --cwd to the working directory and makes --cwd absolute", async () => {
     const c = current();
     await startDaemon(c);

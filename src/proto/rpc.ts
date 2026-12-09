@@ -84,6 +84,7 @@ export const BoardInfoSchema = z.looseObject({
   created_ms: MillisSchema,
   updated_ms: MillisSchema,
   working: CountSchema,
+  due: CountSchema.default(0),
   archived: z.boolean().default(false),
 });
 
