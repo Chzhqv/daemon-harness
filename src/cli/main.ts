@@ -12,7 +12,7 @@ import { parseThreadId, type ThreadId } from "../proto/ids.js";
 import { createThread, daemonRestart, daemonStatus, daemonStop, describeError, threadShow, type Output } from "./commands.js";
 import { monitor } from "./monitor.js";
 import { parseBoardId, type BoardId } from "../proto/board.js";
-import { boardArchive, boardCost, boardList, boardNew, boardPin, boardPost, boardShow, boardWait, followLog, memberAdd, memberRetire, memberTool } from "./board.js";
+import { boardArchive, boardCost, boardList, boardNew, boardPin, boardPost, boardShow, boardThread, boardWait, followLog, memberAdd, memberRetire, memberTool, type ThreadCommand } from "./board.js";
 import { claudeSetup, claudeStatusLine, installClaude, removeClaude, SETUP_TARGET, SetupError } from "./setup.js";
 import { jobList, jobRead, jobStop } from "./jobs.js";
 
@@ -36,6 +36,9 @@ boards (a lead and workers that talk through posts):
   daemon board cost <board> [--json]     (tokens, cost and time of every run)
   daemon board pin <board> <seq>     (into the board's dossier, which every member is given)
   daemon board unpin <board> <seq>
+  daemon board thread new <board> <slug> [--title <t>] [--participants <h,h|all>]     (default: all)
+  daemon board thread rename <board> <thread> [--title <t>]     (no --title: clears it)
+  daemon board thread archive <board> <thread> [--unarchive]
   daemon post <board> [--thread <slug>] [--wake <h,h|none>] [--pin] [--supersedes <seq>] [--] "<text>"
   daemon member add <board> <handle> [--model <id>] [--driver daemon|claude] [--lead] [--owner <handle>] [--worktree [--repo <dir>]] [--desktop]
   daemon member-tool <tool> ['<json>'|-]     (inside a member's run: one board tool, as that member)
@@ -74,6 +77,7 @@ type Parsed =
   | { kind: "board-watch"; board: BoardId; after: number; json: boolean; follow: boolean }
   | { kind: "board-wait"; board: BoardId; timeoutMs: number }
   | { kind: "board-pin"; board: BoardId; seq: number; pinned: boolean }
+  | ({ kind: "board-thread"; board: BoardId } & ThreadCommand)
   | { kind: "post"; board: BoardId; thread: string; wake?: string[]; text: string; pinned?: boolean; supersedes?: number }
   | { kind: "member-add"; board: BoardId; handle: string; lead: boolean; model?: string; owner?: string; worktree: boolean; repo?: string; driver?: "daemon" | "claude"; desktop?: boolean }
   | { kind: "member-retire"; board: BoardId; handle: string }
@@ -352,10 +356,64 @@ function parseBoard(rest: readonly string[]): Parsed {
       expectNoArgs(positionals.slice(2));
       return { kind: "board-pin", board, seq, pinned: sub === "pin" };
     }
+    case "thread":
+      return parseBoardThread(tail);
     case undefined:
-      throw new UsageError("board needs a command: new, list, show, watch, wait, cost, pin or unpin");
+      throw new UsageError("board needs a command: new, list, show, watch, wait, cost, pin, unpin or thread");
     default:
       throw new UsageError(`unknown board command ${sub}`);
+  }
+}
+
+/** `board thread new|rename|archive`: what the human asks of the `thread` tool. */
+function parseBoardThread(rest: readonly string[]): Parsed {
+  const [action, ...tail] = rest;
+  switch (action) {
+    case "new": {
+      const { flags, positionals } = scanArgs(
+        tail,
+        new Map<string, FlagKind>([
+          ["--title", "value"],
+          ["--participants", "value"],
+        ]),
+      );
+      const board = boardArg(positionals[0], "board thread new");
+      const slug = positionals[1];
+      if (slug === undefined) throw new UsageError("board thread new needs the thread's slug, such as auth");
+      expectNoArgs(positionals.slice(2));
+      const given = stringFlag(flags, "--participants");
+      // Left out: everyone, as the board's own threads.
+      const participants =
+        given === undefined || given === "all"
+          ? ("all" as const)
+          : given
+              .split(",")
+              .map((h) => h.trim())
+              .filter((h) => h !== "");
+      const title = stringFlag(flags, "--title");
+      return { kind: "board-thread", board, action: "new", slug, participants, ...(title !== undefined ? { title } : {}) };
+    }
+    case "rename": {
+      const { flags, positionals } = scanArgs(tail, new Map<string, FlagKind>([["--title", "value"]]));
+      const board = boardArg(positionals[0], "board thread rename");
+      const thread = positionals[1];
+      if (thread === undefined) throw new UsageError("board thread rename needs the thread, such as auth or t3");
+      expectNoArgs(positionals.slice(2));
+      const title = stringFlag(flags, "--title");
+      return { kind: "board-thread", board, action: "rename", thread, ...(title !== undefined ? { title } : {}) };
+    }
+    case "archive": {
+      const { flags, positionals } = scanArgs(tail, new Map<string, FlagKind>([["--unarchive", "bool"]]));
+      const board = boardArg(positionals[0], "board thread archive");
+      const thread = positionals[1];
+      if (thread === undefined) throw new UsageError("board thread archive needs the thread, such as auth or t3");
+      expectNoArgs(positionals.slice(2));
+      return { kind: "board-thread", board, action: "archive", thread, archived: !flags.has("--unarchive") };
+    }
+    case undefined:
+      throw new UsageError("board thread needs an action: new, rename or archive");
+    default:
+      throw new UsageError(`unknown board thread action ${action}`);
   }
 }
 
@@ -633,6 +691,10 @@ export async function main(argv: string[], output: Output): Promise<number> {
       return boardWait(paths, { board: parsed.board, timeoutMs: parsed.timeoutMs }, output);
     case "board-pin":
       return boardPin(paths, { board: parsed.board, seq: parsed.seq, pinned: parsed.pinned }, output);
+    case "board-thread": {
+      const { kind: _k, ...opts } = parsed;
+      return boardThread(paths, opts, output);
+    }
     case "post": {
       const { kind: _k, ...opts } = parsed;
       return boardPost(paths, opts, output);

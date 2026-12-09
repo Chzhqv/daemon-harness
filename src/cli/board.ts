@@ -38,10 +38,15 @@ export function renderBoardEvent(raw: Raw, slugs: Map<number, string>): string {
       return `${at} thread #${String(e["slug"])} created by @${String(e["created_by"])}`;
     case "thread_participants_added":
       return `${at} ${(e["handles"] as string[]).map((h) => `@${h}`).join(" ")} joined #${slugs.get(e["thread"] as number) ?? e["thread"]}`;
+    // Archived automatically or with the thread tool; reopened by a post or the tool.
     case "thread_archived":
-      return `${at} thread #${slugs.get(e["thread"] as number) ?? e["thread"]} archived: its workers are retired and nothing in it waits on the human`;
+      return `${at} thread #${slugs.get(e["thread"] as number) ?? e["thread"]} archived`;
     case "thread_reopened":
-      return `${at} thread #${slugs.get(e["thread"] as number) ?? e["thread"]} reopened by a post`;
+      return `${at} thread #${slugs.get(e["thread"] as number) ?? e["thread"]} reopened`;
+    case "thread_renamed": {
+      const slug = slugs.get(e["thread"] as number) ?? e["thread"];
+      return typeof e["title"] === "string" ? `${at} thread #${slug} renamed "${oneLine(e["title"])}"` : `${at} thread #${slug} title cleared`;
+    }
     case "member_added": {
       const opts = (e["options"] ?? {}) as Raw;
       const owner = e["owner"] ? `, owner @${String(e["owner"])}` : "";
@@ -338,6 +343,24 @@ export async function boardPost(
     const pinned = opts.pinned === true ? ", pinned" : "";
     const replaces = opts.supersedes !== undefined ? `; #${opts.supersedes} is superseded` : "";
     output.out(`#${r.seq} posted in t${r.thread}${pinned}${replaces}; woke ${woke}`);
+    return 0;
+  });
+}
+
+/** What `daemon board thread` sends: the `thread` tool's arguments, as the human gives them. */
+export type ThreadCommand =
+  | { action: "new"; slug: string; title?: string; participants: string[] | "all" }
+  | { action: "rename"; thread: string; title?: string }
+  | { action: "archive"; thread: string; archived: boolean };
+
+/**
+ * `daemon board thread new|rename|archive`: the human makes, renames or archives a thread with the
+ * `thread` tool's rules and messages. It prints the tool's reply; a refusal is the board's.
+ */
+export async function boardThread(paths: StatePaths, opts: { board: BoardId } & ThreadCommand, output: Output): Promise<number> {
+  return withDaemon(paths, output, 2, async ({ client }) => {
+    const r = await client.call("board.thread", opts);
+    output.out(r.text);
     return 0;
   });
 }

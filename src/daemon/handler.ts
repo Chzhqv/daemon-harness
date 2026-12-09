@@ -8,7 +8,7 @@ import { code, methods, notify, PROTOCOL, type MethodName } from "../proto/rpc.j
 import { RpcError } from "../rpc/error.js";
 import type { Connection, RequestContext, RpcHandler } from "../rpc/server.js";
 import { BoardError } from "../board/board.js";
-import { boardTool } from "../board/member.js";
+import { boardTool, threadTool } from "../board/member.js";
 import type { BoardHub } from "../board/hub.js";
 import type { BoardStore } from "../board/store.js";
 import { LogPump } from "../board/subscription.js";
@@ -252,6 +252,11 @@ export class DaemonHandler implements RpcHandler {
         if (this.#control.stopping) throw new RpcError(code.SHUTTING_DOWN, "daemon is shutting down");
         const board = this.#hub.get(params["board"] as number);
         return board.pin(HUMAN, params["seq"] as number, params["pinned"] as boolean);
+      }
+      case "board.thread": {
+        if (this.#control.stopping) throw new RpcError(code.SHUTTING_DOWN, "daemon is shutting down");
+        const { board: id, ...args } = params as { board: number } & Record<string, unknown>;
+        return threadTool(this.#hub.get(id), HUMAN, args);
       }
       case "board.events": {
         const board = this.#hub.get(params["board"] as number);

@@ -245,6 +245,25 @@ function boardMethods() {
       /** `seq`: the `pin_changed` event's own seq; `target`: the post's. */
       result: z.looseObject({ seq: SeqSchema, target: SeqSchema, pinned: z.boolean() }),
     },
+    /**
+     * The `thread` tool as the human: `new` (slug, participants, title), `rename` (thread, title; no
+     * title clears it) or `archive` (thread; `archived: false` unarchives). The board's own
+     * refusals and messages; `text` is the tool's reply.
+     */
+    "board.thread": {
+      params: z.looseObject({
+        board: BoardIdSchema,
+        action: z.string(),
+        slug: z.string().optional(),
+        /** Handles, or "all" / ["all"] for everyone. */
+        participants: z.union([z.string(), z.array(z.string())]).optional(),
+        /** Slug ("pair"), "t3" or an id. */
+        thread: z.union([z.string(), z.number().int().positive()]).optional(),
+        title: z.string().nullable().optional(),
+        archived: z.boolean().optional(),
+      }),
+      result: z.looseObject({ text: z.string(), thread: BoardThreadSchema }),
+    },
     "board.events": {
       params: z.looseObject({ board: BoardIdSchema, after_seq: SeqSchema.default(0), limit: CountSchema.max(500).optional() }),
       result: z.looseObject({ events: z.array(WireBoardEnvelopeSchema), head_seq: SeqSchema }),

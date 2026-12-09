@@ -29,6 +29,7 @@ const specMethods = [
   "board.get",
   "board.post",
   "board.pin",
+  "board.thread",
   "board.events",
   "board.subscribe",
   "board.unsubscribe",

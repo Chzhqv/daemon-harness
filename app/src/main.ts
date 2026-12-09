@@ -384,7 +384,7 @@ function renderThreads(): void {
         {
           class: `thread-item ${t.slug === state.thread ? "active" : ""} ${t.archived === true ? "archived" : ""}`,
           dataset: { thread: t.slug },
-          ...(t.archived === true ? { title: "Archived: its workers are retired and nothing in it waits on you. A post here opens it again." } : {}),
+          ...(t.archived === true ? { title: "Archived. A post here opens it again." } : {}),
           onclick: () => {
             state.thread = t.slug;
             resetWake();
