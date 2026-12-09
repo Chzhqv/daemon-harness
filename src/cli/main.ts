@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { REEXEC, execInPlace, runDaemon } from "../daemon/main.js";
 import { statePaths } from "../paths.js";
 import { parseThreadId, type ThreadId } from "../proto/ids.js";
-import { createThread, daemonRestart, daemonStatus, daemonStop, describeError, threadShow, type Output } from "./commands.js";
+import { createThread, daemonRestart, daemonStatus, daemonStop, daemonUpgrade, describeError, threadShow, UPGRADE_WAIT_S, type Output } from "./commands.js";
 import { monitor } from "./monitor.js";
 import { parseBoardId, type BoardId } from "../proto/board.js";
 import { boardArchive, boardCost, boardList, boardNew, boardPin, boardPost, boardShow, boardThread, boardWait, followLog, memberAdd, memberRetire, memberTool, type ThreadCommand } from "./board.js";
@@ -20,7 +20,8 @@ const USAGE = `usage:
   daemon daemon run
   daemon daemon status [--json]
   daemon daemon stop [--force]
-  daemon daemon restart [--force]     (waits up to 5m for members' runs to end; --force cuts them; refused while a thread's run is active, unless --force)
+  daemon daemon restart [--force]     (stops the daemon and starts a new one; refused while a member or a thread's run is active, unless --force)
+  daemon daemon upgrade [--now] [--wait <s>] [--always]     (starts the daemon again in place, same pid; waits here up to --wait seconds, default 1800, for members' runs to end; --now cuts them; --always: even on this CLI's build)
   daemon new [--cwd <dir>] [--model <id>] [--follow [--json]] [--] "<prompt>"
   daemon monitor <id> [--after <seq>] [--json]
   daemon thread <id> show [--json]
@@ -65,6 +66,7 @@ type Parsed =
   | { kind: "daemon-status"; json: boolean }
   | { kind: "daemon-stop"; force: boolean }
   | { kind: "daemon-restart"; force: boolean }
+  | { kind: "daemon-upgrade"; now: boolean; waitS: number; always: boolean }
   | { kind: "new"; cwd: string; model: string | undefined; follow: boolean; json: boolean; prompt: string }
   | { kind: "monitor"; id: ThreadId; after: number; json: boolean }
   | { kind: "thread-show"; id: ThreadId; json: boolean }
@@ -167,8 +169,20 @@ function parseDaemon(rest: readonly string[]): Parsed {
       expectNoArgs(positionals);
       return { kind: "daemon-restart", force: flags.has("--force") };
     }
+    case "upgrade": {
+      const { flags, positionals } = scanArgs(
+        tail,
+        new Map<string, FlagKind>([
+          ["--now", "bool"],
+          ["--wait", "value"],
+          ["--always", "bool"],
+        ]),
+      );
+      expectNoArgs(positionals);
+      return { kind: "daemon-upgrade", now: flags.has("--now"), waitS: countFlag(flags, "--wait", UPGRADE_WAIT_S), always: flags.has("--always") };
+    }
     case undefined:
-      throw new UsageError("daemon needs a command: run, status, stop or restart");
+      throw new UsageError("daemon needs a command: run, status, stop, restart or upgrade");
     default:
       throw new UsageError(`unknown daemon command ${sub}`);
   }
@@ -660,6 +674,8 @@ export async function main(argv: string[], output: Output): Promise<number> {
       return daemonStop({ paths, force: parsed.force }, output);
     case "daemon-restart":
       return daemonRestart({ paths, force: parsed.force }, output);
+    case "daemon-upgrade":
+      return daemonUpgrade({ paths, now: parsed.now, waitS: parsed.waitS, always: parsed.always }, output);
     case "new": {
       const created = await createThread(
         { paths, cwd: parsed.cwd, model: parsed.model, prompt: parsed.prompt },

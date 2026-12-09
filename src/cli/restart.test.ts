@@ -1,19 +1,19 @@
 /**
- * Part 9a, E, and part 9c, E to G: `daemon daemon restart` against a real daemon and the fake model.
- * It stops the daemon and starts a new one in the background: a new pid in a session of its own,
- * its output appended to daemon.log, the same boards. While a member is in a run it is not refused:
- * the daemon waits for the run to end (up to 5 minutes), starting no new run, and restarts then;
- * with --force it does not wait, and the member it cut is told so after the restart, in one
- * `[restart]` post that wakes it. While a thread's run is active it is refused, unless --force.
- * A daemon that exits as it starts is reported with the last lines of the log.
+ * Part 9a, E, part 9c, F and G, and part 9e, T1: `daemon daemon restart` against a real daemon and
+ * the fake model. It stops the daemon and starts a new one in the background: a new pid in a session
+ * of its own, its output appended to daemon.log, the same boards. It waits for nobody: while a
+ * member is in a run, or a thread's run is active, it is refused unless --force (`daemon daemon
+ * upgrade` waits for the members). With --force the member it cut is told so after the restart, in
+ * one `[restart]` post that wakes it. A daemon that exits as it starts is reported with the last
+ * lines of the log.
  */
-import { chmodSync, readFileSync, readlinkSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, readlinkSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createEnv, gateExists, isProcessAlive, readGatePid, releaseGate, slowCommand, waitFor, type TestEnv } from "../../test/helpers/harness.js";
 
-/** What the CLI says when it waits for the members in a run. */
-const WAITING = "1 member(s) working; the daemon restarts once their runs end, within 5m (--force cuts them now)";
+/** What the CLI says when it refuses for the members in a run. */
+const REFUSED = "1 member(s) working; a restart interrupts them. Use --force to restart anyway, or `daemon daemon upgrade` to wait for them";
 
 let env: TestEnv | undefined;
 /** The daemons the restarts started: no harness tracks them, so each test's end stops them. */
@@ -39,6 +39,7 @@ afterEach(async () => {
 interface Status {
   pid: number;
   running: number;
+  started_ms: number;
 }
 
 async function status(e: TestEnv): Promise<Status | null> {
@@ -91,19 +92,49 @@ async function settles(e: TestEnv, board: string, handle: string): Promise<strin
 }
 
 describe("E: daemon daemon restart", () => {
-  it("E. is not refused while the lead's run is active: it says it waits, and the daemon restarts only once the run has settled done, as a new daemon in a session of its own, writing to daemon.log, with the same boards; nobody gets a [restart] post", { timeout: 90_000 }, async () => {
+  it("T1. is refused while the lead's run is active: exit 1 with the members' message, at once; the daemon keeps its pid and start, the run goes on and settles done, and nobody gets a [restart] post", { timeout: 90_000 }, async () => {
     const e = (env = await createEnv());
     e.fake.enqueueFor("You are @lead", { toolCalls: [{ id: "c1", name: "shell", arguments: { command: slowCommand(e.gatesDir, "run") } }] }, { text: "done" });
     const first = await e.startDaemon();
     const created = await e.run(["board", "new", "--cwd", e.workDir, "--driver", "daemon", "--title", "kept", "--", "run it"]);
     expect(created.code, created.stderr.join("\n")).toBe(0);
     const board = created.stdout.join("").trim();
-    const second = await e.run(["board", "new", "--cwd", e.workDir, "--no-lead", "--title", "also kept"]);
-    expect(second.code, second.stderr.join("\n")).toBe(0);
     await waitFor(() => gateExists(e.gatesDir, "started", "run"), 15_000, "the run's command to start");
-    const before = await status(e);
+    const before = (await status(e))!;
     expect(before).toMatchObject({ pid: first.pid, running: 1 });
-    // What a restart keeps of each board (its head and counts move with the run).
+    const listed = await boards(e);
+
+    // The lead is in a run: refused at once, without waiting for it.
+    const cli = e.spawn(["daemon", "restart"]);
+    const deadline = Date.now() + 10_000;
+    while (!cli.exited && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+    expect({ exited: cli.exited, code: cli.exitCode, out: cli.stdout, err: cli.stderr }).toEqual({ exited: true, code: 1, out: [], err: [REFUSED] });
+    // Nothing changed: the same daemon, started when it was, the run still open.
+    expect(await status(e)).toMatchObject({ pid: first.pid, started_ms: before.started_ms, running: 1 });
+    expect(isProcessAlive(first.pid)).toBe(true);
+
+    releaseGate(e.gatesDir, "run");
+    await waitFor(async () => (await settles(e, board, "lead")).length === 1, 15_000, "the lead's run to settle");
+    expect(await settles(e, board, "lead")).toEqual(["done"]);
+    expect(await restartPosts(e, board)).toEqual([]);
+    expect(existsSync(join(e.stateDir, "restart.json"))).toBe(false);
+    expect(readFileSync(join(e.stateDir, "daemon.log"), "utf8")).not.toContain("shutting down");
+    expect((await boards(e)).length).toBe(listed.length);
+    expect(await status(e)).toMatchObject({ pid: first.pid, started_ms: before.started_ms, running: 0 });
+
+    const stop = await e.run(["daemon", "stop"]);
+    expect(stop.code, stop.stderr.join("\n")).toBe(0);
+    await first.waitForExit(10_000);
+  });
+
+  it("a restart with nobody working stops the daemon and starts a new one, in a session of its own, writing to daemon.log, with the same boards", { timeout: 90_000 }, async () => {
+    const e = (env = await createEnv());
+    const first = await e.startDaemon();
+    for (const title of ["kept", "also kept"]) {
+      const created = await e.run(["board", "new", "--cwd", e.workDir, "--no-lead", "--title", title]);
+      expect(created.code, created.stderr.join("\n")).toBe(0);
+    }
+    // What a restart keeps of each board.
     const kept = async (): Promise<unknown[]> =>
       (await boards(e)).map((b) => {
         const { id, title, cwd, project_root, created_ms, archived } = b as Record<string, unknown>;
@@ -112,23 +143,10 @@ describe("E: daemon daemon restart", () => {
     const listed = await kept();
     expect(listed.map((b) => (b as { title: string }).title)).toEqual(["kept", "also kept"]);
 
-    // The lead is in a run: the restart is not refused. It says it waits, and the daemon waits:
-    // still the same one, still serving, the run still open.
-    const cli = e.spawn(["daemon", "restart"]);
-    await waitFor(() => cli.stdout.includes(WAITING) || cli.exited, 15_000, "the restart to say it waits");
-    expect(cli.stdout).toEqual([WAITING]);
-    await new Promise((r) => setTimeout(r, 1_500));
-    expect(cli.exited).toBe(false);
-    expect(await status(e)).toMatchObject({ pid: first.pid, running: 1 });
-    expect(isProcessAlive(first.pid)).toBe(true);
-
-    // The run ends: then, and only then, the old daemon stops and a new one answers.
-    releaseGate(e.gatesDir, "run");
-    const exit = await cli.waitForExit(40_000);
-    expect(exit.code, cli.stderr.join("\n")).toBe(0);
-    expect(cli.stderr).toEqual([]);
-    expect(cli.stdout).toHaveLength(2);
-    const pid = startedPid(cli.stdout)!;
+    const done = await restart(e);
+    expect(done.code, done.err).toBe(0);
+    expect(done.out.split("\n")).toEqual([`daemon restarted (pid ${String(done.pid)})`]);
+    const pid = done.pid!;
     expect(pid).not.toBe(first.pid);
     await first.waitForExit(5000);
     expect(isProcessAlive(first.pid)).toBe(false);
@@ -137,15 +155,11 @@ describe("E: daemon daemon restart", () => {
     const log = join(e.stateDir, "daemon.log");
     expect([readlinkSync(`/proc/${pid}/fd/0`), readlinkSync(`/proc/${pid}/fd/1`), readlinkSync(`/proc/${pid}/fd/2`)]).toEqual(["/dev/null", log, log]);
     const logged = readFileSync(log, "utf8");
-    expect(logged).toContain(`"msg":"restart: 1 member(s) working; waiting up to 300 s for their runs to end, starting no new run"`);
-    expect(logged).toMatch(/"msg":"restart: the drain took \d+\.\d s; it cuts nothing"/);
+    expect(logged).toContain(`"msg":"restart: 0 member(s) working; not waiting"`);
     expect(logged).toContain(`"msg":"shutting down: restart"`);
     expect(logged).toContain(`"msg":"daemon starting: pid ${pid},`);
     expect(logged).toMatch(/"msg":"restart note from [^"]+: it names 0 member\(s\); told nobody"/);
     expect(await kept()).toEqual(listed);
-    // The run was not cut: it settled done, and nobody is told of a restart.
-    expect(await settles(e, board, "lead")).toEqual(["done"]);
-    expect(await restartPosts(e, board)).toEqual([]);
 
     const stop = await e.run(["daemon", "stop"]);
     expect(stop.code, stop.stderr.join("\n")).toBe(0);

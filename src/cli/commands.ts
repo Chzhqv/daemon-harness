@@ -5,11 +5,11 @@
 import { spawn } from "node:child_process";
 import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { RESTART_DRAIN_MS } from "../board/hub.js";
 import type { StatePaths } from "../paths.js";
 import { formatThreadId, type ThreadId } from "../proto/ids.js";
 import { RpcError } from "../rpc/error.js";
 import type { RpcClient } from "../rpc/client.js";
+import { buildString } from "../version.js";
 import { NO_DAEMON_MESSAGE, NoDaemon, connectDaemon, type Session } from "./connect.js";
 
 export interface Output {
@@ -24,6 +24,14 @@ const PROCESS_GONE_WAIT_MS = 2_000;
 /** How long `daemon restart` waits for the daemon it started to answer, and how often it tries. */
 const START_WAIT_MS = 15_000;
 const START_RETRY_MS = 100;
+/** How long `daemon upgrade` waits for the members in a run by default (`--wait`), in seconds. */
+export const UPGRADE_WAIT_S = 1_800;
+/** How often `daemon upgrade` reads the daemon's status while it waits for the members. */
+const UPGRADE_POLL_MS = 2_000;
+/** How often `daemon upgrade` looks for the daemon that replaced the old one. */
+const UPGRADE_LOOK_MS = 100;
+/** How long no daemon must answer, in a row, before `daemon upgrade` starts one itself. */
+const UPGRADE_GONE_GRACE_MS = 1_500;
 /** When that daemon exits first: how many of the log's last lines are shown, from how much of its end. */
 const LOG_LINES = 8;
 const LOG_TAIL_BYTES = 64 * 1024;
@@ -111,7 +119,10 @@ export interface DaemonStatusOptions {
   json: boolean;
 }
 
-/** `daemon daemon status`: the daemon.status fields plus the pid from initialize. */
+/**
+ * `daemon daemon status`: the daemon.status fields plus the pid from initialize. The `build:` line
+ * says so when the daemon runs another build than this CLI's.
+ */
 export async function daemonStatus(opts: DaemonStatusOptions, output: Output): Promise<number> {
   return withDaemon(opts.paths, output, 1, async ({ client, daemon }) => {
     const status = await client.call("daemon.status", {});
@@ -119,7 +130,11 @@ export async function daemonStatus(opts: DaemonStatusOptions, output: Output): P
     if (opts.json) {
       output.out(JSON.stringify(fields));
     } else {
-      for (const [key, value] of Object.entries(fields)) output.out(`${key}: ${String(value)}`);
+      const ours = buildString();
+      for (const [key, value] of Object.entries(fields)) {
+        const differs = key === "build" && value !== ours ? ` · differs from this CLI (${ours}); run \`daemon daemon upgrade\`` : "";
+        output.out(`${key}: ${String(value)}${differs}`);
+      }
     }
     return 0;
   });
@@ -165,14 +180,13 @@ export interface DaemonRestartOptions {
 }
 
 /**
- * `daemon daemon restart`: asks the daemon to restart, waits until its process is gone, and starts a
+ * `daemon daemon restart`: stops the daemon at once, waits until its process is gone, and starts a
  * new one in the background: a session of its own, its output appended to daemon.log. It returns
  * once the new one answers, or with the last lines of the log when it exits first.
  *
- * The daemon waits for the members in a run itself, up to `RESTART_DRAIN_MS`, starting no new run,
- * and this waits as long. With `--force` the daemon does not wait. A thread's run (`daemon new`) is
- * not waited for: while one is active the restart is refused unless forced, as `daemon daemon stop`
- * is.
+ * It waits for nobody: while a thread's run (`daemon new`) is active, or a member is in a run, it is
+ * refused unless forced. `daemon daemon upgrade` is the one that waits for the members. The daemon
+ * leaves the note of what it cut, and the new one tells each member it names.
  */
 export async function daemonRestart(opts: DaemonRestartOptions, output: Output): Promise<number> {
   const stopped = await withDaemon(opts.paths, output, 2, async ({ client, daemon }) => {
@@ -183,27 +197,129 @@ export async function daemonRestart(opts: DaemonRestartOptions, output: Output):
       return 1;
     }
     if (status.members_working > 0 && !opts.force) {
-      output.out(`${status.members_working} member(s) working; the daemon restarts once their runs end, within ${RESTART_DRAIN_MS / 60_000}m (--force cuts them now)`);
+      output.err(`${status.members_working} member(s) working; a restart interrupts them. Use --force to restart anyway, or \`daemon daemon upgrade\` to wait for them`);
+      return 1;
     }
     try {
-      await client.call("daemon.shutdown", { force: opts.force, reason: "restart" });
+      await client.call("daemon.shutdown", { force: true, reason: "restart" });
     } catch (err) {
       // The daemon drops the connection as it goes: that is the success we are waiting for.
       if (!client.isClosed) throw err;
     }
-    // As long as the daemon's drain can last, then the wait for it to go.
-    const closeWait = (opts.force ? 0 : RESTART_DRAIN_MS) + STOP_WAIT_MS;
-    if (!(await waitClosed(client, closeWait)) || !(await waitProcessGone(daemon.pid, STOP_WAIT_MS))) {
+    if (!(await waitClosed(client, STOP_WAIT_MS)) || !(await waitProcessGone(daemon.pid, STOP_WAIT_MS))) {
       output.err("the old daemon is still shutting down; run daemon daemon restart again in a moment");
       return 1;
     }
     return 0;
   });
-  return stopped !== 0 ? stopped : startDaemon(opts, output);
+  return stopped !== 0 ? stopped : startDaemon(opts, output, "restarted");
 }
 
-/** Starts `daemon run` in a session of its own, its output appended to the log, and waits until it answers. */
-async function startDaemon(opts: DaemonRestartOptions, output: Output): Promise<number> {
+export interface DaemonUpgradeOptions {
+  paths: StatePaths;
+  /** Cut the members' runs instead of waiting for them, and do not refuse for a thread's run. */
+  now: boolean;
+  /** How long to wait for the members, in seconds. */
+  waitS: number;
+  /** Upgrade even when the daemon runs this CLI's build. */
+  always: boolean;
+  /** As `DaemonRestartOptions.command`, for the daemon this starts when none comes back by itself. */
+  command?: { program: string; args: string[] };
+}
+
+/**
+ * `daemon daemon upgrade`: has the daemon start again in place, from what its files hold now, with
+ * the same pid. Unless `--now`, it first waits here, in the CLI, for the members in a run to settle,
+ * reading the daemon's status every `UPGRADE_POLL_MS` for up to `--wait` seconds, and it is refused
+ * while a thread's run is active. The daemon itself does not wait: the CLI asks for a forced upgrade,
+ * which cuts what still runs then and leaves the note of it. Then it waits for the old daemon to
+ * close, and for a daemon whose pid, start or build differs; when none answers for
+ * `UPGRADE_GONE_GRACE_MS` in a row, it starts one itself, as `daemon daemon restart` does.
+ */
+export async function daemonUpgrade(opts: DaemonUpgradeOptions, output: Output): Promise<number> {
+  const ours = buildString();
+  let old: Session["daemon"] | null = null;
+  const asked = await withDaemon(opts.paths, output, 2, async ({ client, daemon }) => {
+    if (!opts.always && daemon.build === ours) {
+      output.out(`daemon already runs this build (${ours})`);
+      return 0;
+    }
+    if (!opts.now) {
+      let status = await client.call("daemon.status", {});
+      const threads = Math.max(0, status.running - status.members_working);
+      if (threads > 0) {
+        output.err(`${threads} run(s) active; an upgrade interrupts them. Use --now to upgrade anyway (daemon daemon upgrade --now), or wait for them`);
+        return 1;
+      }
+      if (status.members_working > 0) {
+        output.out(`${status.members_working} member(s) working; upgrading once they settle (--now interrupts them)`);
+        const deadline = performance.now() + opts.waitS * 1000;
+        while (status.members_working > 0) {
+          const left = deadline - performance.now();
+          if (left <= 0) {
+            output.err(`${status.members_working} member(s) still working after ${opts.waitS}s; run \`daemon daemon upgrade --now\` to interrupt them`);
+            return 1;
+          }
+          await delay(Math.min(UPGRADE_POLL_MS, left));
+          status = await client.call("daemon.status", {});
+        }
+      }
+    }
+    output.out(`upgrading daemon ${daemon.build || "unknown"} -> ${ours || "unknown"}`);
+    try {
+      await client.call("daemon.shutdown", { force: true, reason: "upgrade" });
+    } catch (err) {
+      // The daemon drops the connection as it goes: that is the success we are waiting for.
+      if (!client.isClosed) throw err;
+    }
+    if (!(await waitClosed(client, STOP_WAIT_MS))) {
+      output.err("the old daemon is still shutting down; run `daemon daemon upgrade` again in a moment");
+      return 1;
+    }
+    old = daemon;
+    return 0;
+  });
+  if (asked !== 0 || old === null) return asked;
+  return awaitReplacement(opts, output, old);
+}
+
+/**
+ * After the old daemon closed: looks every `UPGRADE_LOOK_MS`, up to `STOP_WAIT_MS`, for a daemon whose
+ * pid, start or build differs from `old`'s. When none answers for `UPGRADE_GONE_GRACE_MS` in a row (no
+ * socket, or a refused connection; any other failure starts the count again), it starts one itself.
+ */
+async function awaitReplacement(opts: DaemonUpgradeOptions, output: Output, old: Session["daemon"]): Promise<number> {
+  const deadline = performance.now() + STOP_WAIT_MS;
+  let goneSince: number | null = null;
+  for (;;) {
+    try {
+      const { client, daemon } = await connectDaemon(opts.paths);
+      client.close();
+      goneSince = null;
+      if (daemon.pid !== old.pid || daemon.started_ms !== old.started_ms || daemon.build !== old.build) {
+        output.out(`daemon upgraded (pid ${daemon.pid}, build ${daemon.build || "unknown"})`);
+        return 0;
+      }
+    } catch (err) {
+      if (!(err instanceof NoDaemon)) goneSince = null;
+      else {
+        goneSince ??= performance.now();
+        if (performance.now() - goneSince >= UPGRADE_GONE_GRACE_MS) return startDaemon(opts, output, "started");
+      }
+    }
+    if (performance.now() >= deadline) {
+      output.err("the old daemon is still shutting down; run `daemon daemon upgrade` again in a moment");
+      return 1;
+    }
+    await delay(UPGRADE_LOOK_MS);
+  }
+}
+
+/**
+ * Starts `daemon run` in a session of its own, its output appended to the log, and waits until it
+ * answers; then prints `daemon <done> (pid N)`.
+ */
+async function startDaemon(opts: { paths: StatePaths; command?: { program: string; args: string[] } }, output: Output, done: "restarted" | "started"): Promise<number> {
   const { paths } = opts;
   mkdirSync(paths.stateDir, { recursive: true, mode: 0o700 });
   const log = openSync(paths.log, "a", 0o600);
@@ -233,7 +349,7 @@ async function startDaemon(opts: DaemonRestartOptions, output: Output): Promise<
     try {
       const session = await connectDaemon(paths);
       session.client.close();
-      output.out(`daemon restarted (pid ${session.daemon.pid})`);
+      output.out(`daemon ${done} (pid ${session.daemon.pid})`);
       return 0;
     } catch {
       // not up yet
