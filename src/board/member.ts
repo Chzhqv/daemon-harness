@@ -14,7 +14,7 @@ import { runTool, SHELL_TIMEOUT_DOC, shellDoc, TOOL_SCHEMAS, type ToolOutcome } 
 import { exitText, firstLine, type ShellContext } from "../agent/tools/shell.js";
 import { FOREGROUND_WAIT_MS, OUTPUT_BYTES } from "../jobs/jobs.js";
 import { END_LINES, logIfThere } from "../jobs/log.js";
-import { ALL, formatBoardId, isMemberHandle, WAKE_GUARD_STREAK, type Handle, type JobEndedEvent, type PostView } from "../proto/board.js";
+import { ALL, formatBoardId, isMemberHandle, isThreadSlug, WAKE_GUARD_STREAK, type Handle, type JobEndedEvent, type Participants, type PostView, type ThreadInfo } from "../proto/board.js";
 import type { BoardRuntime, JobReport } from "./board.js";
 import { BoardError } from "./errors.js";
 import { SQL_MAX_ROWS, SQL_VIEWS } from "./sql.js";
@@ -117,6 +117,20 @@ export function dossierText(fold: BoardFold): string | null {
   return parts.join(POST_GAP);
 }
 
+/**
+ * One thread as the threads section lists it, `#slug (tN) — title · @a @b`: its participants
+ * without the retired ones, `everyone` for all, `nobody` when none is left.
+ */
+export function threadLine(fold: BoardFold, t: { id: number; slug: string; title: string | null; participants: Participants }): string {
+  const retired = (h: Handle): boolean => {
+    const m = fold.members.get(h);
+    return m !== undefined && m.retired !== null;
+  };
+  const title = t.title !== null && t.title.trim() !== "" ? ` — ${t.title.trim()}` : "";
+  const who = t.participants === ALL ? "everyone" : t.participants.filter((h) => !retired(h)).map((h) => `@${h}`).join(" ") || "nobody";
+  return `#${t.slug} (t${t.id})${title} · ${who}`;
+}
+
 /** What a member told of pinned posts before is told once the board has none pinned. */
 export function dossierEmpty(fold: BoardFold): string {
   return `The dossier of ${formatBoardId(fold.id)} is empty: nothing is pinned now.`;
@@ -131,15 +145,7 @@ export function dossierEmpty(fold: BoardFold): string {
  */
 export function boardSections(fold: BoardFold, me: Handle, told = false): { kind: BoardKind; text: string }[] {
   const b = formatBoardId(fold.id);
-  const retired = (h: Handle): boolean => {
-    const m = fold.members.get(h);
-    return m !== undefined && m.retired !== null;
-  };
-  const threads = [...fold.threads.values()].filter((t) => !t.archived).map((t) => {
-    const title = t.title !== null && t.title.trim() !== "" ? ` — ${t.title.trim()}` : "";
-    const who = t.participants === ALL ? "everyone" : t.participants.filter((h) => !retired(h)).map((h) => `@${h}`).join(" ") || "nobody";
-    return `- #${t.slug} (t${t.id})${title} · ${who}`;
-  });
+  const threads = [...fold.threads.values()].filter((t) => !t.archived).map((t) => `- ${threadLine(fold, t)}`);
   // Each member's driver and role; where it works, when that is not where `me` works.
   const cwd = fold.members.get(me)?.cwd;
   const roster = fold.activeMembers().map((m) => {
@@ -448,7 +454,9 @@ export function memberPrompt(fold: BoardFold, handle: Handle, canSpawn = true, d
       PIN_RULE,
       "- For work that splits, start workers with member_spawn. Each gets your brief in #general and reports back by waking you. Give a worker everything it needs in its brief: it sees only the posts that reach it.",
       AWAIT_RULE("workers"),
-      ...(canSpawn ? [RETIRE_LEAD, PAIR_RECIPE] : []),
+      ...(canSpawn ? [RETIRE_LEAD] : []),
+      THREAD_LEAD,
+      ...(canSpawn ? [PAIR_RECIPE] : []),
       "- A worker that reviews another's change has no fixed model: pick it by the size of the change (a small diff: the cheapest; a large or risky one: a stronger one).",
       "- To check or try things, prefer ways that need no screen: read the code, run its tests or scripts, call it with curl. Those are faster, cheaper and repeatable.",
       '- Only for what truly needs the screen (a desktop app\'s windows, a page you cannot reach another way, seeing how something looks), spawn one Claude Code worker with desktop: true and a sonnet-tier model. Give it one focused task and what to report. One member uses the desktop at a time, so retire it when it is done.',
@@ -459,6 +467,7 @@ export function memberPrompt(fold: BoardFold, handle: Handle, canSpawn = true, d
       named ? `- You were started by ${m?.owner ? `@${m.owner}` : "the human"}. Do the task in your brief.` : "- Do the task in your brief.",
       `- When you are done or blocked, report with board_post in the thread you were briefed in, waking ${named ? `@${m?.owner ?? "your lead"}` : "whoever started you"}. You cannot wake the human.`,
       RETIRE_WORKER,
+      THREAD_WORKER,
     );
     if (canSpawn) {
       lines.push(
@@ -495,12 +504,21 @@ const RETIRE_LEAD =
   "- One task, one worker: spawn a fresh worker instead of briefing an idle one again. Workers retire after their summary; retire one yourself with member_retire (it takes its own workers too). Spawning a retired handle gives `<name>-2`; the spawn's reply has the handle it got.";
 
 /**
- * How a lead runs a builder and a reviewer as a pair, said once in the briefing of a lead that can
- * start workers, after the lines on waiting and retiring that it builds on. It quotes the wake
- * guard's number. No tool makes a topic thread, so it names #general, where member_spawn posts
- * both briefs.
+ * How a lead makes a topic thread, said once in every lead's briefing (before the pair recipe, which
+ * puts the pair in one) and in the human's own session's.
  */
-const PAIR_RECIPE = `- Pair recipe for work that needs review: spawn a builder and a reviewer, both briefed in #general. The builder wakes the reviewer when ready; the reviewer answers waking only the builder (approve, or send back with findings); the builder wakes you only with the approved result. Await both (\`[builder, reviewer]\`): the builder alone stops at every handoff. After ${WAKE_GUARD_STREAK} worker-to-worker wakes in a row in one thread, the daemon wakes you with a \`[wake-guard]\` notice: step in or let them continue. When the pair finishes, retire the reviewer.`;
+const THREAD_LEAD = '- Create topic threads with `thread` (`action: "new"`) and `participants` (handles, or `["all"]`).';
+
+/** How a worker makes a topic thread, said once in every worker's briefing. */
+const THREAD_WORKER =
+  '- Create a topic thread with `thread` (`action: "new"`) and explicit `participants` (you are always added); rename or archive only threads you created.';
+
+/**
+ * How a lead runs a builder and a reviewer as a pair, said once in the briefing of a lead that can
+ * start workers, after the lines on waiting, retiring and topic threads that it builds on. It quotes
+ * the wake guard's number.
+ */
+const PAIR_RECIPE = `- Pair recipe for work that needs review: spawn a builder and a reviewer in one topic thread. The builder wakes the reviewer when ready; the reviewer answers waking only the builder (approve, or send back with findings); the builder wakes you only with the approved result. Await both (\`[builder, reviewer]\`): the builder alone stops at every handoff. After ${WAKE_GUARD_STREAK} worker-to-worker wakes in a row in one thread, the daemon wakes you with a \`[wake-guard]\` notice: step in or let them continue. When the pair finishes, retire the reviewer.`;
 
 /** The rule for `board_pass` with `await`, said once in the briefing of whoever can use it. */
 const AWAIT_RULE = (whom: string): string =>
@@ -742,10 +760,100 @@ const RETIRE_SCHEMA = {
   parameters: object({ handle: { type: "string", description: "The worker's handle." } }, ["handle"]),
 };
 
-// ------------------------------------------------------------ the human's own session
+// ------------------------------------------------------------ the thread tool
 
-/** The session's tool that moves it on the board; the session plugin answers it by attaching again. */
+/** The tool that makes, renames and archives topic threads; the human's own session also moves on the board with it. */
 export const THREAD_TOOL = "thread";
+
+/** `thread`'s argument that names a thread. */
+const threadArg = (description: string): { type: string; description: string } => ({ type: "string", description: `Thread: \`t2\`, \`2\` or a slug. ${description}` });
+
+/**
+ * `thread` for a lead or a worker: `new`, `rename` and `archive`. A worker's says that `all` is the
+ * lead's and that it renames or archives only a thread it created.
+ */
+function threadSchema(worker: boolean): { name: string; description: string; parameters: Record<string, unknown> } {
+  return {
+    name: THREAD_TOOL,
+    description: worker
+      ? "Create a topic thread (`new`, with explicit `participants`), or `rename` or `archive` a thread you created."
+      : "Create (`new`, with `participants`), `rename` or `archive` a board thread.",
+    parameters: object(
+      {
+        action: { type: "string", enum: ["new", "rename", "archive"] },
+        slug: { type: "string", description: "new: the thread's slug" },
+        participants: {
+          type: "array",
+          items: { type: "string" },
+          description: worker ? "new: member handles (you are always added; `all` is the lead's)" : 'new: member handles, or `["all"]` for everyone',
+        },
+        thread: threadArg("rename, archive: the thread."),
+        title: { type: "string", description: "new, rename: the title" },
+        archived: { type: "boolean", description: "archive: false unarchives (default true)" },
+      },
+      ["action"],
+    ),
+  };
+}
+
+/**
+ * A thread's participants as `thread` takes them: `"all"`, or `["all"]` alone, is everyone; else a
+ * list of handles, each `[a-z0-9][a-z0-9_-]{0,31}` and never `all`.
+ */
+export function threadParticipants(raw: string | readonly string[]): Participants {
+  if (typeof raw === "string") {
+    if (raw === ALL) return ALL;
+    throw new BoardError("EINVALID", `participants must be "all" or a list of handles, not "${raw}"`);
+  }
+  if (raw.length === 1 && raw[0] === ALL) return ALL;
+  return raw.map((h) => {
+    if (!isThreadSlug(h)) throw new BoardError("EINVALID", `invalid handle \`${h}\`: must match [a-z0-9][a-z0-9_-]{0,31}`);
+    if (h === ALL) throw new BoardError("EINVALID", "handle `all` is reserved");
+    return h;
+  });
+}
+
+const ThreadArgs = z.object({
+  action: z.string(),
+  slug: z.string().nullish(),
+  participants: z.union([z.string(), z.array(z.string())]).nullish(),
+  thread: z.union([z.string(), z.number()]).nullish(),
+  title: z.string().nullish(),
+  archived: z.boolean().nullish(),
+});
+
+/**
+ * The `thread` tool as `by`, a member or the human: `new` makes a topic thread, `rename` sets or
+ * clears a thread's title, `archive` puts one away (`archived: false` opens it again), each within
+ * the board's rules. The reply says what was done, then shows the thread as the threads section
+ * lists it: `created #pair (t3) · @lead @w1 @w2`.
+ */
+export function threadTool(board: BoardRuntime, by: Handle, args: unknown): { text: string; thread: ThreadInfo } {
+  const a = parse(ThreadArgs, args);
+  const participants = a.participants === undefined || a.participants === null ? null : threadParticipants(a.participants);
+  const done = (what: string, thread: ThreadInfo): { text: string; thread: ThreadInfo } => ({ text: `${what} ${threadLine(board.fold, thread)}`, thread });
+  switch (a.action) {
+    case "new":
+    case "create": {
+      if (participants === null) throw new BoardError("EINVALID", 'thread action="new" requires `participants` (handles, or ["all"]).');
+      if (a.slug === undefined || a.slug === null) throw new BoardError("EINVALID", "thread `slug` is required");
+      return done("created", board.createThread(by, { slug: a.slug, title: a.title ?? null, participants }));
+    }
+    case "rename": {
+      if (a.thread === undefined || a.thread === null) throw new BoardError("EINVALID", "`thread` is required for rename");
+      return done("renamed", board.updateThread(by, a.thread, { title: a.title ?? null }));
+    }
+    case "archive": {
+      if (a.thread === undefined || a.thread === null) throw new BoardError("EINVALID", "`thread` is required for archive");
+      const archived = a.archived ?? true;
+      return done(archived ? "archived" : "reopened", board.updateThread(by, a.thread, { archived }));
+    }
+    default:
+      throw new BoardError("EINVALID", `unknown thread action \`${a.action}\`; expected new, rename, or archive`);
+  }
+}
+
+// ------------------------------------------------------------ the human's own session
 
 /** `member_spawn` for the human's own session: the human's rights, so a lead too. */
 function sessionSpawnSchema(offer: SpawnOffer): { name: string; description: string; parameters: Record<string, unknown> } {
@@ -881,7 +989,7 @@ function parse<T>(schema: z.ZodType<T>, args: unknown): T {
 }
 
 /** The board tools, by name, as `handle`: the same in a run and through `member.tool`. */
-export const BOARD_TOOLS: readonly string[] = ["board_post", "board_read", "board_pass", "board_sql", "job_wait", "job_stop", "member_spawn", "member_retire", "skill", ...DESKTOP_SCHEMAS.map((s) => s.name)];
+export const BOARD_TOOLS: readonly string[] = ["board_post", "board_read", "board_pass", "board_sql", "job_wait", "job_stop", "member_spawn", "member_retire", THREAD_TOOL, "skill", ...DESKTOP_SCHEMAS.map((s) => s.name)];
 
 /**
  * Runs one board tool as `handle`. Null when `name` is not a board tool. Throws a BoardError when the
@@ -1006,6 +1114,8 @@ export async function boardTool(
       const gone = await board.retire(a.handle.replace(/^@/, ""), handle);
       return { text: gone.length > 0 ? `retired ${gone.map((h) => `@${h}`).join(", ")}` : "already retired", isError: false };
     }
+    case THREAD_TOOL:
+      return { text: threadTool(board, handle, args).text, isError: false };
     default:
       if (isDesktopTool(name)) return board.desktopTool(handle, name, args);
       return null;
@@ -1031,6 +1141,7 @@ export function boardToolSchemas(board: BoardRuntime, handle: Handle): { name: s
     ...(claude ? [] : [JOB_STOP_SCHEMA]),
     ...(offer !== null ? [spawnSchema(offer)] : []),
     ...(offer !== null || owns ? [RETIRE_SCHEMA] : []),
+    threadSchema(board.fold.members.get(handle)?.permission === "worker"),
     SKILL_SCHEMA,
     ...(board.fold.members.get(handle)?.options["desktop"] === true ? DESKTOP_SCHEMAS : []),
   ];

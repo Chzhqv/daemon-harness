@@ -680,7 +680,7 @@ describe("the spawn tool of a Claude Code member", () => {
     expect(Object.keys(s.properties)).not.toContain("desktop"); // only a lead gives the desktop
     // Nothing is cheaper than haiku: no spawn tool, no retire tool, and the prompt does not mention them.
     // A Claude Code member waits with job_wait and stops with its own TaskStop: it is offered no job_stop.
-    expect(boardToolSchemas(b, "low").map((t) => t.name)).toEqual(["board_post", "board_read", "board_pass", "board_sql", "job_wait", "skill"]);
+    expect(boardToolSchemas(b, "low").map((t) => t.name)).toEqual(["board_post", "board_read", "board_pass", "board_sql", "job_wait", "thread", "skill"]);
     expect(memberPrompt(b.fold, "low", b.spawnOffer("low") !== null)).not.toMatch(/member_spawn/);
     expect(memberPrompt(b.fold, "mid", b.spawnOffer("mid") !== null)).toMatch(/member_spawn/);
     await expect(boardTool(b, "low", "member_spawn", { brief: "x" }, new AbortController().signal)).rejects.toThrow(/no cheaper model tier/);

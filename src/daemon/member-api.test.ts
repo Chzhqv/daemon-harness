@@ -99,10 +99,10 @@ describe("the member API", () => {
       board: b.id,
       handle: "lead",
       permission: "orchestrator",
-      tools: ["board_post", "board_read", "board_pass", "board_sql", "job_wait", "job_stop", "member_spawn", "member_retire", "skill"],
+      tools: ["board_post", "board_read", "board_pass", "board_sql", "job_wait", "job_stop", "member_spawn", "member_retire", "thread", "skill"],
     });
     // A worker with no cheaper tier to spawn is offered no spawn tool.
-    expect((await call("GET", "/v1/me", { token: w1.token })).body).toMatchObject({ handle: "w1", permission: "worker", tools: ["board_post", "board_read", "board_pass", "board_sql", "job_wait", "job_stop", "skill"] });
+    expect((await call("GET", "/v1/me", { token: w1.token })).body).toMatchObject({ handle: "w1", permission: "worker", tools: ["board_post", "board_read", "board_pass", "board_sql", "job_wait", "job_stop", "thread", "skill"] });
   });
 
   it("runs a board tool as the token's member, with the text a run would see", async () => {
@@ -127,7 +127,7 @@ describe("the member API", () => {
     const lead = tokens.mint(b.id, "lead");
     const members = b.fold.members.size;
     const refused = await tool(w1.token, "member_spawn", { brief: "x" });
-    expect(refused).toEqual({ status: 403, body: { message: "member_spawn is not one of your board tools (board_post, board_read, board_pass, board_sql, job_wait, job_stop, skill)" } });
+    expect(refused).toEqual({ status: 403, body: { message: "member_spawn is not one of your board tools (board_post, board_read, board_pass, board_sql, job_wait, job_stop, thread, skill)" } });
     expect((await tool(w1.token, "desktop_screenshot", {})).status).toBe(403); // not given the desktop
     expect(b.fold.members.size).toBe(members);
     // The lead has it.

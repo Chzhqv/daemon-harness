@@ -1,7 +1,7 @@
 /**
  * Part 8b, B to D. The mechanisms under the pair recipe hold together, with Claude Code members: a
- * lead starts a reviewer and a builder with member_spawn, both briefed in #general, as the recipe
- * says. The builder's post wakes the reviewer and the reviewer's answer only the builder (B); a lead
+ * lead starts a reviewer and a builder with member_spawn, both briefed in #general (where
+ * member_spawn posts each brief). The builder's post wakes the reviewer and the reviewer's answer only the builder (B); a lead
  * that awaits both is started once, by the approved result, and one that awaits the builder alone at
  * the first handoff, as the recipe warns (C); the builder is not retired as idle while its post still
  * waits for the reviewer (D).
@@ -117,7 +117,7 @@ const tool = (name: string, args: unknown): unknown => ({ tool: { name, argument
 const say = (body: string, wake: string[]): unknown => tool("board_post", { thread: "general", body, wake });
 const spawn = (handle: string, brief: string): unknown => tool("member_spawn", { handle, brief, driver: "claude", model: "haiku" });
 
-/** The lead's first run as the recipe has it: a reviewer and a builder spawned, both briefed in #general. */
+/** The lead's first run: a reviewer and a builder spawned, both briefed in #general by member_spawn. */
 const SPAWN_PAIR = [
   spawn("reviewer", "REVIEW BRIEF: when @builder wakes you, review its change; answer waking only @builder: approve, or send it back with findings."),
   spawn("builder", "BUILD BRIEF: add the parser. When a change is ready, wake @reviewer; fix what it sends back; wake @lead only with the approved result."),

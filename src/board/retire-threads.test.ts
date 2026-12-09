@@ -3,8 +3,9 @@
  * on the human, checked after a retire and after a post of the human's; it leaves the threads
  * members are told of. A post into it opens it again. A question for the human holds it open, and
  * the human's answer archives it. #main and #general never are. A member of an archived thread
- * still runs a command. Topic threads are made here with `thread_created` in the log: no tool makes
- * one yet. The daemon driver against the fake model.
+ * still runs a command. Topic threads are made here with `thread_created` in the log; one the
+ * `thread` tool makes is archived the same way (drivers/claude-threads.test.ts, H). The daemon driver
+ * against the fake model.
  */
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";

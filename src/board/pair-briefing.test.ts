@@ -50,9 +50,9 @@ afterEach(() => {
   offer = true;
 });
 
-const RECIPE = `- Pair recipe for work that needs review: spawn a builder and a reviewer, both briefed in #general. The builder wakes the reviewer when ready; the reviewer answers waking only the builder (approve, or send back with findings); the builder wakes you only with the approved result. Await both (\`[builder, reviewer]\`): the builder alone stops at every handoff. After ${WAKE_GUARD_STREAK} worker-to-worker wakes in a row in one thread, the daemon wakes you with a \`[wake-guard]\` notice: step in or let them continue. When the pair finishes, retire the reviewer.`;
+const RECIPE = `- Pair recipe for work that needs review: spawn a builder and a reviewer in one topic thread. The builder wakes the reviewer when ready; the reviewer answers waking only the builder (approve, or send back with findings); the builder wakes you only with the approved result. Await both (\`[builder, reviewer]\`): the builder alone stops at every handoff. After ${WAKE_GUARD_STREAK} worker-to-worker wakes in a row in one thread, the daemon wakes you with a \`[wake-guard]\` notice: step in or let them continue. When the pair finishes, retire the reviewer.`;
 /** Parts of the recipe that no other line says. */
-const PARTS = ["Pair recipe", "both briefed in #general", "waking only the builder", "the approved result", "the builder alone stops at every handoff", "worker-to-worker", "[wake-guard]", "retire the reviewer"];
+const PARTS = ["Pair recipe", "in one topic thread", "waking only the builder", "the approved result", "the builder alone stops at every handoff", "worker-to-worker", "[wake-guard]", "retire the reviewer"];
 const count = (text: string, part: string): number => text.split(part).length - 1;
 
 /** A member's whole prompt as each driver gives it: the daemon driver's briefing, or Claude Code's briefing with its tool texts. */
@@ -123,10 +123,11 @@ describe("A. the pair recipe in a lead's briefing", () => {
     for (const driver of ["daemon", "claude"] as const) {
       const line = prompts(b, "lead")[driver].split("\n").find((l) => l.startsWith("- Pair recipe"));
       expect(line, driver).toBe(RECIPE);
-      // Any board tool it names by name is one of the lead's; it asks for no topic thread, which no tool makes.
+      // Any board tool it names by name is one of the lead's; the topic thread it asks for is made with the lead's `thread`.
       for (const tool of BOARD_TOOLS) if (new RegExp(`\\b${tool}\\b`).test(line!)) expect(names, `${driver}: ${tool}`).toContain(tool);
-      expect(line, driver).not.toMatch(/topic thread|thread_new|`thread`/);
+      expect(line, driver).toContain("in one topic thread");
     }
+    expect(names).toContain("thread");
     // What it asks the lead to do, each with the lead's own tool: spawn, a post's `wake`, `await`
     // with `members`, and the retire.
     expect(names).toEqual(expect.arrayContaining(["member_spawn", "board_post", "board_pass", "member_retire"]));
