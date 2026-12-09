@@ -437,6 +437,7 @@ export function memberPrompt(fold: BoardFold, handle: Handle, canSpawn = true, d
     "- Nothing you write reaches the board unless you call board_post. Your final reply text stays private, so post what others need to see.",
     '- A post wakes exactly the handles in its `wake` list; [] wakes nobody. Writing @name in the body only mentions; it never wakes. Waking someone in a thread adds them to it.',
     "- Post in the thread the conversation is in. Keep posts short and concrete: what you did, what you found, what you need.",
+    SUPERSEDE_RULE,
     "",
     ...(named ? ["You also have read, write, edit and shell for the files in your working directory, and js to run a short script that calls several tools in one step.", ""] : []),
   ];
@@ -444,6 +445,7 @@ export function memberPrompt(fold: BoardFold, handle: Handle, canSpawn = true, d
     lines.push(
       "As the lead:",
       '- Answer the human in #main. Wake ["human"] when you need a decision or when the work is done; otherwise leave them be.',
+      PIN_RULE,
       "- For work that splits, start workers with member_spawn. Each gets your brief in #general and reports back by waking you. Give a worker everything it needs in its brief: it sees only the posts that reach it.",
       AWAIT_RULE("workers"),
       ...(canSpawn ? [RETIRE_LEAD, PAIR_RECIPE] : []),
@@ -478,6 +480,12 @@ export function memberPrompt(fold: BoardFold, handle: Handle, canSpawn = true, d
   }
   return lines.join("\n");
 }
+
+/** What the lead pins, said once and only in a lead's briefing: only a lead's board_post has `pin`. */
+const PIN_RULE = "- Pin what every member must keep (board_post with `pin: true`).";
+
+/** How a member replaces its own outdated post, said once in every member's briefing: every board_post has `supersedes`. */
+const SUPERSEDE_RULE = "- Supersede your own outdated post instead of contradicting it: post the correction with `supersedes: <its seq>`.";
 
 /** How a worker retires itself, said once in every worker's briefing: it names only `board_pass`, which every member has. */
 const RETIRE_WORKER = `- Retire after your summary: call board_pass with \`retire: true\`; workers you started retire with you. New work goes to a fresh worker. A worker left idle for ${IDLE_RETIRE_MS / 60_000} minutes is retired anyway.`;
