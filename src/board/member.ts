@@ -14,7 +14,7 @@ import { runTool, SHELL_TIMEOUT_DOC, shellDoc, TOOL_SCHEMAS, type ToolOutcome } 
 import { exitText, firstLine, type ShellContext } from "../agent/tools/shell.js";
 import { FOREGROUND_WAIT_MS, OUTPUT_BYTES } from "../jobs/jobs.js";
 import { END_LINES, logIfThere } from "../jobs/log.js";
-import { ALL, formatBoardId, isMemberHandle, type Handle, type JobEndedEvent, type PostView } from "../proto/board.js";
+import { ALL, formatBoardId, isMemberHandle, WAKE_GUARD_STREAK, type Handle, type JobEndedEvent, type PostView } from "../proto/board.js";
 import type { BoardRuntime, JobReport } from "./board.js";
 import { BoardError } from "./errors.js";
 import { SQL_MAX_ROWS, SQL_VIEWS } from "./sql.js";
@@ -388,7 +388,7 @@ export function memberPrompt(fold: BoardFold, handle: Handle, canSpawn = true, d
       '- Answer the human in #main. Wake ["human"] when you need a decision or when the work is done; otherwise leave them be.',
       "- For work that splits, start workers with member_spawn. Each gets your brief in #general and reports back by waking you. Give a worker everything it needs in its brief: it sees only the posts that reach it.",
       AWAIT_RULE("workers"),
-      ...(canSpawn ? [RETIRE_LEAD] : []),
+      ...(canSpawn ? [RETIRE_LEAD, PAIR_RECIPE] : []),
       "- A worker that reviews another's change has no fixed model: pick it by the size of the change (a small diff: the cheapest; a large or risky one: a stronger one).",
       "- To check or try things, prefer ways that need no screen: read the code, run its tests or scripts, call it with curl. Those are faster, cheaper and repeatable.",
       '- Only for what truly needs the screen (a desktop app\'s windows, a page you cannot reach another way, seeing how something looks), spawn one Claude Code worker with desktop: true and a sonnet-tier model. Give it one focused task and what to report. One member uses the desktop at a time, so retire it when it is done.',
@@ -427,6 +427,14 @@ const RETIRE_WORKER = `- Retire after your summary: call board_pass with \`retir
 /** How a lead retires its workers, said once in the briefing of a lead that has member_spawn and member_retire. */
 const RETIRE_LEAD =
   "- One task, one worker: spawn a fresh worker instead of briefing an idle one again. Workers retire after their summary; retire one yourself with member_retire (it takes its own workers too). Spawning a retired handle gives `<name>-2`; the spawn's reply has the handle it got.";
+
+/**
+ * How a lead runs a builder and a reviewer as a pair, said once in the briefing of a lead that can
+ * start workers, after the lines on waiting and retiring that it builds on. It quotes the wake
+ * guard's number. No tool makes a topic thread, so it names #general, where member_spawn posts
+ * both briefs.
+ */
+const PAIR_RECIPE = `- Pair recipe for work that needs review: spawn a builder and a reviewer, both briefed in #general. The builder wakes the reviewer when ready; the reviewer answers waking only the builder (approve, or send back with findings); the builder wakes you only with the approved result. Await both (\`[builder, reviewer]\`): the builder alone stops at every handoff. After ${WAKE_GUARD_STREAK} worker-to-worker wakes in a row in one thread, the daemon wakes you with a \`[wake-guard]\` notice: step in or let them continue. When the pair finishes, retire the reviewer.`;
 
 /** The rule for `board_pass` with `await`, said once in the briefing of whoever can use it. */
 const AWAIT_RULE = (whom: string): string =>

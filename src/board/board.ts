@@ -37,6 +37,7 @@ import {
   HUMAN,
   MAIN_THREAD,
   SYSTEM,
+  WAKE_GUARD_STREAK,
   formatBoardId,
   isMemberHandle,
   parseMentions,
@@ -135,11 +136,8 @@ export interface MemberAccess {
   mint(board: BoardId, handle: Handle): { token: string; revoke: () => void };
 }
 
-/**
- * Worker posts in a row that wake someone in one thread, with no post by the human, a lead or the
- * system in between, before the daemon's `[wake-guard]` notice wakes the lead.
- */
-export const WAKE_GUARD_STREAK = 10;
+/** The wake guard's streak: declared in the protocol, where the lead's briefing takes it too. */
+export { WAKE_GUARD_STREAK };
 
 /**
  * How many posts in a row, newest first, in `thread` are waking posts by workers. A worker post that

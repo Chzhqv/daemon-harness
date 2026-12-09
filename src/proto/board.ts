@@ -24,6 +24,13 @@ export const MAIN_THREAD = 1;
 /** `#general`: the shared room every member is in. */
 export const GENERAL_THREAD = 2;
 
+/**
+ * Worker posts in a row that wake someone in one thread, with no post by the human, a lead or the
+ * system in between, before the daemon's `[wake-guard]` notice wakes the lead. The lead's briefing
+ * quotes it, so it is here, where both can take it.
+ */
+export const WAKE_GUARD_STREAK = 10;
+
 const HANDLE_RE = /^[a-z][a-z0-9_-]{0,31}$/;
 
 /** True for a handle a member may take: lowercase, starts with a letter, not reserved. */
