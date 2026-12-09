@@ -21,6 +21,13 @@
  * - `POST /v1/session/attach`  `{cwd, board?, thread?, handle?, new_board?, title?, session_id?}`:
  *                              puts the session on a board as a client (session.ts); the reply is
  *                              `{board, handle, thread: {id, slug, title}, head_seq}`
+ * - `GET  /v1/boards/<id>/events?handle=<client>&since=<seq>&wait_ms=<ms>`  the long poll: answered
+ *                              at once when the board has events after `since`, else at the first
+ *                              one or after `wait_ms` (at most 25 s). The reply is `{events,
+ *                              head_seq, has_more, wakes_for_handle, jobs_ended_for_handle}`: at
+ *                              most 500 events, the posts among them that wake that client, the
+ *                              ends of jobs owed to it with the text a member is given, and the
+ *                              seq to ask from next
  * - `POST /v1/boards/<id>/tools/<name>?handle=<client>`  a board tool of the session's, as that
  *                              client of that board; the body and the reply as for a member
  *
@@ -43,6 +50,11 @@ import { AttachRequestSchema, type AttachReply, type AttachRequest } from "./ses
 import { sameToken, type MemberGrant, type MemberTokens } from "./tokens.js";
 
 export const MEMBER_TOKEN_HEADER = "x-daemon-member-token";
+
+/** How long the session's long poll waits for an event at most. */
+export const SESSION_POLL_WAIT_MS = 25_000;
+/** How many events one answer of the long poll holds at most. */
+export const SESSION_POLL_EVENTS = 500;
 
 export interface MemberApi {
   /** The socket's path. */
@@ -126,16 +138,77 @@ export async function openMemberApi(o: MemberApiOptions): Promise<MemberApi> {
     return sameToken(h.slice(7).trim(), o.ownerToken);
   };
 
+  /** The board a session's path names, and the client of it its `handle` names; null when it answered already. */
+  const clientOf = (res: ServerResponse, url: URL, ref: string): { board: BoardRuntime; handle: string } | null => {
+    const id = parseBoardId(decodeURIComponent(ref));
+    if (id === null) {
+      send(res, 404, { message: `${ref} is not a board id: a board id looks like b3` });
+      return null;
+    }
+    let board: BoardRuntime;
+    try {
+      board = o.board(id);
+    } catch {
+      send(res, 404, { message: `board ${formatBoardId(id)} not found` });
+      return null;
+    }
+    const handle = url.searchParams.get("handle") ?? "";
+    if (!board.isClient(handle)) {
+      send(res, 403, { message: `@${handle} is not a client of ${formatBoardId(id)}: attach the session first` });
+      return null;
+    }
+    return { board, handle };
+  };
+
+  /** The session's long poll: what its client is given after `since`, once there is anything after it or the wait is over. */
+  const poll = async (res: ServerResponse, url: URL, ref: string): Promise<void> => {
+    const at = clientOf(res, url, ref);
+    if (at === null) return;
+    const { board, handle } = at;
+    const since = Number(url.searchParams.get("since") ?? "0");
+    const waitMs = Number(url.searchParams.get("wait_ms") ?? "0");
+    if (!Number.isSafeInteger(since) || since < 0 || !Number.isFinite(waitMs) || waitMs < 0) {
+      return send(res, 400, { message: "since is a seq (0 or more) and wait_ms a number of ms (0 or more)" });
+    }
+    if (board.fold.head <= since && waitMs > 0) {
+      await new Promise<void>((resolve) => {
+        const done = (): void => {
+          unwatch();
+          clearTimeout(timer);
+          res.off("close", done);
+          resolve();
+        };
+        // Watched before the head is read again, so an event between the two is not missed. The
+        // answer is read in a later turn, once every event of the write that woke it is applied.
+        const unwatch = board.watch(done);
+        const timer = setTimeout(done, Math.min(waitMs, SESSION_POLL_WAIT_MS));
+        res.on("close", done);
+        if (board.fold.head > since) done();
+      });
+    }
+    if (res.destroyed || res.writableEnded) return; // the session went away; it asks again from `since`
+    const feed = board.clientFeed(handle, since, SESSION_POLL_EVENTS);
+    send(res, 200, {
+      events: feed.events,
+      head_seq: feed.head,
+      has_more: feed.more,
+      wakes_for_handle: feed.wakes,
+      jobs_ended_for_handle: feed.jobEnds,
+    });
+  };
+
   /** A call of the human's own session. */
   const serveSession = async (req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> => {
     const path = url.pathname;
     const attach = path === "/v1/session/attach";
     const tool = /^\/v1\/boards\/([^/]+)\/tools\/([a-z_]+)$/.exec(path);
-    if (!attach && tool === null) {
-      return send(res, 404, { message: "not found: POST /v1/session/attach or POST /v1/boards/<id>/tools/<name>" });
+    const events = /^\/v1\/boards\/([^/]+)\/events$/.exec(path);
+    if (!attach && tool === null && events === null) {
+      return send(res, 404, { message: "not found: POST /v1/session/attach, GET /v1/boards/<id>/events or POST /v1/boards/<id>/tools/<name>" });
     }
-    if (req.method !== "POST") return send(res, 405, { message: "use POST" });
+    if (req.method !== (events !== null ? "GET" : "POST")) return send(res, 405, { message: events !== null ? "use GET" : "use POST" });
     if (!owner(req)) return send(res, 401, { message: "the session's routes take the owner token: Authorization: Bearer <the token in the daemon's state folder>" });
+    if (events !== null) return poll(res, url, events[1]!);
 
     if (attach) {
       const args = await readArgs(req);
@@ -153,18 +226,11 @@ export async function openMemberApi(o: MemberApiOptions): Promise<MemberApi> {
       }
     }
 
-    const id = parseBoardId(decodeURIComponent(tool![1]!));
-    const name = tool![2]!;
-    if (id === null) return send(res, 404, { message: `${tool![1]} is not a board id: a board id looks like b3` });
-    let board: BoardRuntime;
-    try {
-      board = o.board(id);
-    } catch {
-      return send(res, 404, { message: `board ${formatBoardId(id)} not found` });
-    }
     // Refused before the body is read: a handle that is not this board's client, a tool it is not offered.
-    const handle = url.searchParams.get("handle") ?? "";
-    if (!board.isClient(handle)) return send(res, 403, { message: `@${handle} is not a client of ${formatBoardId(id)}: attach the session first` });
+    const at = clientOf(res, url, tool![1]!);
+    if (at === null) return;
+    const { board, handle } = at;
+    const name = tool![2]!;
     if (!CLIENT_TOOLS.includes(name)) return send(res, 403, { message: `${name} is not one of the session's board tools (${CLIENT_TOOLS.join(", ")})` });
 
     const args = await readArgs(req);

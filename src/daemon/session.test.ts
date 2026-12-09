@@ -161,6 +161,101 @@ describe("A: a session attaches to a board as a client", () => {
   });
 });
 
+const poll = (board: number, handle: string, since: number, waitMs = 0): Promise<{ status: number; body: any }> =>
+  call("GET", `/v1/boards/b${board}/events?handle=${handle}&since=${since}&wait_ms=${waitMs}`, { bearer: owner });
+
+async function until(cond: () => boolean, what: string, ms = 15_000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!cond()) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
+describe("B: the session's long poll, on the daemon's side", () => {
+  it("gives the events after `since` at once, and of the posts only those that name the session in `wake`", async () => {
+    const r = await attach({ cwd: work });
+    const b = hub.get(r.body.board);
+    b.addMember({ handle: "lead", permission: "orchestrator", model: "fake/fake-model" });
+    const since = b.fold.head;
+    const named = b.post({ author: "lead", thread: "general", body: "for the session", wake: ["claude"] });
+    b.post({ author: "lead", thread: "general", body: "for nobody", wake: [] });
+    b.post({ author: "lead", thread: "general", body: "for all", wake: ["all"] });
+    b.post({ author: "claude", thread: "general", body: "the session's own", wake: ["lead"] });
+    const got = await poll(b.id, "claude", since, 5_000);
+    expect(got.status).toBe(200);
+    expect(got.body.events.map((e: any) => e.seq)).toEqual([since + 1, since + 2, since + 3, since + 4]);
+    expect(got.body).toMatchObject({ head_seq: b.fold.head, has_more: false, jobs_ended_for_handle: [] });
+    expect(got.body.wakes_for_handle).toEqual([{ seq: named.seq, thread: 2, slug: "general", author: "lead", kind: "chat", body: "for the session" }]);
+  });
+
+  it("waits for the first event after `since`, and an empty poll returns after its wait with nothing", async () => {
+    const r = await attach({ cwd: work });
+    const b = hub.get(r.body.board);
+    const head = b.fold.head;
+    const t0 = Date.now();
+    const empty = await poll(b.id, "claude", head, 300);
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(250);
+    expect(empty.body).toEqual({ events: [], head_seq: head, has_more: false, wakes_for_handle: [], jobs_ended_for_handle: [] });
+    const waiting = poll(b.id, "claude", head, 20_000);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const t1 = Date.now();
+    b.post({ author: "human", thread: "main", body: "wake up", wake: ["claude"] });
+    const got = await waiting;
+    expect(Date.now() - t1).toBeLessThan(5_000);
+    expect(got.body.wakes_for_handle.map((w: any) => w.body)).toEqual(["wake up"]);
+    expect(got.body.head_seq).toBe(b.fold.head);
+  });
+
+  it("gives at most 500 events an answer, and the seq to go on from", async () => {
+    const r = await attach({ cwd: work });
+    const b = hub.get(r.body.board);
+    const since = b.fold.head;
+    for (let i = 0; i < 520; i++) b.post({ author: "human", thread: "general", body: `post ${i}`, wake: i === 510 ? ["claude"] : [] });
+    const first = await poll(b.id, "claude", since);
+    expect([first.body.events.length, first.body.has_more, first.body.head_seq, first.body.wakes_for_handle.length]).toEqual([500, true, since + 500, 0]);
+    const second = await poll(b.id, "claude", first.body.head_seq);
+    expect([second.body.events.length, second.body.has_more, second.body.head_seq]).toEqual([20, false, b.fold.head]);
+    expect(second.body.wakes_for_handle.map((w: any) => w.body)).toEqual(["post 510"]);
+  });
+
+  it("gives the end of a job owed to the session, in the words a member is told it, and job_wait works for it", async () => {
+    const r = await attach({ cwd: work });
+    const b = hub.get(r.body.board);
+    b.addMember({ handle: "w1", permission: "worker", model: "fake/fake-model" });
+    const gate = join(root, "gate");
+    const command = `while [ ! -e ${gate} ]; do sleep 0.05; done; echo finished`;
+    const w1 = b.jobScope("w1");
+    const job = w1.engine.start({ scope: w1.scope, book: w1.book, owner: "w1", command, cwd: work, foreground: false }).job;
+    // The session waits on a member's job like a member does; a wait that ends first owes it nothing.
+    const waited = await clientTool(b.id, "claude", "job_wait", { jobs: [`j${job.id}`], timeout: 200 });
+    expect(waited.body.text).toMatch(/still running/);
+    // The session runs no command on the daemon, so here it is made to join the job as a member
+    // does by running the same command: then its end is owed to it.
+    const mine = b.jobScope("claude");
+    expect(mine.engine.start({ scope: mine.scope, book: mine.book, owner: "claude", command, cwd: work, foreground: false }).joined).toBe(true);
+    const since = b.fold.head;
+    const { writeFile } = await import("node:fs/promises");
+    await writeFile(gate, "");
+    await until(() => b.fold.endedJobs.has(job.id), "the job to end");
+    const got = await poll(b.id, "claude", since, 5_000);
+    expect(got.body.jobs_ended_for_handle).toEqual([{ seq: b.fold.endedJobs.get(job.id)!.seq, job: job.id, text: expect.stringMatching(new RegExp(`^Job j${job.id} has ended: .*which @w1 started and you joined\\.\nexit 0, `)) }]);
+    expect(got.body.jobs_ended_for_handle[0].text).toMatch(/finished/);
+    // Asked again from before it, the end is given again: the session's `since` is what moves.
+    expect((await poll(b.id, "claude", since)).body.jobs_ended_for_handle).toHaveLength(1);
+    expect((await poll(b.id, "claude", got.body.head_seq)).body.jobs_ended_for_handle).toEqual([]);
+  });
+
+  it("takes the owner token and a client of the board, and only GET", async () => {
+    const r = await attach({ cwd: work });
+    expect((await call("GET", `/v1/boards/b${r.body.board}/events?handle=claude&since=0`)).status).toBe(401);
+    expect((await call("GET", `/v1/boards/b${r.body.board}/events?handle=lead&since=0`, { bearer: owner })).status).toBe(403);
+    expect((await call("POST", `/v1/boards/b${r.body.board}/events?handle=claude&since=0`, { bearer: owner, body: {} })).status).toBe(405);
+    expect((await call("GET", `/v1/boards/b${r.body.board}/events?handle=claude&since=-1`, { bearer: owner })).status).toBe(400);
+    expect((await call("GET", `/v1/boards/b99/events?handle=claude&since=0`, { bearer: owner })).status).toBe(404);
+  });
+});
+
 describe("D: what the session's routes refuse", () => {
   it("takes only the owner token: no token and a member's token are refused", async () => {
     const b = hub.create({ cwd: work });

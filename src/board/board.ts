@@ -62,7 +62,7 @@ import {
   type WakeReason,
 } from "../proto/board.js";
 import { BoardError } from "./errors.js";
-import { BoardFold, deliverable, heldBy, immediate, type Deliverable, type FoldMember, type FoldThread, type FoldWait } from "./fold.js";
+import { BoardFold, deliverable, heldBy, immediate, postWakes, type Deliverable, type FoldMember, type FoldThread, type FoldWait } from "./fold.js";
 import { IDLE_RETIRE_MS, isIdle, nextFreeHandle, retireNote, successor, threadSettled, type IdleFacts } from "./retire.js";
 import { boardLedger, type LedgerJob } from "./ledger.js";
 import { BOARD_KINDS, boardSections, boardToolSchemas, CLAUDE_SHELL_TOOLS, DOSSIER_KIND, fitWakePosts, JOB_END_KIND, memberIdentity, memberPrompt, memberTools, renderJobEnd, WAKE_BUDGET, WAKE_POSTS_FLOOR, wakeTier, type SpawnOffer, type WakeTier } from "./member.js";
@@ -283,6 +283,28 @@ function humanOnly(seq: BoardSeq, why: "wrote" | "pinned", ask: string): string 
 /** Whom a lead asks when rule B refuses it. */
 const ASK_HUMAN = 'ask the human (a post in #main that wakes ["human"])';
 
+/** A post that wakes a client, as its session is given it. */
+export interface ClientWake {
+  seq: BoardSeq;
+  thread: number;
+  slug: string;
+  author: Handle;
+  kind: string;
+  body: string;
+}
+
+/** What a client's session is given of the log after a seq (`BoardRuntime.clientFeed`). */
+export interface ClientFeed {
+  events: BoardEnvelope[];
+  /** There are events after the last one given. */
+  more: boolean;
+  /** The seq to ask from next time. */
+  head: BoardSeq;
+  wakes: ClientWake[];
+  /** The ends of jobs owed to the client, each as the text a member is given. */
+  jobEnds: { seq: BoardSeq; job: number; text: string }[];
+}
+
 export interface PostReply {
   seq: BoardSeq;
   thread: number;
@@ -329,6 +351,8 @@ export class BoardRuntime {
   readonly #delays = new Map<Handle, { first: number; due: number; last: BoardSeq }>();
   /** Told of every event this board's log gets: the sleeps of scripts in runs, which end once a message waits. */
   readonly #listeners = new Set<() => void>();
+  /** Told of every event this board's log gets, after the sleeps: the long polls of the human's own sessions. */
+  readonly #watchers = new Set<() => void>();
 
   constructor(id: BoardId, deps: BoardDeps) {
     this.id = id;
@@ -341,6 +365,7 @@ export class BoardRuntime {
       // Before the listeners: a script asleep in a run then finds what it was told waiting.
       this.#push(env);
       for (const listener of [...this.#listeners]) listener();
+      for (const watcher of [...this.#watchers]) watcher();
     });
     this.#offTrace = deps.store.onTraceAppend((env) => {
       if (env.board === id) this.#heard.set(env.handle, env.at_ms);
@@ -355,6 +380,37 @@ export class BoardRuntime {
         if (event.type === "job_ended" && event.owed.length > 0) this.schedule();
       },
     };
+  }
+
+  /**
+   * Calls `watcher` after each event this board's log gets, until the returned function is called.
+   * The events of one write are applied one by one: a watcher that reads the board in a later turn
+   * finds them all.
+   */
+  watch(watcher: () => void): () => void {
+    this.#watchers.add(watcher);
+    return () => this.#watchers.delete(watcher);
+  }
+
+  /**
+   * What the session of client `handle` is given of the log after `since`: at most `limit` events,
+   * and of those the posts that wake it and the ends of jobs owed to it, each end in the words a
+   * member is told it in. `head`: the seq to go on from, the last event given when there are more.
+   */
+  clientFeed(handle: Handle, since: BoardSeq, limit: number): ClientFeed {
+    const from = this.#since(since);
+    const events = this.#log.slice(from, from + limit);
+    const more = from + events.length < this.#log.length;
+    const head = more ? events.at(-1)!.seq : Math.max(since, this.fold.head);
+    const wakes: ClientWake[] = [];
+    for (const env of events) {
+      const e = env.event;
+      if (e.type !== "posted" || !postWakes(this.fold, handle, { ...e, seq: env.seq })) continue;
+      wakes.push({ seq: env.seq, thread: e.thread, slug: this.fold.threads.get(e.thread)?.slug ?? `t${e.thread}`, author: e.author, kind: e.kind, body: e.body });
+    }
+    const m = this.fold.members.get(handle);
+    const jobEnds = m === undefined || events.length === 0 ? [] : this.#jobEnds(m, since, events.at(-1)!.seq).map((j) => ({ ...j, seq: this.fold.endedJobs.get(j.job)?.seq ?? 0 }));
+    return { events, more, head, wakes, jobEnds };
   }
 
   /** What `handle` runs commands with: the engine, this board as the scope, the board's log as the book. */
