@@ -42,7 +42,7 @@ export interface FoldThread {
   participants: Participants;
   /** For an explicit list: the seq at which each handle joined. */
   joinedAt: Map<Handle, BoardSeq>;
-  /** Put away: left out of what members are told of the board's threads. A post into it opens it again. */
+  /** Put away (the automatic archive, or the `thread` tool): left out of what members are told of the board's threads. A post into it opens it again. */
   archived: boolean;
 }
 
@@ -168,6 +168,11 @@ export class BoardFold {
       case "thread_reopened": {
         const thread = this.threads.get(event.thread);
         if (thread !== undefined) thread.archived = event.type === "thread_archived";
+        break;
+      }
+      case "thread_renamed": {
+        const thread = this.threads.get(event.thread);
+        if (thread !== undefined) thread.title = event.title;
         break;
       }
       case "member_added":

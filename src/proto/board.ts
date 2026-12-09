@@ -38,6 +38,16 @@ export function isMemberHandle(handle: string): boolean {
   return HANDLE_RE.test(handle) && !RESERVED.has(handle);
 }
 
+/**
+ * A topic thread's slug, and a handle in a thread's participants: lowercase, and it may start with a
+ * digit (`[a-z0-9][a-z0-9_-]{0,31}`).
+ */
+const THREAD_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+export function isThreadSlug(slug: string): boolean {
+  return THREAD_SLUG_RE.test(slug);
+}
+
 export function formatBoardId(id: BoardId): string {
   return `b${id}`;
 }
@@ -93,18 +103,29 @@ const ThreadParticipantsAddedSchema = z.looseObject({
 });
 
 /**
- * A topic thread put away: every worker in it is retired, and nothing in it waits on the human. It
- * leaves the threads members are told of. Never `#main` or `#general`.
+ * A topic thread put away: by the automatic archive, once every worker in it is retired and nothing
+ * in it waits on the human, or by the `thread` tool's `archive`. It leaves the threads members are
+ * told of. Never `#main` or `#general`.
  */
 const ThreadArchivedSchema = z.looseObject({
   type: z.literal("thread_archived"),
   thread: z.number().int().positive(),
 });
 
-/** An archived thread opened again, by a post into it (written just before that post). */
+/**
+ * An archived thread opened again: by a post into it (written just before that post), or by the
+ * `thread` tool's `archive` with `archived: false`.
+ */
 const ThreadReopenedSchema = z.looseObject({
   type: z.literal("thread_reopened"),
   thread: z.number().int().positive(),
+});
+
+/** A thread's title set by the `thread` tool's `rename`; null clears it. */
+const ThreadRenamedSchema = z.looseObject({
+  type: z.literal("thread_renamed"),
+  thread: z.number().int().positive(),
+  title: z.string().nullable(),
 });
 
 const MemberAddedSchema = z.looseObject({
@@ -313,6 +334,7 @@ export const BoardEventSchema = z.discriminatedUnion("type", [
   ThreadParticipantsAddedSchema,
   ThreadArchivedSchema,
   ThreadReopenedSchema,
+  ThreadRenamedSchema,
   MemberAddedSchema,
   MemberRetiredSchema,
   PostedSchema,
@@ -521,7 +543,7 @@ export interface ThreadInfo {
   title: string | null;
   created_by: Handle;
   participants: Participants;
-  /** Put away once its workers are retired and nothing waits on the human; a post opens it again. */
+  /** Put away once its workers are retired and nothing waits on the human, or by the `thread` tool; a post opens it again. */
   archived: boolean;
 }
 

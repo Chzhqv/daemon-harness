@@ -135,6 +135,7 @@ function threadOf(event: BoardEvent): number | null {
     case "thread_participants_added":
     case "thread_archived":
     case "thread_reopened":
+    case "thread_renamed":
       return event.thread;
     default:
       return null;
@@ -177,6 +178,7 @@ export class BoardStore {
       ),
       threadParticipants: p("SELECT participants_json FROM threads WHERE board_id = ? AND id = ?"),
       setParticipants: p("UPDATE threads SET participants_json = ? WHERE board_id = ? AND id = ?"),
+      setThreadTitle: p("UPDATE threads SET title = ? WHERE board_id = ? AND id = ?"),
       insertMember: p(
         "INSERT INTO members(board_id, handle, driver, permission, owner, cwd, options_json, joined_seq, joined_ms, board_cursor) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       ),
@@ -323,6 +325,9 @@ export class BoardStore {
         break;
       case "thread_participants_added":
         this.#addParticipants(board, event.thread, event.handles);
+        break;
+      case "thread_renamed":
+        s["setThreadTitle"]!.run(event.title, board, event.thread);
         break;
       case "member_added":
         s["insertMember"]!.run(

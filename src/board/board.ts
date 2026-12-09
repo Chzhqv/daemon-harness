@@ -40,6 +40,7 @@ import {
   WAKE_GUARD_STREAK,
   formatBoardId,
   isMemberHandle,
+  isThreadSlug,
   parseMentions,
   type BoardEnvelope,
   type BoardEvent,
@@ -52,6 +53,7 @@ import {
   type JobSpawnedEvent,
   type MemberInfo,
   type MemberState,
+  type Participants,
   type Permission,
   type PostKind,
   type PostView,
@@ -339,6 +341,18 @@ function humanOnly(seq: BoardSeq, why: "wrote" | "pinned", ask: string): string 
 /** Whom a lead asks when rule B refuses it. */
 const ASK_HUMAN = 'ask the human (a post in #main that wakes ["human"])';
 
+/** A thread of the fold as `board.get` gives it. */
+function threadInfo(t: FoldThread): ThreadInfo {
+  return {
+    id: t.id,
+    slug: t.slug,
+    title: t.title,
+    created_by: t.created_by,
+    participants: t.participants === ALL ? ALL : [...t.participants],
+    archived: t.archived,
+  };
+}
+
 /** A post that wakes a client, as its session is given it. */
 export interface ClientWake {
   seq: BoardSeq;
@@ -568,14 +582,7 @@ export class BoardRuntime {
   }
 
   threads(): ThreadInfo[] {
-    return [...this.fold.threads.values()].map((t) => ({
-      id: t.id,
-      slug: t.slug,
-      title: t.title,
-      created_by: t.created_by,
-      participants: t.participants === ALL ? ALL : [...t.participants],
-      archived: t.archived,
-    }));
+    return [...this.fold.threads.values()].map(threadInfo);
   }
 
   /** The newest `limit` posts, of one thread or of all, oldest first. */
@@ -1343,6 +1350,74 @@ export class BoardRuntime {
     if (!pinned && !this.fold.isHumanLike(by)) this.#ruleB(post);
     const env = this.#commit([{ type: "pin_changed", target, pinned, by }]).at(-1)!;
     return { seq: env.seq, target, pinned };
+  }
+
+  /**
+   * Makes a topic thread, as `by`: a lead, a worker, a client, or the human, who has a client's
+   * rights. A worker makes only a thread with explicit participants (`all` rooms are the lead's).
+   * The slug is `[a-z0-9][a-z0-9_-]{0,31}` and new on the board (`main` and `general` are taken). An
+   * explicit list puts the creator first, unless it is the human, and leaves out `human` (who is in
+   * every thread) and repeats; any other handle must be an active member. A blank title is none.
+   */
+  createThread(by: Handle, params: { slug: string; title?: string | null; participants: Participants }): ThreadInfo {
+    this.#notArchived();
+    const member = by === HUMAN ? null : this.#activeMember(by);
+    const permission = member?.permission ?? "client";
+    if (permission === "worker" && params.participants === ALL) {
+      throw new BoardError("EPERM", "a worker creates only threads with explicit participants (`all` rooms are the lead's)");
+    }
+    const slug = params.slug;
+    if (!isThreadSlug(slug)) throw new BoardError("EINVALID", `invalid thread slug \`${slug}\`: must match [a-z0-9][a-z0-9_-]{0,31}`);
+    if (this.fold.threadBySlug(slug) !== undefined) throw new BoardError("EINVALID", `thread \`${slug}\` already exists on board ${formatBoardId(this.id)}`);
+    let participants: Participants = ALL;
+    if (params.participants !== ALL) {
+      // `human` is in every thread; any other creator (a client too) is listed, so it stays in the thread it made.
+      const handles: Handle[] = by === HUMAN ? [] : [by];
+      for (const h of params.participants) {
+        if (h === HUMAN || handles.includes(h)) continue;
+        const m = this.fold.members.get(h);
+        if (m === undefined || m.retired !== null) throw new BoardError("EINVALID", `unknown participant @${h}; ${this.#activeHandlesHint()}`);
+        handles.push(h);
+      }
+      participants = handles;
+    }
+    const title = params.title?.trim() || null;
+    const id = Math.max(0, ...this.fold.threads.keys()) + 1;
+    this.#commit([{ type: "thread_created", thread: id, slug, title, created_by: by, participants }]);
+    return threadInfo(this.fold.threads.get(id)!);
+  }
+
+  /**
+   * Renames a thread (`title`: trimmed, and a blank or null one clears it) or archives it
+   * (`archived`; false opens it again), as `by`. A lead, a client and the human change any thread; a
+   * worker only one it created. `#main` and `#general` cannot be archived. Neither checks whether the
+   * thread is already in that state.
+   */
+  updateThread(by: Handle, ref: number | string, change: { title?: string | null; archived?: boolean }): ThreadInfo {
+    this.#notArchived();
+    const member = by === HUMAN ? null : this.#activeMember(by);
+    const thread = this.resolveThread(ref);
+    if (member !== null && member.permission === "worker" && thread.created_by !== by) {
+      throw new BoardError("EPERM", `a worker may rename or archive only threads it created; t${thread.id} was created by @${thread.created_by}`);
+    }
+    if ((thread.id === MAIN_THREAD || thread.id === GENERAL_THREAD) && change.archived === true) {
+      throw new BoardError("EINVALID", `cannot archive the built-in thread t${thread.id}`);
+    }
+    const events: BoardEvent[] = [];
+    if (change.title !== undefined) events.push({ type: "thread_renamed", thread: thread.id, title: change.title?.trim() || null });
+    if (change.archived !== undefined) events.push({ type: change.archived ? "thread_archived" : "thread_reopened", thread: thread.id });
+    this.#commit(events);
+    return threadInfo(this.fold.threads.get(thread.id)!);
+  }
+
+  /** The active handles, as a refused participant is told them: `@human` first, then the members in order of their handles. */
+  #activeHandlesHint(): string {
+    const handles = this.fold
+      .activeMembers()
+      .map((m) => m.handle)
+      .filter((h) => h !== HUMAN)
+      .sort();
+    return `active handles: ${["@human", ...handles.map((h) => `@${h}`)].join(", ")}`;
   }
 
   /**
