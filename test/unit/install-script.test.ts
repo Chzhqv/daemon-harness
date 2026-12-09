@@ -1,9 +1,11 @@
 /**
- * Part 9a, E: `scripts/install.sh` in a scratch home, on a scratch clone of a scratch origin, with
- * stubs for `npm` and `daemon` that record their calls: no network, no real build, no real daemon,
- * and HOME is a scratch folder, so nothing reads or writes the real ~/.claude. It pulls and builds;
- * it restarts a running daemon without --force; it reports no restart when that is refused; it sets
- * the plugin up again only when it is installed; it refuses a checkout that is not clean or not on main.
+ * Part 9a, E, and part 9e: `scripts/install.sh` in a scratch home, on a scratch clone of a scratch
+ * origin, with stubs for `npm` and `daemon` that record their calls: no network, no real build, no
+ * real daemon, and HOME is a scratch folder, so nothing reads or writes the real ~/.claude. It pulls
+ * and builds; it upgrades a running daemon without --now, saying that the upgrade waits up to 30
+ * minutes, that Ctrl-C leaves the old daemon running and that --now cuts the runs; it reports no
+ * upgrade when that is refused; it sets the plugin up again only when it is installed; it refuses a
+ * checkout that is not clean or not on main.
  */
 import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -60,9 +62,10 @@ beforeEach(() => {
 echo "daemon $*" >> "$STUBS/calls"
 case "$*" in
   "daemon status") [ -e "$STUBS/running" ] && exit 0; echo "no daemon running; start one with: daemon daemon run" >&2; exit 1 ;;
-  "daemon restart")
-    if [ -e "$STUBS/refuse" ]; then echo "1 run(s) active; a restart interrupts them. Use --force to restart anyway (daemon daemon restart --force), or wait for them" >&2; exit 1; fi
-    echo "daemon restarted (pid 4242)" ;;
+  "daemon upgrade")
+    if [ -e "$STUBS/refuse" ]; then echo "1 run(s) active; an upgrade interrupts them. Use --now to upgrade anyway (daemon daemon upgrade --now), or wait for them" >&2; exit 1; fi
+    echo "upgrading daemon 0.1.0+aaaaaaa -> 0.1.1+bbbbbbb"
+    echo "daemon upgraded (pid 4242, build 0.1.1+bbbbbbb)" ;;
   "setup") if [ -e "$STUBS/plugin" ]; then echo "claude   installed  (daemon setup claude)"; else echo "claude   not installed  (daemon setup claude)"; fi ;;
   "setup claude") echo "the plugin is installed for this user as daemon@daemon-local; nothing to change" ;;
   *) echo "the stub does not know: $*" >&2; exit 9 ;;
@@ -88,44 +91,62 @@ function install(o: { script?: string; src?: string; running?: boolean; refuse?:
   return { code: r.status, out: r.stdout, err: r.stderr, calls };
 }
 
+/** What the script says before it upgrades: the wait, Ctrl-C, and --now. */
+const UPGRADING = [
+  "upgrading the daemon: it waits up to 30 minutes for the members' runs to end;",
+  "Ctrl-C leaves the old daemon running, and daemon daemon upgrade --now cuts the runs",
+];
+
 describe("E: scripts/install.sh", () => {
-  it("pulls and builds the checkout it lives in, restarts a running daemon without --force, and sets an installed plugin up again", () => {
+  it("pulls and builds the checkout it lives in, upgrades a running daemon without --now, and sets an installed plugin up again", () => {
     const r = install({ running: true, plugin: true });
     expect(r.err).toBe("");
     expect(r.code).toBe(0);
     const head = git(origin, "rev-parse", "--short", "HEAD");
     expect(git(clone, "rev-parse", "--short", "HEAD")).toBe(head);
-    expect(r.calls).toEqual([`npm ci (in ${clone})`, `npm run build (in ${clone})`, "daemon daemon status", "daemon daemon restart", "daemon setup", "daemon setup claude"]);
+    expect(r.calls).toEqual([`npm ci (in ${clone})`, `npm run build (in ${clone})`, "daemon daemon status", "daemon daemon upgrade", "daemon setup", "daemon setup claude"]);
     expect(r.out.trim().split("\n")).toEqual([
       `building daemon-harness at ${head}`,
-      "daemon restarted (pid 4242)",
-      "daemon restarted",
+      ...UPGRADING,
+      "upgrading daemon 0.1.0+aaaaaaa -> 0.1.1+bbbbbbb",
+      "daemon upgraded (pid 4242, build 0.1.1+bbbbbbb)",
+      "daemon upgraded",
       "the plugin is installed for this user as daemon@daemon-local; nothing to change",
       "Claude Code plugin set up again",
       `installed: daemon-harness 0.1.1 (commit ${head}) in ${clone}`,
     ]);
   });
 
-  it("reports no restart when the restart is refused, says how to try again, and leaves a plugin that is not installed alone; DAEMON_SRC names the checkout", () => {
+  it("reports no upgrade when the upgrade is refused, says how to try again, and leaves a plugin that is not installed alone; DAEMON_SRC names the checkout", () => {
     const r = install({ script: SCRIPT, src: clone, running: true, refuse: true });
     expect(r.code).toBe(0);
-    expect(r.calls).toEqual([`npm ci (in ${clone})`, `npm run build (in ${clone})`, "daemon daemon status", "daemon daemon restart", "daemon setup"]);
-    expect(r.calls.some((c) => c.includes("--force"))).toBe(false);
-    expect(r.out).not.toContain("daemon restarted");
+    expect(r.calls).toEqual([`npm ci (in ${clone})`, `npm run build (in ${clone})`, "daemon daemon status", "daemon daemon upgrade", "daemon setup"]);
+    expect(r.calls.some((c) => c.includes("--now") || c.includes("--force") || c.includes("restart"))).toBe(false);
+    expect(r.out).not.toContain("daemon upgraded");
     expect(r.err.trim().split("\n")).toEqual([
-      "1 run(s) active; a restart interrupts them. Use --force to restart anyway (daemon daemon restart --force), or wait for them",
-      "daemon not restarted; it is still running the old build.",
-      "If a thread's run is active, wait for it and run: daemon daemon restart",
-      "or interrupt it with: daemon daemon restart --force",
+      "1 run(s) active; an upgrade interrupts them. Use --now to upgrade anyway (daemon daemon upgrade --now), or wait for them",
+      "daemon not upgraded; it is still running the old build.",
+      "Run daemon daemon upgrade again once the runs have ended,",
+      "or cut them with: daemon daemon upgrade --now",
     ]);
     expect(r.out.trim().split("\n").at(-1)).toBe(`installed: daemon-harness 0.1.1 (commit ${git(clone, "rev-parse", "--short", "HEAD")}) in ${clone}`);
   });
 
-  it("restarts nothing when no daemon is running", () => {
+  it("upgrades nothing when no daemon is running", () => {
     const r = install({ plugin: true });
     expect(r.code).toBe(0);
     expect(r.calls).toEqual([`npm ci (in ${clone})`, `npm run build (in ${clone})`, "daemon daemon status", "daemon setup", "daemon setup claude"]);
-    expect(r.out).not.toContain("daemon restarted");
+    expect(r.out).not.toContain("upgrad");
+  });
+
+  it("--help says that the upgrade waits up to 30 minutes for the members, that Ctrl-C leaves the old daemon running, and that --now cuts the runs", () => {
+    const r = spawnSync("sh", [SCRIPT, "--help"], { encoding: "utf8", env: { PATH: "/usr/bin:/bin", HOME: home } });
+    expect(r.status).toBe(0);
+    const text = r.stdout.replace(/\s+/g, " ");
+    for (const part of ["daemon daemon upgrade, never with --now", "waits here up to 30 minutes for the members' runs to end", "Ctrl-C while it waits leaves the old daemon running", "daemon daemon upgrade --now cuts the members' runs"]) {
+      expect(text).toContain(part);
+    }
+    expect(text).not.toContain("restart");
   });
 
   it("refuses a checkout with uncommitted changes, or one not on main, and runs nothing", () => {

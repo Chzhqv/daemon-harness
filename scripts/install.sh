@@ -1,7 +1,7 @@
 #!/bin/sh
 # Updates daemon-harness on this machine from main: fast-forwards the checkout, installs its
-# packages, builds it, restarts a running daemon (never with --force) and sets the Claude Code
-# plugin up again when it is installed. It builds here; there are no releases. See --help.
+# packages, builds it, upgrades a running daemon in place (never with --now) and sets the Claude
+# Code plugin up again when it is installed. It builds here; there are no releases. See --help.
 set -eu
 
 usage() {
@@ -13,9 +13,11 @@ Updates daemon-harness on this machine from the main branch:
      it runs `git pull --ff-only`.
   2. Runs `npm ci`, then `npm run build`, with the checkout's pinned Node (.tools/node) when
      it has one.
-  3. Restarts the daemon if one is running, never with --force: it waits up to 5 minutes for
-     the members' runs to end; while a thread's run is active the restart is refused, and the
-     daemon goes on with the old build until it is restarted.
+  3. Upgrades the daemon if one is running (daemon daemon upgrade, never with --now): the
+     daemon starts again in place, with the same pid. It first waits here up to 30 minutes for
+     the members' runs to end. Ctrl-C while it waits leaves the old daemon running, as does a
+     thread's run that is active; daemon daemon upgrade --now cuts the members' runs instead
+     of waiting for them.
   4. Runs `daemon setup claude` again if the Claude Code plugin is installed, so that the
      plugin follows this build.
 Steps 3 and 4 use the `daemon` command on PATH (README.md, Local install).
@@ -59,15 +61,17 @@ npm ci || die "npm ci failed in $src"
 npm run build || die "npm run build failed in $src"
 
 if command -v daemon >/dev/null 2>&1; then
-    # 3. The daemon, only when one is running, and never with --force: a restart refused because
-    #    a thread's run is active leaves it on the old build.
+    # 3. The daemon, only when one is running, and never with --now: the upgrade waits for the
+    #    members' runs, and one that is refused, gives up or is stopped leaves the old build running.
     if daemon daemon status >/dev/null 2>&1; then
-        if daemon daemon restart; then
-            echo "daemon restarted"
+        echo "upgrading the daemon: it waits up to 30 minutes for the members' runs to end;"
+        echo "Ctrl-C leaves the old daemon running, and daemon daemon upgrade --now cuts the runs"
+        if daemon daemon upgrade; then
+            echo "daemon upgraded"
         else
-            echo "daemon not restarted; it is still running the old build." >&2
-            echo "If a thread's run is active, wait for it and run: daemon daemon restart" >&2
-            echo "or interrupt it with: daemon daemon restart --force" >&2
+            echo "daemon not upgraded; it is still running the old build." >&2
+            echo "Run daemon daemon upgrade again once the runs have ended," >&2
+            echo "or cut them with: daemon daemon upgrade --now" >&2
         fi
     fi
 
@@ -84,7 +88,7 @@ if command -v daemon >/dev/null 2>&1; then
             ;;
     esac
 else
-    echo "note: daemon is not on PATH, so no daemon was restarted; see README.md, Local install" >&2
+    echo "note: daemon is not on PATH, so no daemon was upgraded; see README.md, Local install" >&2
 fi
 
 # 5. Finish.

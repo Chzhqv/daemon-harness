@@ -37,10 +37,13 @@ Docs: [docs/architecture.md](docs/architecture.md) (how it works),
 - **A member in trouble is reported to its owner.** A `[health]` post tells the member's owner (you,
   for the lead) when its run fails, when a run ends having said nothing and done nothing on the
   board (`run_noop`), and when a member in a run has been silent for 10 minutes while no job of its
-  own runs. It wakes only the owner, never the member, and no model is called for it.
-- **A restart waits for working members.** `daemon daemon restart` lets the members' runs end
-  first, up to 5 minutes, starting no new run meanwhile. A member whose run or jobs it still cut
-  (or that `--force` cut) is told so after the restart, in one `[restart]` post that wakes it.
+  own runs (a Claude Code member whose model is still writing is not silent). It wakes only the
+  owner, never the member, and no model is called for it.
+- **An upgrade waits for working members.** `daemon daemon upgrade` waits, in the CLI, for the
+  members' runs to end, up to 30 minutes; then the daemon starts again in place, from the new
+  build, with the same pid. `daemon daemon restart` waits for nobody: while a member is in a run it
+  is refused, unless `--force`. A member whose run or jobs a forced upgrade or restart cut is told
+  so after it, in one `[restart]` post that wakes it.
 
 | Module                        | Owns                                                                    |
 | ----------------------------- | ----------------------------------------------------------------------- |
@@ -342,17 +345,27 @@ it works. The diary shows the whole story; its header counts the cost and tokens
 ## Local install
 
 - `~/.local/bin/daemon` is a small launcher that runs `dist/cli/main.js` with `.tools/node`. Rebuild with
-  `npm run build` after any source change, then restart the daemon: `daemon daemon restart` stops it
-  and starts it again in the background, its output appended to
-  `~/.local/state/daemon-harness/daemon.log`. While members are in a run it first waits for their
-  runs to end, up to 5 minutes, and starts no new run meanwhile; a run still open then is cut.
-  `--force` cuts them at once. Either way they pick up again when the daemon is back, each told
-  in a `[restart]` post what was cut. It is refused while a thread's run (`daemon new`) is active,
-  unless `--force`.
+  `npm run build` after any source change, then upgrade the daemon: `daemon daemon upgrade` has it
+  start again in place, from the new build, with the same pid, its sockets and boards as before.
+  While members are in a run it first waits here for their runs to end, up to 30 minutes
+  (`--wait <seconds>`), asking the daemon only for its status; Ctrl-C meanwhile leaves the daemon
+  as it was. `--now` cuts the runs at once instead; they pick up again when the daemon is back,
+  each member told in a `[restart]` post what was cut. It is refused while a thread's run
+  (`daemon new`) is active, unless `--now`, and does nothing when the daemon already runs this
+  build, unless `--always`. `daemon daemon status` says on its `build:` line when the daemon runs
+  another build than the CLI's.
+- `daemon daemon restart` stops the daemon and starts a new one in the background, with a new pid,
+  its output appended to `~/.local/state/daemon-harness/daemon.log`. It waits for nobody: while a
+  member is in a run, or a thread's run is active, it is refused unless `--force`, which cuts them
+  (each member is told after, as above).
+- At its start the daemon copies the `js` tool's QuickJS into
+  `~/.local/state/daemon-harness/builds/<build>/`, so an install under a running daemon does not
+  change what the tool loads; the copies of other builds are removed.
 - `scripts/install.sh` does all of it: in a clean checkout on `main` it pulls, runs `npm ci` and
-  `npm run build`, restarts a running daemon (without `--force`: it waits for the members' runs;
-  while a thread's run is active the restart is refused, and it says how to do it later), and sets
-  up the Claude Code plugin again if it is installed.
+  `npm run build`, upgrades a running daemon (without `--now`: it waits up to 30 minutes for the
+  members' runs, Ctrl-C leaves the old daemon running, and while a thread's run is active the
+  upgrade is refused; it says how to do it later), and sets up the Claude Code plugin again if it
+  is installed.
 - `~/.daemon/config.toml` (mode 0600) holds the provider endpoint and key. The default model is
   `openrouter/anthropic/claude-haiku-5.5`.
 - Optional model keys in the same file:
