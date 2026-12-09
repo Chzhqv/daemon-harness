@@ -11,7 +11,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "build": "tsc -p tsconfig.build.json",
+    "build": "node scripts/stamp-build.mjs tsc -p tsconfig.build.json",
     "test": "vitest run --config vitest.config.ts",
     "test:acceptance": "npm run build && vitest run --config vitest.acceptance.config.ts",
     "test:escape": "vitest run --config vitest.escape.config.ts",
