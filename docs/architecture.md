@@ -41,9 +41,9 @@ Rules everything else follows:
 |             | `lock.ts`, `orphans.ts`, `recovery.ts`                       | Single-instance lock; the start-up sweep that stops what a dead daemon's jobs and runs left, and reports each job; thread recovery |
 |             | `registry.ts`, `thread.ts`, `subscription.ts`, `derive.ts` | Milestone-1 threads (one agent, one prompt, JSONL log)                                              |
 | `board/`  | `store.ts`                                                       | **BoardStore**: the SQLite database. Every write goes through here                            |
-|             | `fold.ts`                                                        | **BoardFold**: pure replay of board events into "who is where", plus `deliverable()`        |
-|             | `board.ts`                                                       | **BoardRuntime**: rules for post, spawn, retire, wake and wait; starts and settles runs; moves cursors |
-|             | `member.ts`                                                      | What a member is told: its prompt (`memberPrompt`), a post given whole or as a headline and fitted into a wake (`wakeTier`, `fitWakePosts`), the board's threads and members (`boardSections`), and its board tools (`memberTools`) |
+|             | `fold.ts`                                                        | **BoardFold**: pure replay of board events into "who is where" and the dossier, plus `deliverable()` |
+|             | `board.ts`                                                       | **BoardRuntime**: rules for post, pin, spawn, retire, wake and wait; starts and settles runs; moves cursors |
+|             | `member.ts`                                                      | What a member is told: its prompt (`memberPrompt`), a post given whole or as a headline and fitted into a wake (`wakeTier`, `fitWakePosts`), the board's dossier, threads and members (`boardSections`, `dossierText`), and its board tools (`memberTools`) |
 |             | `drivers/claude.ts`, `drivers/claude-plugin.ts`, `errors.ts`     | The Claude Code driver (`claude -p` per run) and the member plugin it starts with; `BoardError`, kept apart to avoid an import cycle |
 |             | `hub.ts`                                                         | **BoardHub**: every loaded board; model resolution from config                                |
 |             | `ledger.ts`                                                      | **The ledger**: each run's calls, tokens, cost and time, read from the traces                 |
@@ -109,7 +109,7 @@ transaction so they can never disagree with the logs.
 
 **Board events:** `created`, `thread_created`, `thread_participants_added`, `thread_archived` and
 `thread_reopened` (section 7, Thread archive), `member_added`, `member_retired`, `posted`,
-`archived`, `restored`, and the job events:
+`pin_changed` (section 7, The dossier), `archived`, `restored`, and the job events:
 
 | Type          | Meaning                                                                                                    |
 | ------------- | ---------------------------------------------------------------------------------------------------------- |
@@ -140,13 +140,18 @@ The wait events (section 5, step 2):
 A `wait_ended` that is `met` or `timed_out` is `deliverable()` to its member, and wakes it at once;
 the other wait events wake nobody.
 
+The dossier (section 7, The dossier): a `posted` event may carry `pinned: true` (pinned as it was
+posted) and `supersedes` (the seq of an earlier post it replaces), and `pin_changed` (`target`,
+`pinned`, `by`) pins or unpins a post after it was posted. A `pin_changed` wakes nobody: each
+member is given the dossier at its next run.
+
 **Trace events:**
 
 | Type                  | Meaning                                                                                                       |
 | --------------------- | ------------------------------------------------------------------------------------------------------------- |
 | `run_started`       | A run began; it covers board posts `from_board_seq..to_board_seq`; trigger `notified` or `resumed`      |
-| `context`           | Text put into the model's view. `kind`: `environment`, `instructions`, `skills`, `memory`, `threads`, `roster`, `job_end`, `wake`, `claude_session` |
-| `wake_sections`     | What a run's start (`at: "start"`) or an inbox delivery (`at: "inbox"`) gave, by section: each one's name (`threads`, `roster`, `job j<n>`, `interrupted`, `wait`, `posts`, `files`) and size in bytes, their sum (`bytes`), and how the posts since the cursor were given (`bodies`, `headlines`, `noted` in the closing note, `other_threads` left out) |
+| `context`           | Text put into the model's view. `kind`: `environment`, `instructions`, `skills`, `memory`, `dossier`, `threads`, `roster`, `job_end`, `wake`, `claude_session` |
+| `wake_sections`     | What a run's start (`at: "start"`) or an inbox delivery (`at: "inbox"`) gave, by section: each one's name (`dossier`, `threads`, `roster`, `job j<n>`, `interrupted`, `wait`, `posts`, `files`) and size in bytes, their sum (`bytes`), and how the posts since the cursor were given (`bodies`, `headlines`, `noted` in the closing note, `other_threads` left out) |
 | `assistant_message` | One model reply: text, tool calls, usage (tokens and real cost)                                               |
 | `tool_result`       | The answer to one tool call                                                                                   |
 | `inbox` | What the daemon told a working member and the run then read (section 5, step 4e): one row per job's end, and one with the end of a wait and the posts. A daemon-driver run reads it between model calls; a Claude Code run when its session replays the frame it was written in, and the row is written then, not when the frame was written. The run now covers the log up to `to_board_seq` |
@@ -162,7 +167,7 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
 ## 5. The life of a post (post → wake → run → cursor)
 
 1. **Post.** `BoardRuntime.post()` checks the rules (author active, participant of the thread, valid
-   wake list). It commits a `posted` event. Waking someone in a thread adds them to it.
+   wake list, and who may pin or supersede: section 7, The dossier). It commits a `posted` event. Waking someone in a thread adds them to it.
 2. **Wake.** After the commit, `schedule()` (coalesced in a microtask) asks, for each idle member,
    whether any event after its `board_cursor` is `deliverable()` to it. `@mentions` never wake; only
    the `wake` list does. The end of a job that is owed to a member is deliverable to it too, and
@@ -188,19 +193,20 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
 3. **Run start** (`#start`):
    - writes `run_started`
    - writes any standing `context` that is new or changed: the project's (section 9), then the
-     board's `threads` (each thread's slug, number, title and who is in it: everyone, or the
-     handles) and `roster` (each active member's handle, driver and role, `(you)` for the member
-     itself, and the branch of a member with a worktree or the folder of one that works elsewhere).
-     These two hold static facts only, no state and no time, so a member is sent them once and
-     again only when the board changes; a retired member leaves both, and an archived thread
-     leaves `threads`
+     board's `dossier` (the posts pinned now: section 7, The dossier), `threads` (each thread's
+     slug, number, title and who is in it: everyone, or the handles) and `roster` (each active
+     member's handle, driver and role, `(you)` for the member itself, and the branch of a member
+     with a worktree or the folder of one that works elsewhere). These hold static facts only, no
+     state and no time, so a member is sent them once and again only when the board changes; a
+     retired member leaves the threads and the roster, and an archived thread leaves `threads`
    - for a Claude Code member whose session holds none of it (`claudeSessionFresh`, read from the
      trace), writes every standing `context` instead, changed or not: when the run starts a
      session because the trace names none to resume (also after a run that wrote them and never
      got as far as Claude Code's first line: Claude Code did not start, the member socket was not
      open, the daemon died), and when the run resumes a session Claude Code compacted in the run
      before (a `claude_compacted` row after the last earlier `run_started`); the run after that
-     gets only what changed. The run's `wake_sections` then lists the threads and the roster
+     gets only what changed. The run's `wake_sections` then lists the board's sections: the
+     dossier when something is pinned, the threads and the roster
    - writes one `job_end` context for each job's end the member is owed (which job and whose,
      then `exit <code>, <time>, cwd <folder>`, the last 20 lines, the log file if it is still
      there): a message of its own for the daemon driver, a paragraph of a Claude Code run's one
@@ -218,8 +224,9 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
        the first line cut at 140 characters, and the size of the body (`(512 B)`). A post of a
        thread it is not in is left out, and so are its own. `board_read` reaches them all, and the
        member's prompt says once that `board_read` with their seqs shows the one-line posts.
-     - One start gives at most `WAKE_BUDGET`, 12 KiB, counted in bytes. The board's sections sent,
-       the ends of jobs, the notes and the files count first; the posts get the rest, never less
+     - One start gives at most `WAKE_BUDGET`, 12 KiB, counted in bytes. The board's sections sent
+       (the dossier among them, itself at most 4 KiB), the ends of jobs, the notes and the files
+       count first; the posts get the rest, never less
        than `WAKE_POSTS_FLOOR`, 2 KiB. The project's standing context does not count.
      - When the posts do not fit, the oldest bodies become headlines first, and the newest keep
        theirs. When the headlines still do not fit, the oldest are left out, and a closing note
@@ -342,14 +349,16 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
 - **What a member is told of the board:** every prompt names `#main` and `#general` and says once
   that a post that wakes the member or replies to one of its own comes whole, and the other new
   posts of its threads one line each, with their seq, which `board_read` with `seqs` shows. The
-  board's threads and members reach it as the `threads` and `roster` context (section 5, step 3),
-  once and again when they change; `board_read` lists the active members with their state
+  board's dossier, threads and members reach it as the `dossier`, `threads` and `roster` context
+  (section 5, step 3), once and again when they change; `board_read` lists the active members with their state
   (`@w1 (worker, working)`) at each call, and `board_sql` has views of both.
 - **`board_read`** (`readBoard` in `member.ts`, the same text from both drivers): the posts its
   arguments match, oldest first, as one text of at most 8 KiB (`READ_MAX`).
   - Arguments: `thread` (slug or id), `seqs`, `since` (posts after that seq), `only_waking_me`
     (posts that wake the reader: `postWakes`, so never its own), `offset` (skip that many of the
-    matching posts) and `max_bytes` (a smaller bound, held between 512 and 8 KiB).
+    matching posts), `max_bytes` (a smaller bound, held between 512 and 8 KiB), `pinned_only` (the
+    posts pinned now: the dossier) and `include_superseded` (also the posts a later post
+    superseded, which a read leaves out unless `seqs` names them).
   - The text starts with the `members:` line and a blank line, then `[no post #N]` for each seq
     asked for that is no post, then the posts as a wake renders them, a blank line between two.
     Both lines count inside the bound: each takes at most half of what is left after the room for
@@ -365,6 +374,40 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     of a cell, so the query starts where the cut did.
   - No post matched: `(no posts)`; an offset past the last: `(no posts at offset K of N)`. Nothing
     is left out without a mark.
+- **The dossier** (`dossier`, `superseded` and `humanPins` of `BoardFold`; the rules in
+  `BoardRuntime.post` and `BoardRuntime.pin`; the section in `dossierText` in `member.ts`): the
+  posts pinned now, which every member is given.
+  - A post is pinned as it is posted: `board_post` with `pin: true` (the lead's only), or the
+    human's `board.post` with `pinned` (`daemon post --pin`). The human pins or unpins one later
+    with `board.pin` (`daemon board pin|unpin <board> <seq>`), written as `pin_changed`. The lead's
+    later pin or unpin is `BoardRuntime.pin`, which no tool offers.
+  - A post with `supersedes: <seq>` (every member's `board_post`; the human's `board.post`,
+    `daemon post --supersedes`) replaces an earlier one: that post is unpinned, leaves the dossier
+    and is marked superseded. The new post is in the dossier only when it is pinned itself. A
+    superseded post is not superseded again, and is neither pinned nor unpinned.
+  - The fold keeps, by the one path of load and live: the dossier (pinned, not superseded, oldest
+    first), which post superseded which, and which pins are the human's (or a client's).
+  - Who may: the lead and the human pin and unpin, a worker neither ("only the lead or the human
+    pins a post; ask your lead to pin it"). A worker supersedes only its own posts, and not one
+    the human pinned. What the human (or a client) wrote or pinned, only the human (or a client)
+    supersedes or unpins: the lead is refused with "the human wrote #N, so only the human
+    supersedes or unpins it: ask the human (a post in #main that wakes ["human"])", or "the human
+    pinned #N, …". Each refusal is `EPERM` or `EINVALID` with its reason; an RPC caller gets it as
+    `REFUSED`.
+  - `board_read`, `daemon board show` and `daemon board watch` mark a post ` · pinned`,
+    ` · supersedes #N` and ` · superseded by #M`.
+  - **The section** (`dossier`, before the threads and the roster; section 5, step 3): "The
+    dossier of bN: the posts the lead or the human pinned, for every member to keep, oldest
+    first.", then the pinned posts, oldest first, each whole, in at most 4 KiB (`DOSSIER_BYTES`).
+    The pins after the last that fits are pointed to: `[N more pinned posts are not shown here:
+    board_read with pinned_only: true and since: S]`; an oldest pin larger than the section by
+    itself is shown cut, with the `board_sql` query that reads the rest. It counts in the wake's
+    12 KiB, so the posts get what is left. It is sent once, again when it changes, and again to a
+    new, compacted or lost Claude Code session and after the daemon driver's own compaction. A
+    board with nothing pinned has no section; a member that was given one is told once "The
+    dossier of bN is empty: nothing is pinned now."
+  - The lead's prompt says to pin what every member must keep; every member's says to supersede
+    its own outdated post instead of contradicting it.
 - **The spawn tool is built for each member** (`spawnSchema(offer)` in `member.ts`, from
   `BoardRuntime.spawnOffer(handle)`), so its schema offers only what the board would accept:
   - `driver` is there only when both drivers can run. Claude Code needs the member socket (always open); the daemon
@@ -938,8 +981,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   - `instructions`: `AGENTS.md`/`CLAUDE.md` from the project root down to cwd
   - `skills`: `<project>/.agents/skills`, `~/.daemon/skills`
   - `memory`: `~/.daemon/memory/MEMORY.md`, `<project>/.agents/memory/MEMORY.md`
-  - `threads` and `roster`: the board's threads and members (section 5, step 3). Unlike the
-    project's kinds, they count against a wake's 12 KiB
+  - `dossier`, `threads` and `roster`: the board's pinned posts (section 7, The dossier), threads
+    and members (section 5, step 3). Unlike the project's kinds, they count against a wake's 12 KiB
 
   A kind is recorded only when its text changes, except that a Claude Code member's new session,
   and its session after Claude Code compacted it, is given every kind again (section 5, step 3).
@@ -952,8 +995,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     while its run compacts.
   - When the estimate (characters ÷ 4) passes 70% of the window (provider `context`, default 128k),
     the loop asks for a summary and writes `compacted`.
-  - The history is then rebuilt as: the standing context (the project's, then the board's threads
-    and members), then the summary, then the later rows.
+  - The history is then rebuilt as: the standing context (the project's, then the board's dossier,
+    threads and members), then the summary, then the later rows.
   - Nothing is deleted.
   - Claude Code compacts a Claude Code member's session itself; the daemon records it
     (`claude_compacted`) and gives the next run everything again (section 7).
@@ -966,7 +1009,7 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
 | ------- | ----------------------------------------------------------------------------------------------------------------------------- |
 | Daemon  | `initialize`, `daemon.status`, `daemon.shutdown`                                                                        |
 | Threads | `thread.create`, `thread.get`, `thread.events`, `thread.subscribe`, `thread.unsubscribe`                            |
-| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost` |
+| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost` |
 | Members | `member.add`, `member.retire`, `member.tool` (member token only)                                                          |
 | Traces  | `trace.events`, `trace.subscribe`                                                                                         |
 
@@ -1020,7 +1063,8 @@ has `[server] http = "host:port"`, the network door in `daemon/http.ts`:
 daemon daemon run | status [--json] | stop [--force]
 daemon board new [--cwd <dir>] [--model <id>] [--driver daemon|claude] [--title <t>] [--no-lead] [--] ["<first message>"]
 daemon board list | show <board> | watch <board> | wait <board> | cost <board> [--json]
-daemon post <board> [--thread <slug>] [--wake <h,h|none>] [--] "<text>"
+daemon board pin <board> <seq>  ·  daemon board unpin <board> <seq>
+daemon post <board> [--thread <slug>] [--wake <h,h|none>] [--pin] [--supersedes <seq>] [--] "<text>"
 daemon member add <board> <handle> [--model <id>] [--driver daemon|claude] [--lead] [--owner <handle>] [--worktree [--repo <dir>]]
 daemon member-tool <tool> ['<json>'|-]       # inside a daemon-driver run's shell: one board tool as that member
 daemon member retire <board> <handle>
@@ -1092,6 +1136,15 @@ started. A job in the background is counted in neither: its end wakes its member
   (I). Its hubs give agent posts a delay of ten minutes, so a backlog by agents waits for the
   human's post, the job's end or the wait's end that starts the run. There is no G: a job has no
   thread in the fold, so a wake does not list the jobs still running in one.
+- The dossier, with the fake model and the fake `claude`: the fold (A, `src/board/dossier-fold.test.ts`);
+  `board_post`'s `supersedes` and the lead's `pin` in both drivers' tool texts (B) and `board_read`'s
+  filters and marks (G) in `dossier-tools`; the refusals with their text (C), what is allowed (D)
+  and the dossier after a restart (I) in `dossier-rules`; the section given once, again on a change
+  and when emptied, none on a board with no pin, and given again after the daemon driver's own
+  compaction (E), and its 4 KiB inside the 12 KiB (F) in `dossier-wake`; the same to Claude Code
+  members, and again after a `compact_boundary`, a new session and a lost session (E) in
+  `drivers/claude-dossier`; the human's RPC and CLI (H) in `src/cli/pin.test.ts`; and the two
+  briefing lines in `dossier-briefing`.
 - `test/setup/build.ts` builds `dist/` once before any test file. Tests start the built CLI, and
   three files used to build it themselves while others ran it, which now and then failed tests.
 - `test/setup/node-version.ts` stops a run on Node < 26 with one message. `test/setup/leak-guard.ts`
@@ -1250,3 +1303,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-08 | No worker is left running or idle after its task. A retire is final and follows one rule for who may retire whom (the human, the system and a client anyone; a member only a worker it owns); it takes the subtree deepest first, writes `member_retired` and one note first, stops a member in a run at once (the 30 s grace is gone), then its jobs, then removes its temp and plugin folders and its clean, merged worktree. A worker retires itself with `board_pass` `retire: true`, held to the settle (`retire_armed`) and dropped by work that arrives first; the system retires a worker idle for 15 minutes with nothing holding it. A retired handle respawns as `<name>-<n>`, and a wake of it names its successor. A job's end after its starter retired goes to the first active member up the owner chain. A topic thread whose workers are all retired and that waits on nobody is archived (`thread_archived`; `thread_reopened` by a post). Both drivers' briefings say how retiring works |
 | 2026-12-08 | A lead that can start workers is told, once, how to run a builder and a reviewer as a pair: both briefed in `#general` (no tool makes a topic thread), the builder wakes the reviewer when ready, the reviewer answers waking only the builder, the builder wakes the lead only with the approved result, the lead awaits both since the builder alone stops at every handoff, the `[wake-guard]` notice comes after `WAKE_GUARD_STREAK` worker-to-worker wakes in a row (the number now declared in `proto/board.ts`, so that the line can quote it), and the lead retires the reviewer when the pair finishes. One line of `memberPrompt`, for both drivers; a worker and a lead that can start nobody are not given it. No new mechanism: tests with the fake `claude` show that the wake list, the wait and the idle retire's hold carry the recipe |
 | 2026-12-08 | `daemon board wait` no longer returns while a wake is still to come: a board's info counts `due`, the members in no run that have not stopped as a wait counts them (a wake by agent posts is held back for up to 8 s, and a spawned worker's brief is one), and the command waits until both it and `working` are 0. A lead that spawned workers and passed at once had left the board with nobody in a run for the length of the delay, and a smoke board's check then ran before any worker had started. |
+| 2026-12-08 | The board has a dossier: the posts the lead or the human pinned, which every member is given. `board_post` gets `supersedes` (every member) and `pin` (the lead's only); a post that supersedes another unpins it and marks it superseded, and `pin_changed` pins or unpins later: for the human, `board.pin` and `daemon board pin|unpin`, beside `daemon post --pin --supersedes`. What the human wrote or pinned, only the human supersedes or unpins; a worker supersedes only its own posts. `board_read` gets `pinned_only` and `include_superseded`, leaves superseded posts out unless asked or named, and marks pins and supersedes. Each wake has a `dossier` section when something is pinned, at most 4 KiB of the 12 KiB, oldest pins first and the rest pointed to, sent once, again on a change and after a new, compacted or lost session; the lead's briefing says to pin what every member must keep, and every member's to supersede its own outdated post |

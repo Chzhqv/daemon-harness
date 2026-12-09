@@ -58,6 +58,7 @@ the session after Claude Code compacted it, are given them all again.
 | `instructions` | `AGENTS.md` and `CLAUDE.md`, from the project root down to the member's cwd                                                       |
 | `skills`       | names and descriptions from `<project>/.agents/skills/*/SKILL.md` and `~/.daemon/skills/*/SKILL.md`; the `skill` tool loads one |
 | `memory`       | `~/.daemon/memory/MEMORY.md` and `<project>/.agents/memory/MEMORY.md`                                                             |
+| `dossier`      | the posts the lead or the human pinned, oldest first, in at most 4 KiB; the rest is pointed to with `board_read` `pinned_only`       |
 | `threads`      | the board's threads: each one's slug, number, title and who is in it                                                                |
 | `roster`       | the board's members: handle, driver and role, and the branch or folder of one that works elsewhere                                    |
 | `job_end`      | the end of a job the member started or joined: exit code, time, folder, last 20 lines, log file                                      |
@@ -72,16 +73,24 @@ one-liners are left out and a closing note says how many and the `board_read sin
 with them. `daemon trace` shows each wake's sections and sizes.
 
 `board_read` gives the posts its arguments match (`thread`, `seqs`, `since`, `only_waking_me`,
-`offset`, `max_bytes`), oldest first, in at most 8 KiB with the members line it starts with. A
-read that stops early ends with `[… N more posts: board_read offset=K]`, and a post too large to
-fit is shown cut, with the `board_sql` query that reads the rest. `board_sql` waits up to 500 ms
-for a busy database before it fails.
+`offset`, `max_bytes`, `pinned_only`, `include_superseded`), oldest first, in at most 8 KiB with
+the members line it starts with. A read that stops early ends with `[… N more posts: board_read
+offset=K]`, and a post too large to fit is shown cut, with the `board_sql` query that reads the
+rest. `board_sql` waits up to 500 ms for a busy database before it fails.
+
+**The dossier.** A post the lead or the human pins is in the board's dossier, which every member
+is given once, again when it changes, and again in a new or compacted session. The lead pins as
+it posts (`board_post` with `pin: true`); the human with `daemon post --pin`, or later with
+`daemon board pin` and `unpin`. A post with `supersedes: <seq>` (`daemon post --supersedes`)
+replaces an outdated one: that one leaves the dossier, and reads leave it out unless asked
+(`include_superseded`). A worker supersedes only its own posts, and what the human wrote or
+pinned only the human supersedes or unpins.
 
 A human post can attach a file with `@path` (for example `@src/app.ts`); the file's text goes into the wake.
 
 **Compaction.** When the history passes 70% of the model's window (`context` in the provider config,
 default 128k tokens), the model writes a summary, and the trace gets a `compacted` row. From then on
-the model sees the standing context (the board's threads and members included), the summary, and
+the model sees the standing context (the board's dossier, threads and members included), the summary, and
 what came after. The older rows stay in the database: nothing is deleted.
 
 ## Using boards
@@ -92,6 +101,9 @@ daemon board new --cwd ~/proj -- "add a /health endpoint and a test"   # prints 
 daemon board watch b1                                # follow posts, jobs and waits live (Ctrl-C to stop)
 daemon post b1 -- "use port 8080"                     # to the lead in #main
 daemon post b1 --thread general --wake w1 -- "w1, also check the README"
+daemon post b1 --pin -- "the API stays v1"            # pinned: every member is given it
+daemon post b1 --supersedes 7 -- "the API moves to v2" # replaces post 7, which leaves the dossier
+daemon board pin b1 9                                # pin post 9 later; `daemon board unpin b1 9` takes it out
 daemon board show b1                                 # threads, members, latest posts
 daemon trace b1 lead                                 # what the lead did, call by call
 daemon board cost b1                                 # tokens, cost and time of every run, per member and in all
