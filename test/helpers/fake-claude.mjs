@@ -64,6 +64,14 @@
  *                                 starts on its own (a task notification, `init`, a `result` with no
  *                                 text), as Claude Code does on --resume for a background task that
  *                                 ended meanwhile; then it waits that long before reading the message
+ *   {"stream": {ms, every?,       a model call that is still being written: for `ms`, every `every` ms
+ *     started?, ended?}}          (default 200) a piece of thinking, then of text, as `stream_event`
+ *                                 lines, and no `assistant` line; it makes the file `started` names
+ *                                 at its first piece and `ended` after its last. Without
+ *                                 --include-partial-messages it prints nothing meanwhile
+ * With --include-partial-messages, as Claude Code does with it, each text message is streamed first:
+ * `stream_event` lines for the message's start, its block's start, its text and its block's stop,
+ * then the `assistant` line, then the message's delta and stop. Tool calls come whole, as before.
  * FAKE_CLAUDE_LOG names a file that gets one JSON line per run: its args, input, pid, what its stdin
  * is (`stdin`, from /proc) and some env. FAKE_CLAUDE_FRAMES names a file that gets a line, with its
  * member, pid and time (`at`), for each frame after the first when it arrives (`frame`) and when it
@@ -83,6 +91,7 @@ const args = process.argv.slice(2);
 const at = args.indexOf("--resume");
 const resume = at >= 0 ? args[at + 1] : undefined;
 const replays = args.includes("--replay-user-messages");
+const partial = args.includes("--include-partial-messages");
 const member = process.env.DAEMON_MEMBER ?? "?";
 const logFrame = (m) => {
   if (process.env.FAKE_CLAUDE_FRAMES) appendFileSync(process.env.FAKE_CLAUDE_FRAMES, `${JSON.stringify({ member, pid: process.pid, at: Date.now(), ...m })}\n`);
@@ -287,13 +296,52 @@ function toolCall(name, toolArgs) {
 }
 const usage = { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 2, cache_creation_input_tokens: 1 };
 
+let eventId = 0;
+/** One `stream_event` line, printed only with --include-partial-messages. */
+function streamEvent(event) {
+  if (partial) out({ type: "stream_event", event, parent_tool_use_id: null, uuid: `event-${++eventId}` });
+}
+
+/** A text message as Claude Code prints it: streamed first when partial messages are on, then whole. */
+function textMessage(msgId, text) {
+  streamEvent({ type: "message_start", message: { id: msgId, type: "message", role: "assistant", model: "claude-fake-1", content: [], stop_reason: null, usage } });
+  streamEvent({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
+  streamEvent({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } });
+  streamEvent({ type: "content_block_stop", index: 0 });
+  out({ type: "assistant", message: { id: msgId, model: "claude-fake-1", content: [{ type: "text", text }], stop_reason: "end_turn", usage } });
+  streamEvent({ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: usage.output_tokens } });
+  streamEvent({ type: "message_stop" });
+}
+
+/** A model call still being written: thinking, then text, a piece every `every` ms for `ms`, and no message. */
+async function stream(o) {
+  const every = o.every ?? 200;
+  const end = Date.now() + o.ms;
+  streamEvent({ type: "message_start", message: { id: `msg_${id}`, type: "message", role: "assistant", model: "claude-fake-1", content: [], stop_reason: null, usage } });
+  streamEvent({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } });
+  let block = 0;
+  for (let n = 0; Date.now() < end; n++) {
+    if (block === 0 && Date.now() >= end - o.ms / 2) {
+      streamEvent({ type: "content_block_stop", index: 0 });
+      streamEvent({ type: "content_block_start", index: 1, content_block: { type: "text", text: "" } });
+      block = 1;
+    }
+    streamEvent({ type: "content_block_delta", index: block, delta: block === 0 ? { type: "thinking_delta", thinking: `thought ${n} ` } : { type: "text_delta", text: `word ${n} ` } });
+    if (n === 0 && o.started !== undefined) writeFileSync(o.started, "");
+    await sleep(every);
+  }
+  if (o.ended !== undefined) writeFileSync(o.ended, "");
+}
+
 /** Runs a turn's steps. After each tool's result, the frames written meanwhile join the turn. */
 async function runSteps(list) {
   for (const step of list) {
     id += 1;
     if (step.text !== undefined) {
       last = step.text;
-      out({ type: "assistant", message: { id: `msg_${id}`, model: "claude-fake-1", content: [{ type: "text", text: step.text }], stop_reason: "end_turn", usage } });
+      textMessage(`msg_${id}`, step.text);
+    } else if (step.stream !== undefined) {
+      await stream(step.stream);
     } else if (step.bash !== undefined) {
       const callId = `toolu_${id}`;
       const input = typeof step.bash === "string" ? { command: step.bash } : step.bash;
@@ -375,7 +423,7 @@ out({ type: "result", subtype: "success", is_error: false, result: last, total_c
 if (background !== undefined && after !== undefined) {
   background.on("exit", () => {
     out({ type: "system", subtype: "init", model: "claude-fake-1", cwd: process.cwd() });
-    if (after.bare !== true) out({ type: "assistant", message: { id: "msg_after", model: "claude-fake-1", content: [{ type: "text", text: after.text }], stop_reason: "end_turn", usage } });
+    if (after.bare !== true) textMessage("msg_after", after.text);
     out({ type: "result", subtype: "success", is_error: false, result: after.text, total_cost_usd: after.total, usage });
   });
 }

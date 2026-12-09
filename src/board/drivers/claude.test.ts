@@ -24,6 +24,7 @@ import type { BoardRuntime } from "../board.js";
 import { BoardHub } from "../hub.js";
 import { BoardStore } from "../store.js";
 import { claudeArgs } from "./claude.js";
+import * as claudeModule from "./claude.js";
 import { boardTool, boardToolSchemas, memberPrompt } from "../member.js";
 import { Desktop, type DesktopRunner } from "../../desktop/desktop.js";
 import { NO_WAKE_DELAY } from "../../../test/helpers/wake-delay.js";
@@ -154,6 +155,44 @@ describe("claudeArgs", () => {
     expect(a[a.indexOf("--append-system-prompt") + 1]).toBe("P");
     expect(a.slice(-3)).toEqual(["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']);
     expect(claudeArgs({ permissionMode: "default", allowedTools: [], systemPrompt: "P" })).not.toContain("--model");
+  });
+
+  it("T11. asks for the model's output as it is written (partial messages), once, in every run", () => {
+    for (const a of [
+      claudeArgs({ permissionMode: "acceptEdits", allowedTools: ["Read"], model: "sonnet", sessionId: "s1", systemPrompt: "P" }),
+      claudeArgs({ permissionMode: "default", allowedTools: [], systemPrompt: "P" }),
+    ]) {
+      expect(a.filter((x) => x === "--include-partial-messages")).toHaveLength(1);
+    }
+  });
+});
+
+describe("the model's output as it is written", () => {
+  /** A `stream_event` line, as Claude Code prints one with --include-partial-messages. */
+  const line = (event: unknown): Record<string, unknown> => ({ type: "stream_event", event, session_id: "s", parent_tool_use_id: null, uuid: "u" });
+  const delta = (d: unknown): Record<string, unknown> => line({ type: "content_block_delta", index: 0, delta: d });
+  /** The part's reader of such lines; the code before the part has none, and reads none of them. */
+  const isDelta = (l: Record<string, unknown>): boolean => (claudeModule as { isOutputDelta?: (l: Record<string, unknown>) => boolean }).isOutputDelta?.(l) ?? false;
+
+  it("T11. counts a piece of text, of thinking or of a tool call's input, and nothing else", () => {
+    expect(isDelta(delta({ type: "text_delta", text: "Hel" }))).toBe(true);
+    expect(isDelta(delta({ type: "thinking_delta", thinking: "so" }))).toBe(true);
+    expect(isDelta(delta({ type: "input_json_delta", partial_json: '{"comm' }))).toBe(true);
+    // Empty pieces, other deltas and other events say nothing.
+    for (const l of [
+      delta({ type: "text_delta", text: "" }),
+      delta({ type: "thinking_delta", thinking: "" }),
+      delta({ type: "input_json_delta", partial_json: "" }),
+      delta({ type: "signature_delta", signature: "abc" }),
+      line({ type: "message_start", message: { id: "m1" } }),
+      line({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }),
+      line({ type: "content_block_stop", index: 0 }),
+      line({ type: "message_delta", delta: { stop_reason: "end_turn" } }),
+      line({ type: "message_stop" }),
+      { type: "assistant", message: { content: [{ type: "text", text: "Hello" }] } },
+    ]) {
+      expect(isDelta(l)).toBe(false);
+    }
   });
 });
 

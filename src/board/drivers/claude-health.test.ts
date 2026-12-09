@@ -333,3 +333,38 @@ describe("the hub's tick", () => {
     expect(settles(b, "w1")).toEqual(["interrupted"]);
   });
 });
+
+describe("a model that is still writing", () => {
+  it("T11. a member whose model streams thinking and text every 200 ms for three windows, with no message, is not silent: no [health] post, and its trace, the board's log and its cost are unchanged by it; once the deltas stop for a window, it gets one post", async () => {
+    const window = 1000;
+    const ticking = openHub({ healthStallMs: window, checkMs: 50 });
+    hub = ticking;
+    const started = join(root, "stream-started");
+    const ended = join(root, "stream-ended");
+    await script({ w1: [[{ stream: { ms: 3 * window, every: 200, started, ended } }, SILENT]] });
+    const b = ticking.create({ cwd: work, lead: false });
+    b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
+    ticking.startAll();
+    b.post({ author: "human", thread: "general", body: "go", wake: ["w1"] });
+    await until(() => existsSync(started), "w1's model to start writing");
+    const at = Date.now();
+    const trace = store.traceEnvelopes(b.id, "w1");
+    const log = store.boardEnvelopes(b.id);
+    const cost = b.ledger(at);
+
+    await until(() => existsSync(ended), "w1's model to stop writing");
+    // Three windows long, a piece every 200 ms: never a window without one, so never reported.
+    expect(health(b)).toEqual([]);
+    // What was written is not recorded: no trace row, no event, no cost.
+    expect(store.traceEnvelopes(b.id, "w1")).toEqual(trace);
+    expect(store.boardEnvelopes(b.id)).toEqual(log);
+    expect(b.ledger(at)).toEqual(cost);
+
+    // Then nothing more: reported once, a window after the last piece, and not again.
+    await until(() => health(b).length > 0, "the tick to report w1");
+    expect(health(b)).toEqual([{ seq: expect.any(Number), body: "[health] @w1 has been working with no activity for 1s", wake: ["human"], thread: GENERAL_THREAD }]);
+    await sleep(2 * window);
+    expect(health(b)).toHaveLength(1);
+    expect(settles(b, "w1")).toEqual([]);
+  });
+});

@@ -14,6 +14,9 @@
  *   keeps its own history; the session id is recorded as a `context` row of kind "claude_session".
  * - Its stream-json output becomes the member's trace: `assistant_message` and `tool_result` rows, in
  *   the same shapes as a daemon member's, with the run's cost from the final `result`.
+ * - The model's output as it is written (`--include-partial-messages`: `stream_event` lines) only
+ *   says that the member is working (`activity`): a piece of text, thinking or a tool call's input
+ *   is not recorded anywhere.
  * - Board tools are Claude Code tools: the member plugin (`claude-plugin.ts`, `--plugin-dir`) adds
  *   them to the session under their own names and sends each call to the daemon's member socket
  *   with the run's member token.
@@ -68,6 +71,12 @@ export interface ClaudeTraceSink {
    * `compact_metadata.trigger` and `.pre_tokens`, when it has them.
    */
   compacted?(compaction: { trigger?: string; tokensBefore?: number }): void;
+  /**
+   * The model is still writing: a `stream_event` line carried a piece of text, thinking or a tool
+   * call's input. At most once every `TRACK_GAP_MS`, and once more at the end of that gap. Nothing
+   * of it is recorded.
+   */
+  activity?(): void;
 }
 
 /**
@@ -167,6 +176,9 @@ export function claudeArgs(
     "--verbose",
     "--permission-mode",
     o.permissionMode,
+    // The model's output as it is written (`stream_event` lines): a member whose model is still
+    // writing is heard from, though no message of it is whole yet.
+    "--include-partial-messages",
     ...(o.allowedTools.length > 0 ? ["--allowedTools", o.allowedTools.join(",")] : []),
     // Deny rules hold in every permission mode. One argument each: a rule may hold a comma.
     ...(o.deniedTools !== undefined && o.deniedTools.length > 0 ? ["--disallowedTools", ...o.deniedTools] : []),
@@ -191,6 +203,24 @@ export function claudeArgs(
 type Raw = Record<string, unknown>;
 const isRecord = (v: unknown): v is Raw => typeof v === "object" && v !== null && !Array.isArray(v);
 const count = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.round(v) : 0);
+
+/**
+ * True for a `stream_event` line that carries a piece of the model's output: a `content_block_delta`
+ * whose delta is non-empty text (`text_delta`), thinking (`thinking_delta`) or a tool call's input
+ * (`input_json_delta`).
+ */
+export function isOutputDelta(line: Raw): boolean {
+  const event = line["event"];
+  if (line["type"] !== "stream_event" || !isRecord(event) || event["type"] !== "content_block_delta") return false;
+  const delta = event["delta"];
+  if (!isRecord(delta)) return false;
+  const piece =
+    delta["type"] === "text_delta" ? delta["text"]
+    : delta["type"] === "thinking_delta" ? delta["thinking"]
+    : delta["type"] === "input_json_delta" ? delta["partial_json"]
+    : undefined;
+  return typeof piece === "string" && piece !== "";
+}
 
 function usageOf(u: unknown): Usage {
   const usage = emptyUsage();
@@ -263,6 +293,13 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
     let lastModel = "claude/unknown";
     let trackedAt = 0;
     let trackSoon: NodeJS.Timeout | undefined;
+    // The model's output as it is written: told to the sink at most once a gap, and once more at its end.
+    let heardAt = 0;
+    let heardSoon: NodeJS.Timeout | undefined;
+    const heard = (): void => {
+      heardAt = Date.now();
+      o.sink.activity?.();
+    };
     let recordPath: string | null = null;
     // An assistant message is held until the next event, so the run's cost can be added to the last one.
     // `carries`: this row holds its model call's usage (the first row of its message id).
@@ -297,6 +334,7 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
       clearTimeout(holdTimer);
       clearTimeout(closeTimer);
       clearInterval(trackTimer);
+      clearTimeout(heardSoon);
       child.stdin?.destroy();
       o.signal.removeEventListener("abort", onAbort);
       // Nothing it started outlives the run: wait for the grace, then settle.
@@ -390,6 +428,19 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
         return; // not ours to read
       }
       if (!isRecord(m)) return;
+      // A piece of the model's output as it is written. It says the member is still working, and
+      // nothing else: it is not recorded, and no other line's handling sees it (no look below
+      // Claude Code, no new turn).
+      if (m["type"] === "stream_event") {
+        if (finished || !isOutputDelta(m)) return;
+        const gap = heardAt + TRACK_GAP_MS - Date.now();
+        if (gap <= 0) heard();
+        else heardSoon ??= setTimeout(() => {
+          heardSoon = undefined;
+          heard();
+        }, gap);
+        return;
+      }
       // Throttled, with a look at the end of the gap, so a line right after another is not missed.
       const wait = trackedAt + TRACK_GAP_MS - Date.now();
       if (wait <= 0) track();

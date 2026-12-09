@@ -402,7 +402,10 @@ export class BoardRuntime {
   readonly #spawning = new Set<Handle>();
   /** When this daemon loaded the board: a member's quiet time counts from here at the earliest. */
   readonly #loadedAt = Date.now();
-  /** When each member was last heard from: an event of its own in the board's log or its trace. */
+  /**
+   * When each member was last heard from: an event of its own in the board's log or its trace, or,
+   * for a Claude Code member, a piece of its model's output as it is written.
+   */
   readonly #heard = new Map<Handle, number>();
   /**
    * Each member reported as silent, and since when it was silent then: it is reported again only
@@ -1140,6 +1143,9 @@ export class BoardRuntime {
               is_error: r.isError,
               ms: r.ms,
             }),
+          // Its model is still writing: heard from, in memory only, so the silent-member check
+          // counts from now. Nothing is written, and nobody is told.
+          activity: () => this.#heard.set(handle, Date.now()),
         },
       });
     try {
