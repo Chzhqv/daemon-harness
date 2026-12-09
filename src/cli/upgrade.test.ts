@@ -9,9 +9,11 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { statePaths } from "../paths.js";
 import { buildString } from "../version.js";
-import { createEnv, gateExists, isProcessAlive, readLog, releaseGate, slowCommand, waitFor, type TestEnv } from "../../test/helpers/harness.js";
+import { CLI_PATH, createEnv, gateExists, isProcessAlive, readLog, releaseGate, slowCommand, waitFor, type TestEnv } from "../../test/helpers/harness.js";
+import { daemonUpgrade, UPGRADE_WAIT_S } from "./commands.js";
 
 /** What the CLI says when it waits for the members in a run. */
 const WAITING = "1 member(s) working; upgrading once they settle (--now interrupts them)";
@@ -320,6 +322,51 @@ describe("daemon daemon upgrade", { timeout: 90_000 }, () => {
     // Nothing comes back: past the grace a daemon would be started after.
     await sleep(2_500);
     expect(await status(e)).toBeNull();
+  });
+
+  it("T-G3a. its wait for the daemon it starts is on the monotonic clock: with the wall clock moved ahead by the 15 s of that wait once it has begun, it still waits, and the daemon, which answers after about 1 s, is reported started", async () => {
+    const e = (env = await createEnv());
+    await openStub(e, [0]);
+    const marker = join(e.home, "daemon-pid");
+    // The daemon it starts: its first second is a sleep, then the built CLI's `daemon run`, with only
+    // PATH and the scratch HOME. It writes its pid first (the exec keeps it), so the test can stop it.
+    const command = {
+      program: "/usr/bin/env",
+      args: ["-i", `PATH=${process.env["PATH"] ?? "/usr/bin:/bin"}`, `HOME=${e.home}`, "/bin/sh", "-c", `echo $$ > '${marker}'; sleep 1; exec '${process.execPath}' '${CLI_PATH}' "$@"`, "sh"],
+    };
+    const out: string[] = [];
+    const err: string[] = [];
+    const wall = Date.now.bind(Date);
+    let moved: { mockRestore(): void } | undefined;
+    try {
+      const upgrading = daemonUpgrade(
+        { paths: statePaths(e.home), now: false, waitS: UPGRADE_WAIT_S, always: false, command },
+        { out: (line) => out.push(line), err: (line) => err.push(line) },
+      );
+      await waitFor(() => existsSync(marker), 20_000, "the daemon's command to start");
+      // The CLI's wait for it has begun (its deadline is set as the command is spawned): the wall clock jumps 15 s ahead.
+      moved = vi.spyOn(Date, "now").mockImplementation(() => wall() + 15_000);
+      const code = await upgrading;
+      moved.mockRestore();
+      moved = undefined;
+      const pid = Number(readFileSync(marker, "utf8").trim());
+      expect({ code, out, err }).toEqual({ code: 0, out: [`upgrading daemon 0.0.9+old -> ${buildString()}`, `daemon started (pid ${pid})`], err: [] });
+      expect(await status(e)).toMatchObject({ pid });
+    } finally {
+      moved?.mockRestore();
+      // The test stops the daemon it started, by its pid, on either code.
+      if (existsSync(marker)) {
+        const pid = Number(readFileSync(marker, "utf8").trim());
+        if (pid > 1) {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {
+            // gone
+          }
+          await waitFor(() => !isProcessAlive(pid), 10_000, `daemon ${pid} to be gone`);
+        }
+      }
+    }
   });
 
   it("T-FB1. a thread's run (daemon new) that starts while it waits for the lead's run makes it refuse once the lead's run has settled, as one active before the wait does: exit 1, the daemon as it was, and the thread's run, read as t1, settles done once its gate opens", async () => {

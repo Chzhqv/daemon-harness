@@ -200,6 +200,39 @@ describe.each(sources)("the process table from %s", (source) => {
     expect(processStartTime(stubborn.pid as number, source)).toBeNull(); // gone when stopTree resolves
   });
 
+  it("T-G3b. its grace is on the monotonic clock: with the wall clock moved 10 minutes ahead once the stop has begun, a process that ignores SIGTERM gets its SIGKILL no earlier than the grace", async () => {
+    const stubborn = spawn("/bin/sh", ["-c", `trap '' TERM; echo ready; while :; do sleep 0.05; done`], {
+      detached: true,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    spawned.push(stubborn);
+    await new Promise((r) => stubborn.stdout?.once("data", r));
+    const grace = 1000;
+    const kill = process.kill.bind(process);
+    let killedAt: number | null = null;
+    const sent = vi.spyOn(process, "kill").mockImplementation((target, signal) => {
+      if (signal === "SIGKILL") killedAt ??= performance.now();
+      return kill(target, signal);
+    });
+    const wall = Date.now.bind(Date);
+    let moved: { mockRestore(): void } | undefined;
+    try {
+      const t0 = performance.now();
+      const stopping = stopTree(stubborn.pid, [], grace, source);
+      // The stop has sent SIGTERM and set its deadline: the wall clock jumps 10 minutes ahead.
+      moved = vi.spyOn(Date, "now").mockImplementation(() => wall() + 10 * 60_000);
+      const r = await stopping;
+      expect(r).toEqual({ signalled: true, forced: true, remained: [] });
+      expect(killedAt).not.toBeNull();
+      // On the monotonic clock, from the call: the whole grace passed before the SIGKILL.
+      expect(Math.floor(killedAt! - t0)).toBeGreaterThanOrEqual(grace);
+      expect(processStartTime(stubborn.pid as number, source)).toBeNull();
+    } finally {
+      moved?.mockRestore();
+      sent.mockRestore();
+    }
+  });
+
   it("returns only when what it killed is gone: nothing is left the moment it resolves", async () => {
     // Many times over, so a return that comes a moment before the death is caught. There is no
     // wait between the return and the look.

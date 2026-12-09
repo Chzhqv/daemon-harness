@@ -312,7 +312,9 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   is never signalled. Linux reads `/proc`; macOS (any other platform) reads one `ps -A` call, start
   times as epoch seconds. `stopTree` stops a root's group, everything below it (each in its own
   group too), and given processes that still run with their recorded start time: SIGTERM, then
-  SIGKILL after the grace. A record in `process-groups/` is named `<leader pid>-<start>`; line 1 is
+  SIGKILL after the grace, which is timed on the monotonic clock (`performance.now()`), as is the
+  wait after SIGKILL, so a change of the wall clock neither cuts the grace short nor makes it
+  longer. A record in `process-groups/` is named `<leader pid>-<start>`; line 1 is
   the leader, an optional `tag <hex>` line, then `pid start` per process seen below it. The sweep
   stops the leader's group, each recorded process whose start still matches, and every process
   whose environment carries the tag (`DAEMON_RUN_TAG=<hex>`).
@@ -688,6 +690,12 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     visible step.
   - Limits: 64 MiB memory, 1 MiB stack, 60 s by default (`timeout`, in ms, at most 600 s). Stopping the
     run stops the script and every tool call it started.
+  - The time limit is on the monotonic clock. The main thread sets the deadline on the clock every
+    thread of the process reads alike (`process.hrtime`), and the worker moves it once onto its own
+    `performance.now()`, which QuickJS's interrupt handler reads; so a change of the wall clock
+    neither stops a script early nor lets it run longer. The main thread's backstop, a timer
+    250 ms past the deadline, ends a worker that did not answer; it has no console lines, which
+    the worker's own answer at the limit has.
   - The trace gets one `tool_result`: the return value, the console output, and the list of inner
     calls.
 - **Worktrees** (`board/worktree.ts`): `member_spawn {workspace: "worktree", repo?}` (RPC
@@ -1249,7 +1257,9 @@ Notifications: `thread.event`, `thread.delta`, `thread.snapshot`, `board.event`,
 `ENOTFOUND`) with the board's message, and a stopping daemon takes none (`SHUTTING_DOWN`).
 
 **Transports:** the Unix socket (newline-framed JSON-RPC, mode 0600, no token), and, when the config
-has `[server] http = "host:port"`, the network door in `daemon/http.ts`:
+has `[server] http = "host:port"`, the network door in `daemon/http.ts`. A socket connection whose
+reader leaves more than 8 MiB of replies unread for 30 s is dropped (`serveConnection`'s stall
+check, timed on the monotonic clock):
 
 - `POST /rpc`: one request per HTTP call. Each call is its own short connection, initialized for the
   caller, so subscriptions do nothing there.
@@ -1329,8 +1339,8 @@ created by @h`, `thread #x renamed "<title>"` (or `title cleared`), `thread #x a
 #x reopened`.
 
 `daemon board wait <board> [--timeout <seconds>]` returns once no member is in a run and none has a
-run still to come, seen three times in a row, 200 ms apart; exit 1 when the time limit (default 600 s)
-passes first. A member has a run still to come when it is in no run and has not stopped, as a wait
+run still to come, seen three times in a row, 200 ms apart; exit 1 when the time limit (default 600 s,
+on the monotonic clock) passes first. A member has a run still to come when it is in no run and has not stopped, as a wait
 counts it: something for it is after its cursor. The board's info (`board.get`, `board.list`) gives
 both counts, `working` and `due`. A wake by agent posts is held back for up to 8 s, and a spawned
 worker's brief is such a post: without `due`, a lead that spawns workers and passes at once left the
@@ -1346,7 +1356,9 @@ upgrade` to wait for them`), unless `--force`. Then it calls `daemon.shutdown` w
 members it cut are told so after the restart). It waits up to 15 s for the socket to close and up
 to 15 s for the old process to be gone, then starts `daemon daemon run` in a session of its own
 (`setsid`), no terminal, its output appended to `daemon.log`, and waits up to 15 s for it to
-answer: start-up runs recovery before it serves. A new daemon that exits 0 found the lock taken by
+answer: start-up runs recovery before it serves. Every one of these waits, and those of `daemon
+daemon stop` and `upgrade`, is on the monotonic clock (`performance.now()`), so a change of the
+wall clock neither gives up early nor waits longer. A new daemon that exits 0 found the lock taken by
 another one, which is waited for instead; one that exits otherwise is reported with the last lines
 of the log (exit 1). With no daemon running it starts none (exit 2). Interrupted runs are resumed
 as after any stop (section 6).
@@ -1591,6 +1603,14 @@ the plugin is installed, and prints the version and commit it installed.
   run, read as `t1`, settling done (T-FB1); `--now` with a thread's run active counts it and names
   `thread t1's run` as cut in `daemon.log`, and the thread's own log records the run's end
   (T-FB2).
+- Waits on the monotonic clock, each with `Date.now` moved once the wait has begun (`vi.spyOn`):
+  `upgrade`, run in the test's own process against the stub, still waits for the daemon it starts
+  (a command that answers after about 1 s) with the wall clock 15 s ahead, and reports it started
+  (T-G3a, `src/cli/upgrade.test.ts`); `stopTree` sends SIGKILL to a process that ignores SIGTERM no
+  earlier than the grace with the wall clock 10 minutes ahead, from `/proc` and from `ps` (T-G3b,
+  `src/agent/tools/processes.test.ts`); a `js` script that loops runs its whole limit and is ended
+  by the worker's own interrupt, with its console lines, when the worker's wall clock is 10
+  minutes ahead of the main thread's (T-G3c, `src/agent/tools/js.test.ts`).
 - The build's id. Its rules through `scripts/stamp-build.mjs --print`, in scratch repositories
   with the hash computed apart (`test/unit/stamp-build.test.ts`, T-FA0): clean, an edited tracked
   file, a second edit, an untracked file and its size and mtime, the same tree twice, no repository,
@@ -1742,3 +1762,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-09 | The build's id comes from the build. `npm run build` runs `tsc` through `scripts/stamp-build.mjs`, which takes the id of the tree before the compile (`<version>+<rev>`, with `.dirty-<hash>` when the tree differs from HEAD, untracked files included; git read with `--no-optional-locks`) and writes it to `dist/build.json` only once `tsc` has succeeded; `tsconfig.build.json` has `noEmitOnError`, so a failed compile leaves `dist/` and its id as they were. `buildString()` reads that file once per process, with no git call, so `daemon daemon upgrade` acts after a rebuild of uncommitted changes and does nothing after a `git pull` with no build, where it used to do the opposite of both. `scripts/install.sh` no longer prints its own `daemon upgraded` after the CLI's line |
 | 2026-12-09 | `daemon daemon upgrade` no longer cuts a thread's run in silence. Unless `--now`, the last status its wait read is checked for thread runs (`daemon new`) as the first one is: a thread's run that started during the wait refuses the upgrade (exit 1, `1 run(s) active; an upgrade interrupts them …`), and the old daemon keeps running. When `--now` cuts thread runs, the drain's two `daemon.log` lines count them (`0 member(s) working, 1 thread run(s) active`) and name each one cut by the id `daemon new` printed (`it cuts thread t1's run`); the note and the `[restart]` posts are as they were |
 | 2026-12-09 | The human is never added to a thread's participants. A post that wakes `human` in a topic thread, or a `thread_participants_added` that names it, lists only the others, in the fold and in the store's `participants_json` alike, since the human is in every thread; a thread created with `human` on its list (`#main`) keeps it. The threads section no longer shows `@human` on a topic thread. Rows already stored keep `human`; the fold, rebuilt from the log, does not list it |
+| 2026-12-09 | The waits left on the wall clock move to the monotonic clock (`performance.now()`): the CLI's wait for a daemon it starts and for an old daemon's process to be gone (`restart`, `stop`, `upgrade`), `daemon board wait`'s time limit, `stopTree`'s grace before SIGKILL and its wait after it, and the socket server's stall check. The `js` tool's deadline is set on the clock every thread reads alike (`process.hrtime`) and kept by the worker on its own `performance.now()`, so its interrupt still answers before the main thread's backstop. Times that are stored or compared with stored times, and durations that are only reported, stay on the wall clock |

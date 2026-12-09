@@ -202,10 +202,12 @@ export function serveConnection(socket: Socket, handler: RpcHandler, options: Se
     }
   };
 
+  // The stall is timed on the monotonic clock: a change of the wall clock neither drops a reader
+  // early nor keeps a stalled one longer.
   const stallTick = (): void => {
     if (closed || socket.destroyed || socket.writableLength <= stallBytes) {
       clearStall();
-    } else if (Date.now() - stallSince >= stallMs) {
+    } else if (performance.now() - stallSince >= stallMs) {
       clearStall();
       socket.destroy();
     }
@@ -213,7 +215,7 @@ export function serveConnection(socket: Socket, handler: RpcHandler, options: Se
 
   const checkStall = (): void => {
     if (!closed && stallTimer === null && socket.writableLength > stallBytes) {
-      stallSince = Date.now();
+      stallSince = performance.now();
       stallTimer = setInterval(stallTick, pollMs);
     }
   };

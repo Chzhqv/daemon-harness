@@ -70,6 +70,9 @@ const { parentPort, workerData } = require("node:worker_threads");
 const { createRequire } = require("node:module");
 const { getQuickJS } = createRequire(workerData.from)("quickjs-emscripten");
 const { code, tools, deadline, memory, stack } = workerData;
+// The deadline is on the monotonic clock every thread of the process reads alike (process.hrtime).
+// It is moved once onto this thread's own performance.now(), which no change of the wall clock moves.
+const localDeadline = deadline - (Number(process.hrtime.bigint()) / 1e6 - performance.now());
 const waiting = new Map();
 let nextId = 1;
 parentPort.on("message", (m) => {
@@ -95,7 +98,7 @@ const errorText = (d) => {
     const rt = qjs.newRuntime();
     rt.setMemoryLimit(memory);
     rt.setMaxStackSize(stack);
-    rt.setInterruptHandler(() => Date.now() > deadline);
+    rt.setInterruptHandler(() => performance.now() > localDeadline);
     const vm = rt.newContext();
     const set = (target, name, handle) => { vm.setProp(target, name, handle); handle.dispose(); };
     const con = vm.newObject();
@@ -201,7 +204,9 @@ export function runJs(o: JsOptions): Promise<ToolOutcome> {
         from: o.quickjs !== undefined ? join(o.quickjs, sep) : fileURLToPath(import.meta.url),
         code: o.code,
         tools: [...o.tools],
-        deadline: Date.now() + timeoutMs,
+        // On the monotonic clock both threads read alike (process.hrtime, in ms), so the worker's
+        // interrupt keeps this deadline to the moment, and the backstop below keeps its margin.
+        deadline: Number(process.hrtime.bigint()) / 1e6 + timeoutMs,
         memory: MEMORY_LIMIT_BYTES,
         stack: STACK_LIMIT_BYTES,
       },

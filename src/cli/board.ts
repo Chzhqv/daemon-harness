@@ -420,13 +420,14 @@ export async function boardWait(
   output: Output,
 ): Promise<number> {
   return withDaemon(paths, output, 2, async ({ client }) => {
-    const end = Date.now() + opts.timeoutMs;
+    // On the monotonic clock: a change of the wall clock neither ends the wait early nor makes it longer.
+    const end = performance.now() + opts.timeoutMs;
     let quiet = 0;
     for (;;) {
       const { board } = await client.call("board.get", { board: opts.board, posts: 0 });
       quiet = board.working === 0 && board.due === 0 ? quiet + 1 : 0;
       if (quiet >= 3) return 0;
-      if (Date.now() > end) {
+      if (performance.now() > end) {
         output.err(`${formatBoardId(opts.board)}: still working after ${Math.round(opts.timeoutMs / 1000)} s`);
         return 1;
       }

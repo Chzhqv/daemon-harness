@@ -103,13 +103,13 @@ function processGone(pid: number): boolean {
   }
 }
 
-/** Polls until the process no longer exists, or `ms` pass. Resolves true once it is gone. */
+/** Polls until the process no longer exists, or `ms` pass on the monotonic clock. Resolves true once it is gone. */
 async function waitProcessGone(pid: number, ms: number): Promise<boolean> {
   if (!(pid > 0)) return true;
-  const deadline = Date.now() + ms;
+  const deadline = performance.now() + ms;
   for (;;) {
     if (processGone(pid)) return true;
-    if (Date.now() >= deadline) return false;
+    if (performance.now() >= deadline) return false;
     await delay(20);
   }
 }
@@ -323,7 +323,7 @@ async function awaitReplacement(opts: DaemonUpgradeOptions, output: Output, old:
 
 /**
  * Starts `daemon run` in a session of its own, its output appended to the log, and waits until it
- * answers; then prints `daemon <done> (pid N)`.
+ * answers, up to `START_WAIT_MS` on the monotonic clock; then prints `daemon <done> (pid N)`.
  */
 async function startDaemon(opts: { paths: StatePaths; command?: { program: string; args: string[] } }, output: Output, done: "restarted" | "started"): Promise<number> {
   const { paths } = opts;
@@ -346,7 +346,7 @@ async function startDaemon(opts: { paths: StatePaths; command?: { program: strin
   } finally {
     closeSync(log);
   }
-  const deadline = Date.now() + START_WAIT_MS;
+  const deadline = performance.now() + START_WAIT_MS;
   for (;;) {
     if (exit !== null) {
       output.err(`the daemon ${exit} before it answered; ${logSummary(paths.log)}`);
@@ -360,7 +360,7 @@ async function startDaemon(opts: { paths: StatePaths; command?: { program: strin
     } catch {
       // not up yet
     }
-    if (Date.now() >= deadline) {
+    if (performance.now() >= deadline) {
       output.err(`the daemon did not answer within ${START_WAIT_MS / 1000} s; ${logSummary(paths.log)}`);
       return 1;
     }

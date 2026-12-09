@@ -5,7 +5,7 @@
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { startFakeModel, type FakeModel } from "../../../test/helpers/fake-model.js";
 import { scratchJobs } from "../../../test/helpers/jobs.js";
 import { BoardHub } from "../../board/hub.js";
@@ -99,6 +99,25 @@ describe("runJs", () => {
     expect(r.text).toMatch(/time limit/);
     expect(Date.now() - started).toBeLessThan(3000);
     expect(ticks).toBeGreaterThan(10); // the main thread kept running while the script looped
+  });
+
+  it("T-G3c. its time limit is on the monotonic clock: with the wall clock 10 minutes off between the deadline's computation and the worker's looks, an endless loop runs its whole limit and is stopped by the worker's own interrupt, with its logs, before the backstop", async () => {
+    // The worker's wall clock cannot be moved from this thread. This thread's is set 10 minutes back
+    // instead, so the worker sees the wall clock 10 minutes ahead of the one this thread sets the
+    // deadline by, as when the clock jumps right after the call.
+    const wall = Date.now.bind(Date);
+    const moved = vi.spyOn(Date, "now").mockImplementation(() => wall() - 10 * 60_000);
+    const t0 = performance.now();
+    let r: Awaited<ReturnType<typeof js>>;
+    try {
+      r = await js(`console.log("looping"); while (true) {}`, { timeoutMs: 600 });
+    } finally {
+      moved.mockRestore();
+    }
+    expect(Math.floor(performance.now() - t0)).toBeGreaterThanOrEqual(600);
+    expect(r.text).toMatch(/^error: the script ran past its 0.6 s time limit/);
+    // The worker's own answer: the backstop, 250 ms after the deadline, would have no console lines.
+    expect(r.text).toContain("console:\nlooping");
   });
 
   it("stops a script waiting on a tool at the time limit, and stops the tool too", async () => {

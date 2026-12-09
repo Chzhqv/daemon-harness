@@ -484,28 +484,30 @@ export async function stopTree(
 
   for (const g of groups) send(-g, "SIGTERM");
   for (const p of pids.keys()) send(p, "SIGTERM");
-  const deadline = Date.now() + graceMs;
+  // The grace and the wait after SIGKILL are on the monotonic clock: a change of the wall clock
+  // neither cuts the grace short nor makes it longer.
+  const deadline = performance.now() + graceMs;
   for (let poll = 1; ; poll += 1) {
-    const last = Date.now() >= deadline;
+    const last = performance.now() >= deadline;
     if (direct && !somethingThere()) return { signalled: true, forced: false, remained: [] };
     // The table: at every poll where there is no direct look, else at every fifth and at the end.
     if ((!direct || last || poll % TABLE_EVERY === 0) && look().length === 0) return { signalled: true, forced: false, remained: [] };
     if (last) break;
-    await sleep(Math.max(1, Math.min(POLL_MS, deadline - Date.now())));
+    await sleep(Math.max(1, Math.min(POLL_MS, deadline - performance.now())));
   }
   dropEmptyGroups();
   for (const g of groups) send(-g, "SIGKILL");
   for (const [pid, start] of pids) if (byPid.get(pid)?.start === start) send(pid, "SIGKILL");
   // A SIGKILL cannot be refused by the process, but it is not dead the moment kill() returns.
-  const end = Date.now() + goneWaitMs;
+  const end = performance.now() + goneWaitMs;
   for (let pause = 1; ; pause = Math.min(pause * 2, POLL_MS)) {
-    const last = Date.now() >= end;
+    const last = performance.now() >= end;
     if (direct && !somethingThere()) return { signalled: true, forced: true, remained: [] };
     if (!direct || last || pause >= POLL_MS) {
       const remained = look();
       if (remained.length === 0 || last) return { signalled: true, forced: true, remained };
     }
-    await sleep(Math.max(1, Math.min(pause, end - Date.now())));
+    await sleep(Math.max(1, Math.min(pause, end - performance.now())));
   }
 }
 
