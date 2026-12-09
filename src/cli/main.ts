@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { runDaemon } from "../daemon/main.js";
 import { statePaths } from "../paths.js";
 import { parseThreadId, type ThreadId } from "../proto/ids.js";
-import { createThread, daemonStatus, daemonStop, describeError, threadShow, type Output } from "./commands.js";
+import { createThread, daemonRestart, daemonStatus, daemonStop, describeError, threadShow, type Output } from "./commands.js";
 import { monitor } from "./monitor.js";
 import { parseBoardId, type BoardId } from "../proto/board.js";
 import { boardArchive, boardCost, boardList, boardNew, boardPin, boardPost, boardShow, boardWait, followLog, memberAdd, memberRetire, memberTool } from "./board.js";
@@ -20,6 +20,7 @@ const USAGE = `usage:
   daemon daemon run
   daemon daemon status [--json]
   daemon daemon stop [--force]
+  daemon daemon restart [--force]     (refused while runs are active, unless --force)
   daemon new [--cwd <dir>] [--model <id>] [--follow [--json]] [--] "<prompt>"
   daemon monitor <id> [--after <seq>] [--json]
   daemon thread <id> show [--json]
@@ -60,6 +61,7 @@ type Parsed =
   | { kind: "daemon-run" }
   | { kind: "daemon-status"; json: boolean }
   | { kind: "daemon-stop"; force: boolean }
+  | { kind: "daemon-restart"; force: boolean }
   | { kind: "new"; cwd: string; model: string | undefined; follow: boolean; json: boolean; prompt: string }
   | { kind: "monitor"; id: ThreadId; after: number; json: boolean }
   | { kind: "thread-show"; id: ThreadId; json: boolean }
@@ -156,8 +158,13 @@ function parseDaemon(rest: readonly string[]): Parsed {
       expectNoArgs(positionals);
       return { kind: "daemon-stop", force: flags.has("--force") };
     }
+    case "restart": {
+      const { flags, positionals } = scanArgs(tail, new Map([["--force", "bool"]]));
+      expectNoArgs(positionals);
+      return { kind: "daemon-restart", force: flags.has("--force") };
+    }
     case undefined:
-      throw new UsageError("daemon needs a command: run, status or stop");
+      throw new UsageError("daemon needs a command: run, status, stop or restart");
     default:
       throw new UsageError(`unknown daemon command ${sub}`);
   }
@@ -591,6 +598,8 @@ export async function main(argv: string[], output: Output): Promise<number> {
       return daemonStatus({ paths, json: parsed.json }, output);
     case "daemon-stop":
       return daemonStop({ paths, force: parsed.force }, output);
+    case "daemon-restart":
+      return daemonRestart({ paths, force: parsed.force }, output);
     case "new": {
       const created = await createThread(
         { paths, cwd: parsed.cwd, model: parsed.model, prompt: parsed.prompt },

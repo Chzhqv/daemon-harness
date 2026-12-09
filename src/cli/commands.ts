@@ -2,6 +2,9 @@
  * The CLI commands (SPEC section 11). Each returns its exit code and prints only through `Output`.
  * Exit codes: 0 fine, 1 refused or failed, 2 usage or the daemon cannot be reached.
  */
+import { spawn } from "node:child_process";
+import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import type { StatePaths } from "../paths.js";
 import { formatThreadId, type ThreadId } from "../proto/ids.js";
 import { RpcError } from "../rpc/error.js";
@@ -17,6 +20,14 @@ export interface Output {
 const STOP_WAIT_MS = 15_000;
 /** After the connection has closed, how long to wait for the process itself to be gone. */
 const PROCESS_GONE_WAIT_MS = 2_000;
+/** How long `daemon restart` waits for the daemon it started to answer, and how often it tries. */
+const START_WAIT_MS = 15_000;
+const START_RETRY_MS = 100;
+/** When that daemon exits first: how many of the log's last lines are shown, from how much of its end. */
+const LOG_LINES = 8;
+const LOG_TAIL_BYTES = 64 * 1024;
+/** This CLI's own entry point: `daemon restart` starts the daemon with it. */
+const CLI_MAIN = fileURLToPath(new URL("./main.js", import.meta.url));
 
 export function describeError(err: unknown): string {
   if (err instanceof RpcError) return err.message;
@@ -68,17 +79,28 @@ function waitClosed(client: RpcClient, ms: number): Promise<boolean> {
   });
 }
 
-/** Polls until the process no longer exists (or `ms` pass). Used only to make "stopped" mean gone. */
-async function waitProcessGone(pid: number, ms: number): Promise<void> {
-  if (!(pid > 0)) return;
+/** A process that has exited and is not yet reaped (a zombie) holds nothing: it counts as gone. */
+function processGone(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return true; // ESRCH: gone (or not ours to signal, which is as good here)
+  }
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "latin1");
+    return stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3) === "Z";
+  } catch {
+    return false;
+  }
+}
+
+/** Polls until the process no longer exists, or `ms` pass. Resolves true once it is gone. */
+async function waitProcessGone(pid: number, ms: number): Promise<boolean> {
+  if (!(pid > 0)) return true;
   const deadline = Date.now() + ms;
   for (;;) {
-    try {
-      process.kill(pid, 0);
-    } catch {
-      return; // ESRCH: gone (or not ours to signal, which is as good here)
-    }
-    if (Date.now() >= deadline) return;
+    if (processGone(pid)) return true;
+    if (Date.now() >= deadline) return false;
     await delay(20);
   }
 }
@@ -132,6 +154,112 @@ export async function daemonStop(opts: DaemonStopOptions, output: Output): Promi
     output.out("daemon stopped");
     return 0;
   });
+}
+
+export interface DaemonRestartOptions {
+  paths: StatePaths;
+  force: boolean;
+  /** The program that runs this CLI, and the arguments before `daemon run`. Default: this Node and this CLI. */
+  command?: { program: string; args: string[] };
+}
+
+/**
+ * `daemon daemon restart`: refused while runs are active unless forced, as `daemon daemon stop` is.
+ * Otherwise it stops the daemon, waits until its process is gone, and starts a new one in the
+ * background: a session of its own, its output appended to daemon.log. It returns once the new one
+ * answers, or with the last lines of the log when it exits first.
+ */
+export async function daemonRestart(opts: DaemonRestartOptions, output: Output): Promise<number> {
+  const stopped = await withDaemon(opts.paths, output, 2, async ({ client, daemon }) => {
+    const status = await client.call("daemon.status", {});
+    if (status.running > 0 && !opts.force) {
+      output.err(`${status.running} run(s) active; a restart interrupts them. Use --force to restart anyway (daemon daemon restart --force), or wait for them`);
+      return 1;
+    }
+    try {
+      await client.call("daemon.shutdown", { force: opts.force, reason: "restart" });
+    } catch (err) {
+      // The daemon drops the connection as it goes: that is the success we are waiting for.
+      if (!client.isClosed) throw err;
+    }
+    if (!(await waitClosed(client, STOP_WAIT_MS)) || !(await waitProcessGone(daemon.pid, STOP_WAIT_MS))) {
+      output.err("the old daemon is still shutting down; run daemon daemon restart again in a moment");
+      return 1;
+    }
+    return 0;
+  });
+  return stopped !== 0 ? stopped : startDaemon(opts, output);
+}
+
+/** Starts `daemon run` in a session of its own, its output appended to the log, and waits until it answers. */
+async function startDaemon(opts: DaemonRestartOptions, output: Output): Promise<number> {
+  const { paths } = opts;
+  mkdirSync(paths.stateDir, { recursive: true, mode: 0o700 });
+  const log = openSync(paths.log, "a", 0o600);
+  let exit: string | null = null;
+  try {
+    const child = spawn(opts.command?.program ?? process.execPath, [...(opts.command?.args ?? [CLI_MAIN]), "daemon", "run"], {
+      detached: true, // setsid: no terminal, no signal from this one
+      stdio: ["ignore", log, log],
+    });
+    // Exit 0 is a daemon that found the lock taken: another one is coming up, and is waited for.
+    child.once("exit", (code, signal) => {
+      if (code !== 0) exit = signal !== null ? `was killed by ${signal}` : `exited ${String(code)}`;
+    });
+    child.once("error", (err) => {
+      exit = `could not be started: ${err.message}`;
+    });
+    child.unref();
+  } finally {
+    closeSync(log);
+  }
+  const deadline = Date.now() + START_WAIT_MS;
+  for (;;) {
+    if (exit !== null) {
+      output.err(`the daemon ${exit} before it answered; ${logSummary(paths.log)}`);
+      return 1;
+    }
+    try {
+      const session = await connectDaemon(paths);
+      session.client.close();
+      output.out(`daemon restarted (pid ${session.daemon.pid})`);
+      return 0;
+    } catch {
+      // not up yet
+    }
+    if (Date.now() >= deadline) {
+      output.err(`the daemon did not answer within ${START_WAIT_MS / 1000} s; ${logSummary(paths.log)}`);
+      return 1;
+    }
+    await delay(START_RETRY_MS);
+  }
+}
+
+/** The log's last few non-empty lines, indented, or where to look. */
+function logSummary(file: string): string {
+  let text = "";
+  try {
+    const fd = openSync(file, "r");
+    try {
+      const size = fstatSync(fd).size;
+      const start = Math.max(0, size - LOG_TAIL_BYTES);
+      const buf = Buffer.alloc(size - start);
+      const got = readSync(fd, buf, 0, buf.length, start);
+      text = buf.subarray(0, got).toString("utf8");
+      // From the middle of the file: start at a whole line.
+      if (start > 0) text = text.slice(text.indexOf("\n") + 1);
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    // no log to read
+  }
+  const lines = text.split("\n").filter((l) => l.trim() !== "");
+  if (lines.length === 0) return `see ${file}`;
+  return `the end of ${file}:\n${lines
+    .slice(-LOG_LINES)
+    .map((l) => `  ${l}`)
+    .join("\n")}`;
 }
 
 export interface NewThreadOptions {
