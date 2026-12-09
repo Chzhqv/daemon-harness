@@ -843,8 +843,20 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     worker; an idle worker is retired after 15 minutes), and a lead that can start workers: one
     task, one worker; `member_retire` takes a worker's own workers too; a retired handle respawns
     as `<name>-2`. Each is said once, from `memberPrompt`, naming only tools the member has.
+- **The pair recipe** (`PAIR_RECIPE` in `member.ts`): one line of the prompt of a lead that can start
+  workers, after its lines on `await` and on retiring, said once in its whole prompt for both
+  drivers. A builder and a reviewer, both briefed in `#general` (`member_spawn` posts each brief
+  there; no tool makes a topic thread): the builder wakes the reviewer when ready; the reviewer
+  answers waking only the builder (approve, or send back with findings); the builder wakes the lead
+  only with the approved result. The lead awaits both, since the builder alone stops at every
+  handoff, and is told that after `WAKE_GUARD_STREAK` worker-to-worker wakes in a row the
+  `[wake-guard]` notice wakes it, and to retire the reviewer when the pair finishes. A worker, and a
+  lead that can start nobody, are not given it. It adds no mechanism: the wake list, the wait, the
+  wake guard and the idle retire's hold on a builder whose post its reviewer has not finished are
+  those above.
 - **Wake guard** (`#wakeGuard` in `board.ts`): after each worker post that wakes someone, the
-  thread's streak is counted back from the newest post, up to 10 (`WAKE_GUARD_STREAK`): a worker
+  thread's streak is counted back from the newest post, up to 10 (`WAKE_GUARD_STREAK`, declared in
+  `proto/board.ts` so that the lead's pair recipe can quote it, and re-exported by `board.ts`): a worker
   post that wakes someone counts, one that wakes nobody neither counts nor breaks it, and any
   other post (by the human, a lead, the system or a client) ends it. At 10, a system post in that
   thread wakes the author's lead, the first orchestrator up its owner chain, and nobody else:
@@ -1045,6 +1057,12 @@ daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     
   `claude`, through the member plugin and the member socket (`src/board/drivers/claude-wait.test.ts`):
   a worker that must not stop yet waits in a command for a file the test writes, so no case
   depends on how long a step takes.
+- The pair recipe: the line itself, in both drivers' whole prompts, in `src/board/pair-briefing.test.ts`
+  (A); the mechanisms under it with the fake `claude`, a lead spawning a reviewer and a builder, in
+  `src/board/drivers/claude-pair.test.ts`: the reviewer's answer wakes only the builder (B), a lead
+  awaiting both is started once, by the approved result, and one awaiting the builder alone at the
+  first handoff (C, whose hub gives agent posts a short delay, so each handoff has its gap), and
+  the builder is not retired as idle while its post waits for the reviewer (D).
 - Stream input is tested with the fake `claude` (`src/board/drivers/claude-stream.test.ts`), which
   reads its stdin as the installed Claude Code does (a frame joins the turn at its next tool
   boundary, or is read in a turn of its own after the result; each frame read is printed back with
@@ -1219,3 +1237,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-08 | A member at work is told at once of what is for it at once: a post that wakes it by the human, the system or a client, the end of a job it is owed, the end of its wait. It is told the log since what it was last told, up to that event; a post by an agent tells it nothing and waits for the settle. The daemon driver takes it between model calls, and no longer hands over every new post. A Claude Code run keeps stdin open (`--replay-user-messages`) and is written the range as one user frame, recorded as `inbox` rows when the session replays it; a result that leaves a frame unread is held 5 s for the turn that reads it, then final, and the run's process is stopped. The cursor moves only past what the run read: a frame never read wakes the member again, once |
 | 2026-12-08 | A post or a loop cannot flood a member. `board_read` gives the posts its arguments match (`thread`, `seqs`, `since`, `only_waking_me`, `offset`, `max_bytes`) oldest first, in at most 8 KiB with its members line, ends a read that stops early with `[… N more posts: board_read offset=K]`, and shows a first post too large to fit cut, with the `board_sql` query that reads the rest; `limit` and "the newest posts" are gone, and a wake's closing note names `board_read since=N`. The wake guard tells the lead as soon as a thread's streak of waking worker posts reaches ten, checking again at every later one, so a tenth post by a worker with no lead no longer puts the notice off by ten. `board_sql` waits up to 500 ms for a busy database and then fails with `EBUSY` |
 | 2026-12-08 | No worker is left running or idle after its task. A retire is final and follows one rule for who may retire whom (the human, the system and a client anyone; a member only a worker it owns); it takes the subtree deepest first, writes `member_retired` and one note first, stops a member in a run at once (the 30 s grace is gone), then its jobs, then removes its temp and plugin folders and its clean, merged worktree. A worker retires itself with `board_pass` `retire: true`, held to the settle (`retire_armed`) and dropped by work that arrives first; the system retires a worker idle for 15 minutes with nothing holding it. A retired handle respawns as `<name>-<n>`, and a wake of it names its successor. A job's end after its starter retired goes to the first active member up the owner chain. A topic thread whose workers are all retired and that waits on nobody is archived (`thread_archived`; `thread_reopened` by a post). Both drivers' briefings say how retiring works |
+| 2026-12-08 | A lead that can start workers is told, once, how to run a builder and a reviewer as a pair: both briefed in `#general` (no tool makes a topic thread), the builder wakes the reviewer when ready, the reviewer answers waking only the builder, the builder wakes the lead only with the approved result, the lead awaits both since the builder alone stops at every handoff, the `[wake-guard]` notice comes after `WAKE_GUARD_STREAK` worker-to-worker wakes in a row (the number now declared in `proto/board.ts`, so that the line can quote it), and the lead retires the reviewer when the pair finishes. One line of `memberPrompt`, for both drivers; a worker and a lead that can start nobody are not given it. No new mechanism: tests with the fake `claude` show that the wake list, the wait and the idle retire's hold carry the recipe |
