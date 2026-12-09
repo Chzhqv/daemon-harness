@@ -44,6 +44,10 @@ beforeEach(async () => {
   repo = join(root, "repo");
   await mkdir(repo);
   git(repo, "init", "-q", "-b", "main");
+  // An identity of the repository's own, which its worktrees share: a worker's own `git commit` runs
+  // with the test's environment, so the file passes with no ~/.gitconfig.
+  git(repo, "config", "user.name", "t");
+  git(repo, "config", "user.email", "t@t");
   await writeFile(join(repo, "a.txt"), "one\n");
   git(repo, "add", ".");
   git(repo, "commit", "-q", "-m", "first");

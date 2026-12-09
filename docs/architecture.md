@@ -1501,6 +1501,10 @@ the plugin is installed, and prints the version and commit it installed.
   start the built CLI, and three files used to build it themselves while others ran it, which now
   and then failed tests. Only it builds in the repository: a test that needs another build makes a
   scratch copy of its own (below).
+- The suite needs no `~/.gitconfig`: a test that commits gives git an identity of its own, in the
+  repository it makes (`src/board/worktree.test.ts` sets `user.name` and `user.email` there, which
+  its worktrees share, since a worker's own `git commit` runs with the test's environment) or on
+  the command line. `npm test` passes with `HOME` an empty folder.
 - `test/setup/node-version.ts` stops a run on Node < 26 with one message. `test/setup/leak-guard.ts`
   gives each test file its own TMPDIR and fails the file if any process still carries it (or runs
   inside it) afterwards, then kills it (Linux).
@@ -1763,3 +1767,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-09 | `daemon daemon upgrade` no longer cuts a thread's run in silence. Unless `--now`, the last status its wait read is checked for thread runs (`daemon new`) as the first one is: a thread's run that started during the wait refuses the upgrade (exit 1, `1 run(s) active; an upgrade interrupts them …`), and the old daemon keeps running. When `--now` cuts thread runs, the drain's two `daemon.log` lines count them (`0 member(s) working, 1 thread run(s) active`) and name each one cut by the id `daemon new` printed (`it cuts thread t1's run`); the note and the `[restart]` posts are as they were |
 | 2026-12-09 | The human is never added to a thread's participants. A post that wakes `human` in a topic thread, or a `thread_participants_added` that names it, lists only the others, in the fold and in the store's `participants_json` alike, since the human is in every thread; a thread created with `human` on its list (`#main`) keeps it. The threads section no longer shows `@human` on a topic thread. Rows already stored keep `human`; the fold, rebuilt from the log, does not list it |
 | 2026-12-09 | The waits left on the wall clock move to the monotonic clock (`performance.now()`): the CLI's wait for a daemon it starts and for an old daemon's process to be gone (`restart`, `stop`, `upgrade`), `daemon board wait`'s time limit, `stopTree`'s grace before SIGKILL and its wait after it, and the socket server's stall check. The `js` tool's deadline is set on the clock every thread reads alike (`process.hrtime`) and kept by the worker on its own `performance.now()`, so its interrupt still answers before the main thread's backstop. Times that are stored or compared with stored times, and durations that are only reported, stay on the wall clock |
+| 2026-12-09 | `src/board/worktree.test.ts` sets a git identity in the repository it makes, which its worktrees share, so it passes with no `~/.gitconfig`; the whole `npm test` passes with `HOME` an empty folder |
