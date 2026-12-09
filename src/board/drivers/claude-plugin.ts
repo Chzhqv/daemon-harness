@@ -86,6 +86,9 @@ export const REFUSED_SHELL_TOOLS: readonly string[] = ["Monitor", "PowerShell"];
 
 export const BLOCKED_COMMANDS: readonly string[] = ["agents", "subtask", "fork", "tasks"];
 
+/** The prompt sections that contradict the board, by id: a regular expression's source, case ignored. */
+export const STRIPPED_PROMPT_SECTIONS = "teammate|agent_team|subagent|worktree|cron|remote_trigger|schedule_wakeup";
+
 export interface PluginTool {
   name: string;
   description: string;
@@ -97,7 +100,7 @@ const MODULE = String.raw`import type { EngineInterface, Register, ToolInfo } fr
 const KEPT_TOOLS = new Set<string>(__DAEMON_KEPT_TOOLS__);
 const REMOVED_TOOLS = new Set<string>(__DAEMON_REMOVED_TOOLS__);
 const BLOCKED_COMMANDS: string[] = __DAEMON_BLOCKED_COMMANDS__;
-const STRIPPED_PROMPT_SECTIONS = /teammate|agent_team|subagent|worktree|cron|remote_trigger|schedule_wakeup/i;
+const STRIPPED_PROMPT_SECTIONS = /__DAEMON_STRIPPED_SECTIONS__/i;
 
 /** This member's board tools, written in by the daemon from its one catalog. A call forwards exactly
  * the arguments its schema declares. */
@@ -326,6 +329,7 @@ export function memberPluginFiles(tools: readonly PluginTool[]): [path: string, 
   const module = MODULE.replace("__DAEMON_KEPT_TOOLS__", () => JSON.stringify(KEPT_TOOLS))
     .replace("__DAEMON_REMOVED_TOOLS__", () => JSON.stringify(REMOVED_TOOLS))
     .replace("__DAEMON_BLOCKED_COMMANDS__", () => JSON.stringify(BLOCKED_COMMANDS))
+    .replace("__DAEMON_STRIPPED_SECTIONS__", () => STRIPPED_PROMPT_SECTIONS)
     .replace("__DAEMON_BASH_ARGUMENTS__", () => JSON.stringify(BASH_ARGUMENTS))
     .replace("__DAEMON_REFUSED_SHELL_TOOLS__", () => JSON.stringify(REFUSED_SHELL_TOOLS))
     .replace("__DAEMON_FETCH_LIMIT_MS__", () => String(MEMBER_FETCH_LIMIT_MS))

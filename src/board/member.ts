@@ -804,6 +804,9 @@ export function clientToolSchemas(board: BoardRuntime, handle: Handle): { name: 
   ];
 }
 
+/** Every tool `clientToolSchemas` may offer, by name: the session's plugin answers calls of exactly these. */
+export const CLIENT_TOOL_NAMES: readonly string[] = ["board_read", "board_sql", "board_post", "job_wait", "member_spawn", "member_retire", THREAD_TOOL];
+
 /**
  * The briefing of the human's own Claude Code session, given at each attach: who it is on the
  * board, and how the board works for it. It names only tools `clientToolSchemas` offers.

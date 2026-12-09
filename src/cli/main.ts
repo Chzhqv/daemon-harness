@@ -13,6 +13,7 @@ import { createThread, daemonStatus, daemonStop, describeError, threadShow, type
 import { monitor } from "./monitor.js";
 import { parseBoardId, type BoardId } from "../proto/board.js";
 import { boardArchive, boardCost, boardList, boardNew, boardPin, boardPost, boardShow, boardWait, followLog, memberAdd, memberRetire, memberTool } from "./board.js";
+import { claudeSetup, claudeStatusLine, installClaude, removeClaude, SETUP_TARGET, SetupError } from "./setup.js";
 
 const USAGE = `usage:
   daemon daemon run
@@ -37,7 +38,11 @@ boards (a lead and workers that talk through posts):
   daemon member add <board> <handle> [--model <id>] [--driver daemon|claude] [--lead] [--owner <handle>] [--worktree [--repo <dir>]] [--desktop]
   daemon member-tool <tool> ['<json>'|-]     (inside a member's run: one board tool, as that member)
   daemon member retire <board> <handle>
-  daemon trace <board> <handle> [--after <seq>] [--json] [--follow]`;
+  daemon trace <board> <handle> [--after <seq>] [--json] [--follow]
+
+your own Claude Code sessions on boards:
+  daemon setup     (says whether the plugin is installed)
+  daemon setup claude [--remove]     (installs the plugin for this user, or removes it)`;
 
 /** Set by the commands that stay attached: when their reader goes away (`| head`) they stop quietly. */
 let exitOnClosedStdout = false;
@@ -64,7 +69,8 @@ type Parsed =
   | { kind: "post"; board: BoardId; thread: string; wake?: string[]; text: string; pinned?: boolean; supersedes?: number }
   | { kind: "member-add"; board: BoardId; handle: string; lead: boolean; model?: string; owner?: string; worktree: boolean; repo?: string; driver?: "daemon" | "claude"; desktop?: boolean }
   | { kind: "member-retire"; board: BoardId; handle: string }
-  | { kind: "trace"; board: BoardId; handle: string; after: number; json: boolean; follow: boolean };
+  | { kind: "trace"; board: BoardId; handle: string; after: number; json: boolean; follow: boolean }
+  | { kind: "setup"; target: typeof SETUP_TARGET | null; remove: boolean };
 
 type FlagKind = "bool" | "value";
 
@@ -451,6 +457,15 @@ function parseTrace(rest: readonly string[]): Parsed {
   };
 }
 
+function parseSetup(rest: readonly string[]): Parsed {
+  const { flags, positionals } = scanArgs(rest, new Map([["--remove", "bool"]]));
+  const [target, ...more] = positionals;
+  expectNoArgs(more);
+  if (target !== undefined && target !== SETUP_TARGET) throw new UsageError(`unknown setup target ${target}: the one target is ${SETUP_TARGET}`);
+  if (target === undefined && flags.has("--remove")) throw new UsageError(`--remove needs a target: daemon setup ${SETUP_TARGET} --remove`);
+  return { kind: "setup", target: target === undefined ? null : SETUP_TARGET, remove: flags.has("--remove") };
+}
+
 function parse(argv: readonly string[]): Parsed {
   const [command, ...rest] = argv;
   switch (command) {
@@ -470,6 +485,8 @@ function parse(argv: readonly string[]): Parsed {
       return parseMember(rest);
     case "trace":
       return parseTrace(rest);
+    case "setup":
+      return parseSetup(rest);
     case "member-tool": {
       const [name, args, ...more] = rest;
       if (name === undefined || name.startsWith("-")) throw new UsageError("member-tool needs a tool name, e.g. member-tool board_read '{}'");
@@ -567,6 +584,21 @@ export async function main(argv: string[], output: Output): Promise<number> {
       return memberRetire(paths, { board: parsed.board, handle: parsed.handle }, output);
     case "member-tool":
       return memberTool({ name: parsed.name, args: parsed.args }, output);
+    case "setup": {
+      const setup = claudeSetup(paths);
+      if (parsed.target === null) {
+        output.out(claudeStatusLine(setup));
+        return 0;
+      }
+      try {
+        for (const line of parsed.remove ? removeClaude(setup) : installClaude(setup)) output.out(line);
+        return 0;
+      } catch (err) {
+        if (!(err instanceof SetupError)) throw err;
+        output.err(`daemon setup ${SETUP_TARGET}: ${err.message}`);
+        return 1;
+      }
+    }
     case "trace":
       exitOnClosedStdout = true;
       return followLog(
