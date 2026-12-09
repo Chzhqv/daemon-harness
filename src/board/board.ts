@@ -183,6 +183,8 @@ function guardStreak(fold: BoardFold, thread: number): number {
 export const AGENT_WAKE_DELAY_MS = 2_000;
 /** And never longer than this after the first of them, however many keep coming. */
 export const AGENT_WAKE_DELAY_MAX_MS = 8_000;
+/** What the board's timer is set for when it is set for nothing (`#timerAt`). */
+const NO_TIMER: Readonly<{ wall: number; mono: number }> = { wall: Infinity, mono: Infinity };
 /** A member in a run that nothing has been heard from for this long is reported to its owner, once. */
 export const HEALTH_STALL_MS = 10 * 60_000;
 /** The context kinds a new or compacted session is given again: the project's, then the board's. */
@@ -423,11 +425,18 @@ export class BoardRuntime {
   #stopping = false;
   /** The board's one timer: set for the next time limit of a wait, or the next end of a delay. */
   #timer: NodeJS.Timeout | undefined;
-  #timerAt = Infinity;
+  /**
+   * What the timer is set for, each on its own clock: the next time limit of a wait on the wall
+   * clock (`Date.now()`), as the log stores it, and the next end of a delay on the monotonic clock
+   * (`performance.now()`). Infinity: none.
+   */
+  #timerAt = NO_TIMER;
   /**
    * The open delay of each member whose wake is caused by agent posts alone: when the first of them
    * was seen, when its run starts unless another comes, and the last seq seen. In memory only: a
-   * restart loses the time already waited, and no post.
+   * restart loses the time already waited, and no post. Its times are on the monotonic clock
+   * (`performance.now()`) and compared only with it, so a change of the wall clock neither holds
+   * the wake back nor starts it early.
    */
   readonly #delays = new Map<Handle, { first: number; due: number; last: BoardSeq }>();
   /** Told of every event this board's log gets: the sleeps of scripts in runs, which end once a message waits. */
@@ -1843,10 +1852,10 @@ export class BoardRuntime {
   /**
    * True once the delay of `handle`'s wake by agent posts is over. The first call opens it: due a
    * delay after now. A later post moves it to a delay after then, but never past the upper bound
-   * counted from the first.
+   * counted from the first. Now is the monotonic clock's (`#delays`).
    */
   #delayOver(handle: Handle, last: BoardSeq): boolean {
-    const now = Date.now();
+    const now = performance.now();
     const ms = this.#deps.agentWakeDelayMs ?? AGENT_WAKE_DELAY_MS;
     const max = this.#deps.agentWakeDelayMaxMs ?? AGENT_WAKE_DELAY_MAX_MS;
     const d = this.#delays.get(handle);
@@ -1906,30 +1915,37 @@ export class BoardRuntime {
 
   /**
    * Sets the board's timer for the earliest time limit of a wait or end of a delay: either ends at
-   * its time even when nothing else happens.
+   * its time even when nothing else happens. Each is measured on its own clock: a wait's time limit,
+   * which the log stores so that it holds across a restart, against the wall clock; a delay's end,
+   * in memory only, against the monotonic clock. When the timer fires, `#checkWaits` and
+   * `#delayOver` read their own clocks, so a time limit that a change of the wall clock made fire
+   * early or late is checked again then, and the timer set again for what is left.
    */
   #setTimer(): void {
-    let next = Infinity;
-    for (const w of this.fold.waits.values()) if (w.deadline !== null) next = Math.min(next, w.deadline);
-    for (const d of this.#delays.values()) next = Math.min(next, d.due);
-    if (next === this.#timerAt) return;
+    let wall = Infinity;
+    for (const w of this.fold.waits.values()) if (w.deadline !== null) wall = Math.min(wall, w.deadline);
+    let mono = Infinity;
+    for (const d of this.#delays.values()) mono = Math.min(mono, d.due);
+    if (wall === this.#timerAt.wall && mono === this.#timerAt.mono) return;
     clearTimeout(this.#timer);
     this.#timer = undefined;
-    this.#timerAt = next;
-    if (next === Infinity || this.#stopping) return;
-    // A timer longer than Node's limit would fire at once; one that fires early only sets the next.
+    this.#timerAt = { wall, mono };
+    if ((wall === Infinity && mono === Infinity) || this.#stopping) return;
+    // The earlier of the two, each from its own clock's now. A timer longer than Node's limit would
+    // fire at once; one that fires early only sets the next.
+    const ms = Math.min(wall - Date.now(), mono - performance.now());
     this.#timer = setTimeout(() => {
       this.#timer = undefined;
-      this.#timerAt = Infinity;
+      this.#timerAt = NO_TIMER;
       this.schedule();
-    }, Math.min(Math.max(0, next - Date.now()), 2 ** 31 - 1));
+    }, Math.min(Math.max(0, ms), 2 ** 31 - 1));
     this.#timer.unref();
   }
 
   #stopTimer(): void {
     clearTimeout(this.#timer);
     this.#timer = undefined;
-    this.#timerAt = Infinity;
+    this.#timerAt = NO_TIMER;
   }
 
   /**

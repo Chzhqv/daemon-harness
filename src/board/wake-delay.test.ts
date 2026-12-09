@@ -11,7 +11,7 @@
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { startFakeModel, type FakeModel } from "../../test/helpers/fake-model.js";
 import type { ResolvedModel } from "../config.js";
 import { Jobs } from "../jobs/jobs.js";
@@ -192,5 +192,40 @@ describe("the delay of a wake by agent posts (H)", () => {
     await until(() => settled(b, "lead") === 5, "the run the wait's end started");
     expect(wakes(b, "lead")[4]).toContain("Every member you awaited has stopped: @w1.");
     expect(store.boardEnvelopes(b.id).map((e) => e.event.type).filter((t) => t.startsWith("wait_"))).toEqual(["wait_armed", "wait_ended"]);
+  });
+
+  it("T-G3f. the delay is on the monotonic clock: with the wall clock moved an hour back once the delay has opened, the member's run still starts a delay after the agent's post", async () => {
+    fake.enqueueFor("You are @lead", { text: "read it" });
+    const b = openHub(300, 1200).create({ cwd: work });
+    b.addMember({ handle: "w1", permission: "worker", owner: "lead" });
+    // Every wait of this test is on the monotonic clock: none reads the moved one, and no time in
+    // the trace is read, only how many runs it has.
+    const runs = (): number => store.traceEnvelopes(b.id, "lead").filter((t) => t.event.type === "run_started").length;
+    const seenAt = async (cond: () => boolean, ms: number): Promise<number | null> => {
+      const end = performance.now() + ms;
+      for (;;) {
+        if (cond()) return performance.now();
+        if (performance.now() > end) return null;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    };
+    const wall = Date.now.bind(Date);
+    let moved: { mockRestore(): void } | undefined;
+    try {
+      const postedAt = performance.now();
+      b.post({ author: "w1", thread: "general", body: "REPORT-ONE", wake: ["lead"] });
+      // The schedule's microtask has run before any macrotask: the delay has opened, and it holds
+      // the wake back, so the lead is due and in no run.
+      await new Promise((r) => setImmediate(r));
+      expect([b.info().due, runs()]).toEqual([1, 0]);
+      // The wall clock jumps an hour back.
+      moved = vi.spyOn(Date, "now").mockImplementation(() => wall() - 60 * 60_000);
+      const startedAt = await seenAt(() => runs() > 0, 5_000);
+      expect(startedAt, "the lead's run had started 5 s after the post").not.toBeNull();
+      expect(startedAt! - postedAt).toBeLessThan(3_000);
+      expect(await seenAt(() => settled(b, "lead") === 1, 5_000)).not.toBeNull();
+    } finally {
+      moved?.mockRestore();
+    }
   });
 });

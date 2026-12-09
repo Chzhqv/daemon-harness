@@ -185,6 +185,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
      given others, and tests are), so a burst of reports starts one run that is given them all. A
      post by the human, the system or a client, a job's end and the end of a wait start the run at
      once. A delay is kept in memory: a restart forgets how long a wake had waited, and no post.
+     It is timed on the monotonic clock (`performance.now()`): its start, its end and the upper
+     bound, so a change of the wall clock neither holds the wake back nor starts it early.
    - **Wait.** A member that called `board_pass` with `await` (a `wait_armed` with no `wait_ended`
      after it) is not woken by posts of the members it waits for: they stay in the log, past its
      cursor, and the inbox does not hand them over either. Anything else deliverable to it (a post
@@ -195,7 +197,12 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
      at once, with everything that was held. A plain `board_pass` ends an armed wait (`passed`); a
      new `await` replaces it.
    - The board has one timer, set for the nearest end of a delay or time limit of a wait, so each
-     comes at its time when nothing else happens.
+     comes at its time when nothing else happens. Each is measured on its own clock: a wait's time
+     limit is stored in the log on the wall clock, so that it holds across a restart, and is
+     measured against `Date.now()`; a delay's end is in memory only, and is measured against
+     `performance.now()`. The timer is set for the earlier of the two, and not set again while
+     neither changes. When it fires, each is checked against its own clock, so a time limit that a
+     change of the wall clock brought early or late is checked again then.
    - A member in a run is not woken: what is for it at once reaches the run itself (step 4e), and
      the rest waits for the settle.
    - **Drain.** While the daemon drains for a restart or an upgrade (section 6, The restart and the upgrade), `schedule()` does
@@ -1653,7 +1660,10 @@ the plugin is installed, and prints the version and commit it installed.
   tells its sink of activity at least three times in the second after the wall clock jumps an hour
   back at the stream's first activity (T-G3e, `src/board/drivers/claude.test.ts`). The look below
   Claude Code after a line has no test of its own: the look every second still comes, at a moment a
-  test cannot place, so one could not tell the two apart under load.
+  test cannot place, so one could not tell the two apart under load. A hub with a 300 ms delay
+  (1.2 s at most) still starts the run of a member woken by an agent's post within 3 s of the post
+  when the wall clock jumps an hour back once the delay has opened, the member counted `due`
+  (T-G3f, `src/board/wake-delay.test.ts`).
 - The build's id. Its rules through `scripts/stamp-build.mjs --print`, in scratch repositories
   with the hash computed apart (`test/unit/stamp-build.test.ts`, T-FA0): clean, an edited tracked
   file, a second edit, an untracked file and its size and mtime, the same tree twice, no repository,
@@ -1815,3 +1825,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-09 | The daemon reads the build's id before it loads the code the id names. `src/cli/main.ts` keeps its path (the bin, what `restart` and `upgrade` start, the exec in place) and becomes the entry: its only static imports are `node:` modules and `version.js`; it calls `buildString()`, then loads the command, now `src/cli/cli.ts`, with a dynamic `import()`. So a build that finishes while a daemon starts leaves it an id older than its code, never newer, and the next `daemon daemon upgrade` acts; before, the daemon could name a build newer than the code it ran, and `upgrade` then did nothing. A compile by hand (`tsc -p tsconfig.build.json`) writes no id: build with `npm run build` |
 | 2026-12-09 | `daemon monitor`'s reconnect window (and `daemon new --follow`'s) is on the monotonic clock (`performance.now()`): a jump of the wall clock ahead no longer makes it give up at once, and one back no longer keeps it trying past the window. Its messages do not change |
 | 2026-12-09 | The Claude Code driver times its two gaps on the monotonic clock (`performance.now()`): the one between two activities it tells the board of, and the one between two looks below Claude Code on its output lines. A jump of the wall clock back used to hold the next activity back for as long as the jump, so a member that only streamed could be reported silent, and to hold a line's look back until the next look of every second. When the board last heard from a member, the silent-member check and the times of tool calls stay on the wall clock |
+| 2026-12-09 | The delay of a wake by agent posts is timed on the monotonic clock (`performance.now()`): a jump of the wall clock back by an hour while a delay was open held the member's wake for about an hour, and one ahead ended the delay at once. A wait's time limit stays on the wall clock, as the log stores it; the board's one timer is set for the earlier of the two, each measured on its own clock. With a steady wall clock the delay, its upper bound and every wake keep their timing |
