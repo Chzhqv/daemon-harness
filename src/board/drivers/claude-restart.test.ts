@@ -14,12 +14,12 @@
  * Every call to what the code before the part lacks (the drain, the note, the post) is made only when
  * it is there, so this file typechecks on that code and its tests fail there by what they check.
  */
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ClaudeDriverConfig, ResolvedModel } from "../../config.js";
 import { openMemberApi, type MemberApi } from "../../daemon/member-api.js";
 import { MemberTokens } from "../../daemon/tokens.js";
@@ -292,6 +292,85 @@ describe("the drain before a restart", () => {
     const cut = await drain(hub, DRAIN_MS);
     expect(Date.now() - t0).toBeLessThan(LOOK_MS);
     expect(cut).toEqual([]);
+  });
+
+  it("T9. its window is on the monotonic clock: with the wall clock moved 10 minutes ahead right after it starts, a drain of 1 s still waits for the gated run, past its first look, and then names it", async () => {
+    await script({ lead: [[{ text: "the lead has nothing to do" }]], w1: [[gated("w1"), SILENT]] });
+    const b = hub.create({ cwd: work, leadDriver: "claude", leadModel: "sonnet" });
+    b.addMember({ handle: "w1", permission: "worker", owner: "lead", driver: "claude" });
+    b.post({ author: "human", thread: "general", body: "w1, go", wake: ["w1"] });
+    await until(() => existsSync(ready("w1")), "w1's run to hang");
+
+    const wall = Date.now.bind(Date);
+    const t0 = performance.now();
+    let endedAt: number | null = null;
+    const drained = drain(hub, 1000).then((cut) => {
+      endedAt = performance.now();
+      return cut;
+    });
+    // Right after the drain starts, the wall clock jumps 10 minutes ahead.
+    const moved = vi.spyOn(Date, "now").mockImplementation(() => wall() + 10 * 60_000);
+    try {
+      // Past its first look: the run is open and the drain's second is not over, so it goes on.
+      await sleep(LOOK_MS + 200);
+      expect(endedAt).toBeNull();
+      expect(hub.working).toBe(1);
+      const cut = await drained;
+      expect(endedAt! - t0).toBeGreaterThanOrEqual(1000);
+      expect(cut).toEqual([{ board: b.id, handle: "w1", run: 1, jobs: [] }]);
+    } finally {
+      moved.mockRestore();
+    }
+  });
+
+  it("T10. during a long drain, a post to a member in a run reaches it as more input, is read in that run, and starts no run", async () => {
+    const framesLog = join(root, "frames.ndjson");
+    process.env["FAKE_CLAUDE_FRAMES"] = framesLog;
+    try {
+      /** What the fake logged of the frames after a run's first message: each as it arrived, and as it was read. Whole lines only. */
+      const frames = (): { frame?: string; replayed?: string }[] =>
+        existsSync(framesLog)
+          ? readFileSync(framesLog, "utf8")
+              .split("\n")
+              .slice(0, -1)
+              .filter((l) => l.trim() !== "")
+              .map((l) => JSON.parse(l) as { frame?: string; replayed?: string })
+          : [];
+      // The run waits in a command of the board (a job), so the session reads its input meanwhile.
+      const waiting = { bash: `touch '${ready("w1")}'; until [ -f '${gate("w1")}' ]; do sleep 0.02; done; echo through` };
+      await script({ lead: [[{ text: "the lead has nothing to do" }]], w1: [[waiting, { text: "finished" }]] });
+      const b = hub.create({ cwd: work, leadDriver: "claude", leadModel: "sonnet" });
+      b.addMember({ handle: "w1", permission: "worker", owner: "lead", driver: "claude" });
+      b.post({ author: "human", thread: "general", body: "w1, go", wake: ["w1"] });
+      await until(() => existsSync(ready("w1")), "w1's command to start");
+
+      let ended = false;
+      const drained = drain(hub, DRAIN_MS).then((cut) => {
+        ended = true;
+        return cut;
+      });
+      await sleep(LOOK_MS + 200);
+      expect(ended).toBe(false);
+      // The post wakes w1, which is in a run: it is written into that run's session at once.
+      b.post({ author: "human", thread: "general", body: "w1, one more thing", wake: ["w1"] });
+      await until(() => frames().some((f) => f.frame?.includes("w1, one more thing") === true), "the post to reach w1's session");
+      expect(ended).toBe(false);
+      expect(runs(b, "w1")).toBe(1);
+
+      // The command ends: at that tool boundary the session reads the frame, in the same run.
+      expect(frames().some((f) => f.replayed !== undefined)).toBe(false);
+      open("w1");
+      await until(() => settles(b, "w1").length === 1, "w1's run to settle");
+      expect(settles(b, "w1")).toEqual(["done"]);
+      expect(frames().some((f) => f.replayed?.includes("w1, one more thing") === true)).toBe(true);
+      expect(await drained).toEqual([]);
+      // No run was started for it, before the run settled or after.
+      await sleep(LOOK_MS);
+      expect(runs(b, "w1")).toBe(1);
+      expect(runs(b, "lead")).toBe(0);
+    } finally {
+      delete process.env["FAKE_CLAUDE_FRAMES"];
+    }
   });
 
   it("while it drains, no idle worker is retired", async () => {

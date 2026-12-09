@@ -422,12 +422,13 @@ export class BoardHub {
    * them. It waits until no member of any board is in a run, at most `maxMs`: it looks every
    * `DRAIN_LOOK_MS`, and first before any wait, so an idle hub returns at once. Returns what the
    * restart then cuts: each member still in a run, with the run, and each with a job it started
-   * still running, with those jobs.
+   * still running, with those jobs. The window is on the monotonic clock, so a change of the wall
+   * clock neither ends it early nor makes it longer.
    */
   async drain(maxMs: number): Promise<RestartCut[]> {
     this.#draining = true;
-    const deadline = Date.now() + maxMs;
-    while (Date.now() < deadline && this.working > 0) await sleep(DRAIN_LOOK_MS);
+    const deadline = performance.now() + maxMs;
+    while (performance.now() < deadline && this.working > 0) await sleep(DRAIN_LOOK_MS);
     return [...this.#boards.values()].flatMap((b) => b.restartCuts());
   }
 

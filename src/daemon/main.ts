@@ -257,7 +257,7 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
    */
   const drainForRestart = async (maxMs: number): Promise<void> => {
     await startupSettled;
-    const started = Date.now();
+    const started = performance.now();
     const working = hub?.working ?? 0;
     log(`restart: ${working} member(s) working; ${maxMs > 0 ? `waiting up to ${maxMs / 1000} s for their runs to end, starting no new run` : "--force: not waiting"}`);
     let cut: RestartCut[] = [];
@@ -266,7 +266,7 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
     } catch (err) {
       log(`restart: the drain failed: ${describe(err)}`);
     }
-    log(`restart: the drain took ${((Date.now() - started) / 1000).toFixed(1)} s; ${describeCut(cut)}`);
+    log(`restart: the drain took ${((performance.now() - started) / 1000).toFixed(1)} s; ${describeCut(cut)}`);
     try {
       writeRestartNote(paths.stateDir, { from: buildString(), members: cut });
     } catch (err) {
