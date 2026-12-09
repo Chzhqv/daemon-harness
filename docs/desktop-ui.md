@@ -63,6 +63,12 @@ talk to the lead, watch agents work, and read any member's diary, without a term
   events but posts and jobs. A member's diary shows the dossier it was given as "Read dossier: …",
   the diary's line for a context it has no label of its own for.
 - **Retiring takes two clicks** ("Retire", then "Sure?"), so a slip does not stop an agent.
+- **A client is shown as a worker.** The human's own Claude Code session on a board is a member
+  with `permission: "client"` and no driver. The members panel has no label for it: it shows a
+  "worker" badge, "default model" and "waiting", and its diary has no runs. Its posts are in the
+  feed under its handle (`@claude`).
+- **Jobs cannot be listed or stopped in the app.** The human does that with `daemon job` (or the
+  `job.*` RPC methods).
 - **The token is read from disk at start**, never typed or stored by the app.
 
 ## Feature log
@@ -92,3 +98,4 @@ talk to the lead, watch agents work, and read any member's diary, without a term
 | 2026-12-08 | Diary: "Read the board's threads" and "Read who is on the board" when they are sent, and a "Given at the start" or "Given mid-run" line with the bytes and how many posts came whole, as one-liners or only counted |
 | 2026-12-08 | A Claude Code member's diary has mid-run lines too ("New posts arrived mid-run", "A job ended mid-run", "Given mid-run"), written when its session read them; a post by an agent alone no longer reaches a member mid-run (it starts the member's next run), so it is no longer a mid-run line of a daemon-driver member's diary |
 | 2026-12-08 | The board's dossier (pinned posts, supersedes, `pin_changed`) is not shown in the app: a `pin_changed` re-reads the board, and a member's diary shows the dossier it was given as "Read dossier: …" (no app change) |
+| 2026-12-09 | The human's own Claude Code session can be on a board as a client member; the members panel shows it as a worker with no runs. Job control (`job.list`, `job.read`, `job.stop`) is in the CLI and RPC only (no app change) |

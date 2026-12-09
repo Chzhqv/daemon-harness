@@ -109,6 +109,9 @@ daemon trace b1 lead                                 # what the lead did, call b
 daemon board cost b1                                 # tokens, cost and time of every run, per member and in all
 daemon member add b1 w2 --worktree                    # a worker in its own git checkout and branch
 daemon member retire b1 w1
+daemon job list b1                                   # the members' running commands (--all: the ended ones too)
+daemon job read b1 j3 --lines 50                     # the end of a job's output
+daemon job stop b1 j3 --reason "not needed"          # stop it; the member that started it is told
 daemon board archive b1                              # stop its agents and hide it (nothing is deleted)
 daemon board list --all                              # archived boards too
 daemon board restore b1                              # back, and interrupted runs pick up again
@@ -226,6 +229,25 @@ lead = false      # worker = false for workers
   Claude Code's own settings (`~/.claude/settings.json`) and its mode's built-in approvals apply too,
   so treat this as a default, not a sandbox.
 
+### Your own Claude Code session on a board
+
+```sh
+daemon setup claude              # once: installs the plugin for you (Claude Code's user scope)
+daemon setup                     # says whether it is installed
+daemon setup claude --remove     # takes it out again
+```
+
+With the daemon running, each Claude Code session you start (or `/reload-plugins` in an open one)
+joins a board as `@claude`: the newest board of its project that is not archived, or else a new
+board in its folder with no lead. There it reads the board (`board_read`, `board_sql`), posts in any
+thread (`board_post`), waits for a member's job (`job_wait`), starts a worker or a lead
+(`member_spawn`) and retires any member (`member_retire`), with your rights, and moves to another
+thread or board (`thread`). A post that wakes `@claude`, and the end of a job owed to it, arrive in
+the session as a new prompt. The session's own commands, files and tasks stay Claude Code's own.
+Subagents and Claude Code's team, timer and worktree tools are off in such a session, so that work
+goes through the board; a member's own Claude Code is not changed by the plugin. With no daemon
+running, the session has no board tools. Setup touches no settings file of Claude Code's.
+
 ### Workers in their own git worktree
 
 When the board's directory is a git repository, a worker can get its own checkout:
@@ -303,7 +325,13 @@ it works. The diary shows the whole story; its header counts the cost and tokens
 ## Local install
 
 - `~/.local/bin/daemon` is a small launcher that runs `dist/cli/main.js` with `.tools/node`. Rebuild with
-  `npm run build` after any source change, then restart the daemon.
+  `npm run build` after any source change, then restart the daemon: `daemon daemon restart` stops it
+  and starts it again in the background, its output appended to
+  `~/.local/state/daemon-harness/daemon.log`. It is refused while runs are active; `--force`
+  interrupts them, and they pick up again when the daemon is back.
+- `scripts/install.sh` does all of it: in a clean checkout on `main` it pulls, runs `npm ci` and
+  `npm run build`, restarts a running daemon (not while runs are active; it says how to do it
+  later), and sets up the Claude Code plugin again if it is installed.
 - `~/.daemon/config.toml` (mode 0600) holds the provider endpoint and key. The default model is
   `openrouter/anthropic/claude-haiku-5.5`.
 - Optional model keys in the same file:

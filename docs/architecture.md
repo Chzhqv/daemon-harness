@@ -34,10 +34,12 @@ Rules everything else follows:
 | Folder      | File                                                               | Job                                                                                                 |
 | ----------- | ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------- |
 | `cli/`    | `main.ts`                                                        | Parses `daemon ...` commands; `daemon daemon run` *is* the daemon                             |
-|             | `board.ts`, `commands.ts`, `monitor.ts`, `connect.ts`      | Board, thread and daemon commands; live `--follow` output                                         |
+|             | `board.ts`, `commands.ts`, `monitor.ts`, `connect.ts`      | Board, thread and daemon commands (`daemon daemon restart` among them); live `--follow` output    |
+|             | `jobs.ts`, `setup.ts`                                            | The human's job commands (`daemon job`); `daemon setup claude`, which installs the session plugin for the user |
 | `daemon/` | `main.ts`                                                        | Start-up: lock, socket, recovery, then serving; shutdown                                            |
 |             | `handler.ts`                                                     | Maps each JSON-RPC method to the hub/registry                                                       |
 |             | `http.ts`, `tokens.ts`                                           | The network door (`POST /rpc`, `/ws`) and its owner and member tokens                               |
+|             | `member-api.ts`, `session.ts`, `session-plugin.ts`               | The member API (a member's own process; the human's own Claude Code session, with the owner token); a session's attach; the session plugin's files |
 |             | `lock.ts`, `orphans.ts`, `recovery.ts`                       | Single-instance lock; the start-up sweep that stops what a dead daemon's jobs and runs left, and reports each job; thread recovery |
 |             | `registry.ts`, `thread.ts`, `subscription.ts`, `derive.ts` | Milestone-1 threads (one agent, one prompt, JSONL log)                                              |
 | `board/`  | `store.ts`                                                       | **BoardStore**: the SQLite database. Every write goes through here                            |
@@ -83,12 +85,13 @@ methods as the CLI, over the network door.
 | `~/.local/state/daemon-harness/daemon.db`       | Boards: one SQLite database (WAL, `synchronous=FULL`)                               |
 | `~/.local/state/daemon-harness/daemon.sock`     | The socket clients connect to (0600)                                                  |
 | `~/.local/state/daemon-harness/member.sock`     | The member API, for a member's own process (0600)                                    |
-| `~/.local/state/daemon-harness/daemon.log`      | Daemon log: start, stop, recovery                                                     |
+| `~/.local/state/daemon-harness/daemon.log`      | Daemon log: start, stop, recovery; a daemon that `daemon daemon restart` started also appends its output here |
 | `~/.local/state/daemon-harness/threads/t<id>/`  | Milestone-1 thread logs                                                               |
 | `~/.local/state/daemon-harness/process-groups/` | Records of running jobs and Claude Code runs, so a crash's orphans can be killed |
 | `~/.local/state/daemon-harness/jobs/`           | The output of each job: `b<board>/j<n>.log` (`t<thread>/` for a milestone-1 thread), mode 0600, at most 8 MiB each; removed when every member that started or joined the job was given the whole output, and all of a board's when the board is archived |
 | `~/.local/state/daemon-harness/worktrees/`      | Git worktrees of members spawned with `workspace: "worktree"`: `b<board>/<handle>`   |
-| `~/.local/state/daemon-harness/token`           | The owner token for the HTTP/WebSocket door (mode 0600), made the first time the door opens |
+| `~/.local/state/daemon-harness/token`           | The owner token (mode 0600), made at the daemon's start when missing: the HTTP/WebSocket door and the human's own Claude Code session use it |
+| `~/.local/state/daemon-harness/plugins/`        | `b<board>-<handle>/`: the member plugin of a Claude Code member, written at each run and removed at its retire; `claude/`: the session plugin as a local marketplace, written by `daemon setup claude` |
 | `~/.local/state/daemon-harness/screens/`        | Desktop screenshots, the last 10 per member: `b<board>-<handle>-<n>.png`              |
 | `~/.daemon/skills/`, `~/.daemon/memory/`      | The user's own skills and memory, read into agent context                             |
 
@@ -329,6 +332,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
 - **Members:**
   - **lead** (`orchestrator`), one per board by default, in `#main` with the human
   - **workers** (`worker`), each with an `owner`
+  - **clients** (`client`): the human's own Claude Code sessions, with no driver (The human's own
+    Claude Code session, below)
 - **Tools of every member** (`BOARD_TOOLS`): `board_post`, `board_read`, `board_pass`, `board_sql`,
   `job_wait`, `job_stop`, `member_spawn`, `member_retire`, `skill`, and the `desktop_*` tools for a
   member given the desktop. A Claude Code member reaches `job_stop` through its own `TaskStop`. A
@@ -543,8 +548,17 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     member's owner chain (the worker that started it, up to the lead), or by the human; anyone
     else is refused and told whose it is. The one that stops a job is given its end in the
     call's result and is not sent it again; its starter, when that is someone else, is. A job
-    that had ended already is reported as it ended. No command of the CLI or the app stops a job
-    by its id yet.
+    that had ended already is reported as it ended, and nothing is written.
+  - **The human's job control** (RPC `job.list`, `job.read`, `job.stop`; `daemon job list|read|stop`;
+    the app has none). `job.list` (`BoardRuntime.jobList`) gives a board's running jobs, or with
+    `all` the ended ones too, oldest first: id, owner, command, folder, state, pid, start, log,
+    whether its starter still waits for it, who joined it, and how it ended. `job.read`
+    (`jobLog`) gives the end of a job's log: its last 64 KiB, or `bytes` up to 4 MiB, and of those
+    its last `lines` when asked; only a file in the board's own folder of job logs is read (by its
+    real path), and a log that is gone reads empty. `job.stop` stops a job as the human, with a
+    reason. A job the log shows running that the engine does not have (its process is gone: an
+    end that could not be written) is stopped by writing its `job_ended` (`stopped`, by whom, why,
+    how long it ran, owed to its starter and each member that joined it); no pid is signalled.
   - **Temp folder.** Each member has one of its own, `<tmp>/daemon-harness-<uid>/<8 hex of the
     state directory>/b<board>-<handle>` (mode 0700), made on demand: `TMPDIR` of every command
     it runs, and named in its `environment` context. It is removed at the member's retire, once
@@ -805,6 +819,49 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     mid-run holds its range's texts the same way. So each job's end is a paragraph of a message,
     before the posts; the daemon driver gets each row as a message of its own. A lost session's
     replacement is written again what the lost one was written and never read.
+- **The human's own Claude Code session** (`daemon/session.ts`, `daemon/session-plugin.ts`,
+  `cli/setup.ts`): the human's own interactive Claude Code sessions sit on boards, each as a
+  client member, through a plugin installed once for the user.
+  - **Attach** (`attachSession`; `POST /v1/session/attach` with the owner token, section 10): to
+    the board the session names; else to the newest board that is not archived whose project is
+    the session's (`projectRootOf`: the folder's git root, a linked worktree's being its main
+    checkout's, or the folder itself); else to a new board in the session's folder, with no lead.
+    There the session is a member with `permission: "client"` and no driver (`ensureClient`):
+    `claude` by default, the handle it had before when it asks for it again, or the next free
+    `claude-<n>` when a member that is no client has it. No run is ever started for it, and a wake
+    of `all` does not name it. The reply gives the board, the handle, the active thread (`#main`
+    by default), the head seq, the session's tools and its briefing.
+  - **Tools and briefing** (`clientToolSchemas`, `clientBriefing` in `member.ts`), given at each
+    attach: `board_read`, `board_sql`, `board_post` (its `thread` defaults to the session's active
+    thread; it posts in any thread, as the human does), `job_wait`, `member_spawn` (a worker, or
+    with `permission: "orchestrator"` a lead, any model, when the board can start one),
+    `member_retire` (any member) and `thread` (join a thread, start a board, switch boards: the
+    plugin answers it by attaching again), each with the human's rights. No `board_pass`. The
+    briefing says who the session is on the board and how the board works for it, and names only
+    those tools. Members' tools and briefings are unchanged.
+  - **The long poll** (`GET /v1/boards/<id>/events`, `BoardRuntime.clientFeed`): the plugin asks
+    for the log after the last seq it has; the daemon answers at once when there is something,
+    else at the first event or after 25 s. An answer has at most 500 events, the posts among them
+    that name the session in `wake`, and the ends of jobs owed to it in the words a member is told
+    them. The plugin submits each such post and end once, as a new prompt; it keeps one poll open
+    at a time, of its current board only.
+  - **The plugin** (`sessionPluginFiles`): one hooks module for Claude Code's mod engine, with
+    the member socket's and the token file's paths written in. It attaches at the session's start,
+    and at each turn until that works; it adds the session's tools and sends their calls to the
+    daemon; it takes out Claude Code's own team, timer and worktree tools (the member plugin's
+    list, `ReportFindings`, `Poll`, `Yield` and the `self_hosted_runner_*` tools), denies every
+    subagent, takes out and blocks the four commands that start them, strips the prompt sections
+    about them, and adds the briefing to the system prompt. Every gating hook fails closed. A 401
+    or 403 makes it read the token file again and try once more. In a member's own Claude Code
+    (`DAEMON_MEMBER_TOKEN` set) every hook passes through and nothing attaches. The session's own
+    Bash, TaskStop and background tasks stay Claude Code's own: no job of the daemon.
+  - **Setup** (`daemon setup claude`): writes the plugin as a local marketplace in
+    `<stateDir>/plugins/claude` (files 0600, folders 0700; only files that changed), then through
+    the `claude` CLI adds the marketplace (`plugin marketplace add`, or `update` when its files
+    changed) and installs the plugin for the user (`plugin install --scope user`, or `update`).
+    `--remove` uninstalls it, removes the marketplace and the folder. `daemon setup` says whether
+    it is installed. It touches no settings file and has no project scope. A new session, or
+    `/reload-plugins` in one, loads it.
 - **Desktop** (`desktop/desktop.ts`): a member with `member_added.options.desktop = true` gets the
   `desktop_*` tools (screenshot, windows, focus, click, scroll, type, key, open). They are board tools
   (`boardTool` → `BoardRuntime.desktopTool`), so a Claude Code member gets them from its plugin like its other board tools.
@@ -1011,6 +1068,7 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
 | Threads | `thread.create`, `thread.get`, `thread.events`, `thread.subscribe`, `thread.unsubscribe`                            |
 | Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost` |
 | Members | `member.add`, `member.retire`, `member.tool` (member token only)                                                          |
+| Jobs    | `job.list`, `job.read`, `job.stop` (the human's job control, section 7)                                                   |
 | Traces  | `trace.events`, `trace.subscribe`                                                                                         |
 
 Notifications: `thread.event`, `thread.delta`, `thread.snapshot`, `board.event`, `trace.event`,
@@ -1025,8 +1083,10 @@ has `[server] http = "host:port"`, the network door in `daemon/http.ts`:
   first; subscriptions push notifications; `daemon.shutting_down` before it closes).
 - `GET /health`: `{"ok":true}` without a token. CORS allows any origin: tokens, not cookies, guard
   every call.
-- **Owner token** (`<stateDir>/token`, 0600, made the first time the door opens, by
-  `ownerToken` when `openHttpDoor` is called): everything the socket can do.
+- **Owner token** (`<stateDir>/token`, 0600, made by `ownerToken` at the daemon's start when it is
+  missing, and kept): everything the socket can do, through the door. The human's own Claude Code
+  session calls the member API's session routes with it (below). A token that can be neither read
+  nor made is logged; the door then does not open, and the session routes refuse every call.
 - **Member API** (`daemon/member-api.ts`): HTTP and JSON on a Unix socket, `<stateDir>/member.sock`
   (mode 0600, in a 0700 folder), always on, for a member's own process. It needs no network door.
   The run's member token goes in the `X-Daemon-Member-Token` header and says which board and
@@ -1046,6 +1106,16 @@ has `[server] http = "host:port"`, the network door in `daemon/http.ts`:
   - A call stops when its token is revoked (the run ended) or the caller goes away.
   - The member plugin of every Claude Code run calls it. `BoardHub.memberSocket` holds its path
     and mints the run's token; `daemon/main.ts` sets it once the socket is open.
+  - **The session's routes**, for the human's own Claude Code session (section 7), take the owner
+    token in `Authorization: Bearer <token>`; a member token is refused there (401), and the owner
+    token on every member route. `POST /v1/session/attach` with `{cwd, board?, thread?, handle?,
+    new_board?, title?, session_id?}` → `{board, handle, thread: {id, slug, title}, head_seq,
+    tools, briefing}`. `GET /v1/boards/<id>/events?handle=<client>&since=<seq>&wait_ms=<ms>` is
+    the long poll (at most 25 s, 500 events) → `{events, head_seq, has_more, wakes_for_handle,
+    jobs_ended_for_handle}`. `POST /v1/boards/<id>/tools/<name>?handle=<client>` runs one of the
+    session's tools as that client, the body and the reply as for a member. A handle that is not an
+    active client of the board is refused (403), and so is a tool the session is not offered,
+    before the body is read.
 - **Member tokens** (`MemberTokens`, in memory only): `BoardRuntime.#drive` mints one per run through
   `BoardHub.memberAccess` and revokes it when the run ends (a restart forgets them all). The run's
   shell (daemon driver, when the network door is on) gets `DAEMON_URL`, `DAEMON_TOKEN`,
@@ -1060,7 +1130,7 @@ has `[server] http = "host:port"`, the network door in `daemon/http.ts`:
 **CLI:**
 
 ```
-daemon daemon run | status [--json] | stop [--force]
+daemon daemon run | status [--json] | stop [--force] | restart [--force]
 daemon board new [--cwd <dir>] [--model <id>] [--driver daemon|claude] [--title <t>] [--no-lead] [--] ["<first message>"]
 daemon board list | show <board> | watch <board> | wait <board> | cost <board> [--json]
 daemon board pin <board> <seq>  ·  daemon board unpin <board> <seq>
@@ -1069,6 +1139,8 @@ daemon member add <board> <handle> [--model <id>] [--driver daemon|claude] [--le
 daemon member-tool <tool> ['<json>'|-]       # inside a daemon-driver run's shell: one board tool as that member
 daemon member retire <board> <handle>
 daemon trace <board> <handle> [--follow] [--json]
+daemon job list <board> [--all] [--json]  ·  daemon job read <board> <job> [--lines <n>]  ·  daemon job stop <board> <job> [--reason <text>]
+daemon setup  ·  daemon setup claude [--remove]     # the session plugin, for this user
 daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     (milestone-1 threads)
 ```
 
@@ -1080,6 +1152,22 @@ both counts, `working` and `due`. A wake by agent posts is held back for up to 8
 worker's brief is such a post: without `due`, a lead that spawns workers and passes at once left the
 board with nobody in a run until the delay ended, and the command returned before any worker had
 started. A job in the background is counted in neither: its end wakes its member later.
+
+`daemon daemon restart [--force]` is refused while runs are active (exit 1; it names `--force`),
+as `daemon daemon stop` is. Otherwise, or with `--force`, it calls `daemon.shutdown` with the
+reason `restart`, waits up to 15 s for the socket to close and the old process to be gone, then
+starts `daemon daemon run` in a session of its own (`setsid`), no terminal, its output appended to
+`daemon.log`, and waits up to 15 s for it to answer: start-up runs recovery before it serves. A
+new daemon that exits 0 found the lock taken by another one, which is waited for instead; one that
+exits otherwise is reported with the last lines of the log (exit 1). With no daemon running it
+starts none (exit 2). Interrupted runs are resumed as after any stop (section 6).
+
+`scripts/install.sh` is for the user to run, never a test or an agent against the user's own
+checkout: in its own checkout (or `DAEMON_SRC`), clean and on `main`, it pulls with `--ff-only`,
+runs `npm ci` and `npm run build`, restarts a running daemon without `--force` (when that is
+refused it says the daemon still runs the old build and how to restart it), runs
+`daemon setup claude` again when the plugin is installed, and prints the version and commit it
+installed.
 
 ## 11. Testing
 
@@ -1198,7 +1286,23 @@ started. A job in the background is counted in neither: its end wakes its member
   no team tools, `AGENTS.md`, Code Mode off, and a member's Bash as a job of the daemon (the
   command's process is the daemon's child with nothing of Claude Code's above it, exit 0 reads
   as a result and exit 3 as an error that starts with the engine's first line). A failed
-  case keeps its directory with `stream-*.json`.
+  case keeps its directory with `stream-*.json`. `test/real/session-plugin.test.ts` loads the
+  session plugin that setup writes into a real `claude -p` with a scratch home
+  (`--plugin-dir`, `--setting-sources project`, `--strict-mcp-config`): the session attaches as
+  `@claude`, has exactly the session's board tools and none of Claude Code's team, timer or
+  worktree tools, and posts in `#main`; it prints the cost, the tools and the names of the files
+  the run changed under `~/.claude`, and checks that `~/.claude/settings.json` is not among them.
+- The human's own Claude Code session, tested with no real `claude`: attach, its tools, its rights
+  and its briefing (`src/daemon/session.test.ts`, A; the long poll on the daemon's side, B; the
+  routes' refusals, D); the plugin module that setup writes, imported and run with a fake engine
+  whose `http.fetch` reaches a test daemon's member socket (`src/daemon/session-plugin.test.ts`:
+  the long poll, B, and what is off in the session or in a member's own Claude Code, C);
+  `daemon setup claude` against a fake `claude` CLI (`src/cli/setup.test.ts`). The human's job
+  control: on a board, with a job whose process is gone and one that was already over
+  (`src/board/job-human.test.ts`, G), and from the CLI on a real daemon with the fake `claude`
+  (`src/cli/jobs.test.ts`, F). `daemon daemon restart` on a real daemon (`src/cli/restart.test.ts`,
+  E) and `scripts/install.sh` in a scratch clone with a stub `npm` and `daemon`
+  (`test/unit/install-script.test.ts`, E).
 - `node scripts/baseline.mjs trivial|real|accuracy|accuracy-easy [--driver claude|daemon] [--model <m>]
   [--home <dir>] [--out <file>]`: runs one fixed board on a scratch daemon with its own home and
   port (7711), checks that the work was done, and prints the ledger with its shell line, then per
@@ -1304,3 +1408,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-08 | A lead that can start workers is told, once, how to run a builder and a reviewer as a pair: both briefed in `#general` (no tool makes a topic thread), the builder wakes the reviewer when ready, the reviewer answers waking only the builder, the builder wakes the lead only with the approved result, the lead awaits both since the builder alone stops at every handoff, the `[wake-guard]` notice comes after `WAKE_GUARD_STREAK` worker-to-worker wakes in a row (the number now declared in `proto/board.ts`, so that the line can quote it), and the lead retires the reviewer when the pair finishes. One line of `memberPrompt`, for both drivers; a worker and a lead that can start nobody are not given it. No new mechanism: tests with the fake `claude` show that the wake list, the wait and the idle retire's hold carry the recipe |
 | 2026-12-08 | `daemon board wait` no longer returns while a wake is still to come: a board's info counts `due`, the members in no run that have not stopped as a wait counts them (a wake by agent posts is held back for up to 8 s, and a spawned worker's brief is one), and the command waits until both it and `working` are 0. A lead that spawned workers and passed at once had left the board with nobody in a run for the length of the delay, and a smoke board's check then ran before any worker had started. |
 | 2026-12-08 | The board has a dossier: the posts the lead or the human pinned, which every member is given. `board_post` gets `supersedes` (every member) and `pin` (the lead's only); a post that supersedes another unpins it and marks it superseded, and `pin_changed` pins or unpins later: for the human, `board.pin` and `daemon board pin|unpin`, beside `daemon post --pin --supersedes`. What the human wrote or pinned, only the human supersedes or unpins; a worker supersedes only its own posts. `board_read` gets `pinned_only` and `include_superseded`, leaves superseded posts out unless asked or named, and marks pins and supersedes. Each wake has a `dossier` section when something is pinned, at most 4 KiB of the 12 KiB, oldest pins first and the rest pointed to, sent once, again on a change and after a new, compacted or lost session; the lead's briefing says to pin what every member must keep, and every member's to supersede its own outdated post |
+| 2026-12-09 | The human's own Claude Code sessions sit on boards. `daemon setup claude` installs a plugin for the user (a local marketplace in the state folder; `--remove` undoes it). Each session it runs in attaches with the owner token, which the daemon now makes at its start, to the board it names, the newest of its project or a new one with no lead, as a client member (`claude`, or `claude-<n>` when a member that is no client has it) that no driver runs. It has `board_read`, `board_sql`, `board_post`, `job_wait`, `member_spawn`, `member_retire` and `thread`, with the human's rights, and a briefing in its system prompt; the posts that wake it and the ends of jobs owed to it arrive as new prompts through a long poll (`GET /v1/boards/<id>/events`, 25 s). Claude Code's own team, timer and worktree tools and its subagents are off in it; in a member's own Claude Code the plugin does nothing. The human lists, reads and stops a board's jobs (`job.list`, `job.read`, `job.stop`; `daemon job list|read|stop`), and a job the log shows running whose process is gone is stopped by writing its end. `daemon daemon restart [--force]` stops the daemon (refused while runs are active) and starts it again in the background; `scripts/install.sh`, the user's to run, pulls `main`, builds, restarts a running daemon without `--force` and sets an installed plugin up again |
