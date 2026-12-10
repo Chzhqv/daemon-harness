@@ -1186,6 +1186,12 @@ describe("monitor() in process", () => {
     const out: string[] = [];
     const err: string[] = [];
     const reconnectMs = 1500;
+    // The monitor takes the moment it lost the connection before it prints that line, and this test
+    // takes its own in the line's callback, a little later. The monitor's last try passes the window
+    // by under 1 ms, so under load the test can measure a little less than the window. The bound
+    // allows 50 ms for that, and stays far above the about 100 ms after which a window on the wall
+    // clock gave up.
+    const marginMs = 50;
     const wall = Date.now.bind(Date);
     let moved: { mockRestore(): void } | undefined;
     let lostAt: number | null = null;
@@ -1233,8 +1239,9 @@ describe("monitor() in process", () => {
       expect(err.at(-1)).toContain("gave up");
       expect(lostAt).not.toBeNull();
       expect(gaveUpAt).not.toBeNull();
-      // On the monotonic clock, from the line that says it lost the connection: the whole window.
-      expect(Math.floor(gaveUpAt! - lostAt!)).toBeGreaterThanOrEqual(reconnectMs);
+      // On the monotonic clock, from the line that says it lost the connection: the whole window,
+      // less the margin.
+      expect(gaveUpAt! - lostAt!).toBeGreaterThanOrEqual(reconnectMs - marginMs);
       expect(gaveUpAt! - lostAt!).toBeLessThan(reconnectMs + 3_000);
     } finally {
       moved?.mockRestore();
