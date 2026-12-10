@@ -254,7 +254,10 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
    - **a.** rebuild the messages from the trace
    - **b.** compact first if they are past 70% of the window
    - **c.** call the model, retrying twice and then falling back if the error allows it
-   - **d.** run each tool call and write its `tool_result`
+   - **d.** run each tool call and write its `tool_result`, whose `ms` is the call's time on the
+     monotonic clock (`performance.now()`), in whole ms: a change of the wall clock during the
+     call neither makes it wrong nor puts it below zero. A `tool_result` below zero fails the
+     trace's schema, so a read of the trace skips it and the model is given the call as interrupted
    - **e.** check the **inbox**: what the daemon told the run since it last looked, if anything.
      The daemon tells a working member, for both drivers, when an event lands that is for it at
      once (`immediate()`): a post that wakes it by the human, the system or a client, the end of
@@ -710,7 +713,7 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     250 ms past the deadline, ends a worker that did not answer; it has no console lines, which
     the worker's own answer at the limit has.
   - The trace gets one `tool_result`: the return value, the console output, and the list of inner
-    calls.
+    calls, each with its time on the monotonic clock, in whole ms.
 - **Worktrees** (`board/worktree.ts`): `member_spawn {workspace: "worktree", repo?}` (RPC
   `member.add`, CLI `--worktree`) runs `git worktree add -b daemon/b<board>/<handle>` from the
   repository's HEAD into `<stateDir>/worktrees/b<board>/<handle>`.
@@ -792,7 +795,9 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     that session's end. The standing rows it is given again are written as rows of this run,
     after the start's `wake_sections`, which still describes only what the start gave.
   - Output: each `assistant` message becomes an `assistant_message` (tool calls in the native
-    `$daemon-native` shape, model `claude/<model>`), each `tool_result` a `tool_result`. Subagent
+    `$daemon-native` shape, model `claude/<model>`), each `tool_result` a `tool_result`, whose
+    `ms` is measured on the monotonic clock (`performance.now()`) from the reading of the line
+    that made the call, in whole ms (0 for a result whose call was not seen). Subagent
     steps are skipped (their result arrives as a tool result). A `system` frame of subtype
     `compact_boundary` becomes a `claude_compacted` row, after the messages before it, with its
     `compact_metadata.trigger` and `.pre_tokens` when it has them; other `system` frames are not
@@ -1672,6 +1677,15 @@ the plugin is installed, and prints the version and commit it installed.
   ends a command of a second, begun before the wall clock jumps an hour back, with one search of
   every pid and none of the new pids only (`tagScans()`), and a `job_ended` whose `ms` is at least
   that second and valid by the board's schema (T-G3g, `src/jobs/jobs.test.ts`).
+- A tool call's time on the monotonic clock, with the wall clock moved an hour back during the
+  call: the loop's `tool_result` for a call that takes 50 ms more after the move has `ms` of at
+  least 50 and is valid by the trace's schema (T-G3h, `src/agent/loop.test.ts`); on a board, a
+  daemon-driver member's `shell` call whose command waits for a file made after the move keeps its
+  `tool_result` in the trace, and the model's next request gives it the command's own output, not
+  the text of an interrupted call (T-G3h, `src/board/board.test.ts`); `runClaude`, run alone as in
+  T-G3e, gives a Bash call whose command ends 50 ms after the move (made once the call's line was
+  read) a result with `ms` of at least 50, valid as the board writes it into the trace (T-G3i,
+  `src/board/drivers/claude.test.ts`).
 - The build's id. Its rules through `scripts/stamp-build.mjs --print`, in scratch repositories
   with the hash computed apart (`test/unit/stamp-build.test.ts`, T-FA0): clean, an edited tracked
   file, a second edit, an untracked file and its size and mtime, the same tree twice, no repository,
@@ -1835,3 +1849,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-09 | The Claude Code driver times its two gaps on the monotonic clock (`performance.now()`): the one between two activities it tells the board of, and the one between two looks below Claude Code on its output lines. A jump of the wall clock back used to hold the next activity back for as long as the jump, so a member that only streamed could be reported silent, and to hold a line's look back until the next look of every second. When the board last heard from a member, the silent-member check and the times of tool calls stay on the wall clock |
 | 2026-12-09 | The delay of a wake by agent posts is timed on the monotonic clock (`performance.now()`): a jump of the wall clock back by an hour while a delay was open held the member's wake for about an hour, and one ahead ended the delay at once. A wait's time limit stays on the wall clock, as the log stores it; the board's one timer is set for the earlier of the two, each measured on its own clock. With a steady wall clock the delay, its upper bound and every wake keep their timing |
 | 2026-12-09 | A job's run time is measured on the monotonic clock (`performance.now()`), from its start to its leader's exit: it chooses the search for the job's tag at its end and is `job_ended.ms`. A jump of the wall clock back during a long job used to make its end search only the pids given out since it began, the search a whole round of the pid counter can escape, and to record a time below zero, which the board's schema rejects, so a later read of the log skipped that end. The job's start and the times of a job still running stay on the wall clock |
+| 2026-12-09 | A tool call's time is measured on the monotonic clock (`performance.now()`), in whole ms: the agent loop's `tool_result.ms`, the Claude Code driver's (from the line that made the call; 0 for a result whose call was not seen) and the time of each inner call of a `js` script. A jump of the wall clock back during a call used to record a time below zero, which the trace's schema rejects, so the next read of a member's trace skipped that `tool_result` and the model was given the call as interrupted |

@@ -19,7 +19,7 @@ import { MemberTokens, ownerToken } from "../../daemon/tokens.js";
 import { processStartTime } from "../../agent/tools/shell.js";
 import { sweepOrphans } from "../../daemon/orphans.js";
 import { statePaths, type StatePaths } from "../../paths.js";
-import type { BoardLedger } from "../../proto/board.js";
+import { TraceEventSchema, type BoardLedger } from "../../proto/board.js";
 import type { BoardRuntime } from "../board.js";
 import { BoardHub } from "../hub.js";
 import { BoardStore } from "../store.js";
@@ -245,6 +245,76 @@ describe("the model's output as it is written", () => {
     // On the monotonic clock: the activities in the second after the jump, while the stream goes on.
     const next = heard.filter((t) => t > movedAt! && t <= movedAt! + 1000);
     expect(next.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("T-G3i. a tool call's time is on the monotonic clock: with the wall clock moved an hour back once the call was made, its result records the time it took, at zero or above, as a valid trace event", async () => {
+    // runClaude alone, as in T-G3e. The command waits for a file the test makes.
+    const go = join(root, "go");
+    await script({ w1: [[{ text: "calling" }, { bash: `while [ ! -e ${go} ]; do sleep 0.02; done; echo the-tools-own-text` }, { text: "done" }]] });
+    const wall = Date.now.bind(Date);
+    let moved: { mockRestore(): void } | undefined;
+    let called = false;
+    const results: { callId: string; text: string; isError: boolean; ms: number }[] = [];
+    // Every wait of this test is on the monotonic clock: none reads the moved one.
+    const untilMono = async (what: string, pred: () => boolean): Promise<void> => {
+      const end = performance.now() + 10_000;
+      while (!pred()) {
+        if (performance.now() > end) throw new Error(`timed out waiting for ${what}`);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    };
+    let r: claudeModule.ClaudeRunResult;
+    try {
+      const run = runClaude({
+        command: FAKE,
+        permissionMode: CLAUDE_DEFAULT_PERMISSION_MODE,
+        allowedTools: claudeAllowedTools(claudeConfig),
+        deniedTools: claudeDeniedTools(paths),
+        cwd: work,
+        baseEnv: memberBaseEnv(),
+        env: { DAEMON_BOARD: "b1", DAEMON_MEMBER: "w1", TMPDIR: root },
+        codeMode: true,
+        leanSession: false,
+        systemPrompt: "You are @w1.",
+        input: "call",
+        processGroupsDir: paths.processGroupsDir,
+        resultGraceMs: 500,
+        onFeed: () => {},
+        signal: new AbortController().signal,
+        sink: {
+          session: () => {},
+          // The message before the call's is handed on when the call's own line is read: the line
+          // its time is measured from.
+          assistant: (m) => {
+            if (m.content.some((c) => c.type === "text" && c.text === "calling")) called = true;
+          },
+          toolResult: (res) => results.push(res),
+        },
+      });
+      await untilMono("the call", () => called);
+      // The call is made and its command waits: the wall clock jumps an hour back, then 50 ms on, the
+      // command ends.
+      moved = vi.spyOn(Date, "now").mockImplementation(() => wall() - 60 * 60_000);
+      const end = performance.now() + 50;
+      await untilMono("50 ms", () => performance.now() >= end);
+      await writeFile(go, "");
+      r = await run;
+    } finally {
+      moved?.mockRestore();
+      // Should a wait above fail, the command still ends.
+      if (!existsSync(go)) await writeFile(go, "");
+    }
+    expect(r.reason).toBe("done");
+    expect(results).toHaveLength(1);
+    const res = results[0]!;
+    expect(res).toMatchObject({ isError: false });
+    expect(res.text).toContain("the-tools-own-text");
+    // As the board writes it into the member's trace (board.ts, the Claude Code sink's toolResult).
+    const event = { type: "tool_result", call_id: res.callId, cell: 0, content: [{ type: "text", text: res.text }], is_error: res.isError, ms: res.ms };
+    // Each is told, should either fail: the time it took (so at zero or above), and that the trace
+    // keeps it (a member's trace skips an event its schema refuses).
+    expect.soft(res.ms).toBeGreaterThanOrEqual(50);
+    expect.soft(TraceEventSchema.safeParse(event).success).toBe(true);
   });
 });
 

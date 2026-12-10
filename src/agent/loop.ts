@@ -266,9 +266,11 @@ async function runCalls(
       appendResult(log, call.id, `EARGS: ${call.argsError}`, true, 0);
       continue;
     }
-    const started = Date.now();
+    // Its time is on the monotonic clock, in whole ms as the trace stores it: a change of the wall
+    // clock during the call neither makes it wrong nor puts it below zero.
+    const started = performance.now();
     const outcome = await tools.run(ctx, call.name, call.args);
-    const ms = Date.now() - started;
+    const ms = Math.round(performance.now() - started);
     if (ctx.signal.aborted) {
       aborted = true;
       appendResult(log, call.id, INTERRUPTED_TEXT, true, ms);

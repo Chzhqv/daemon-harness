@@ -307,6 +307,7 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
     // An assistant message is held until the next event, so the run's cost can be added to the last one.
     // `carries`: this row holds its model call's usage (the first row of its message id).
     let pending: { id: string; carries: boolean; model: string; content: Content[]; usage: Usage; stop: Stop } | null = null;
+    // When each tool call's line was read, on the monotonic clock: its result's time is measured from it.
     const callStarted = new Map<string, number>();
     const counted = new Set<string>(); // message ids whose usage a row already carries
     let reported = emptyUsage(); // the tokens rows have carried since the last result
@@ -477,7 +478,7 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
             else if (c["type"] === "thinking" && typeof c["thinking"] === "string") pending.content.push({ type: "thinking", text: c["thinking"] });
             else if (c["type"] === "tool_use" && typeof c["id"] === "string") {
               pending.content.push(nativeToolCall(c["id"], String(c["name"] ?? "?"), c["input"] ?? {}));
-              callStarted.set(c["id"], Date.now());
+              callStarted.set(c["id"], performance.now());
             }
           }
           if (pending.carries) pending.usage = usageOf(msg["usage"]);
@@ -501,8 +502,10 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
           for (const c of content) {
             if (!isRecord(c) || c["type"] !== "tool_result" || typeof c["tool_use_id"] !== "string") continue;
             flush();
-            const started = callStarted.get(c["tool_use_id"]) ?? Date.now();
-            o.sink.toolResult({ callId: c["tool_use_id"], text: resultText(c["content"]), isError: c["is_error"] === true, ms: Date.now() - started });
+            // Its time, in whole ms, from its call's line; a result whose call was not seen gets 0.
+            const started = callStarted.get(c["tool_use_id"]);
+            const ms = started === undefined ? 0 : Math.round(performance.now() - started);
+            o.sink.toolResult({ callId: c["tool_use_id"], text: resultText(c["content"]), isError: c["is_error"] === true, ms });
           }
           return;
         }

@@ -242,9 +242,10 @@ export function runJs(o: JsOptions): Promise<ToolOutcome> {
         sleep(m.id, m.ms);
         return;
       }
-      const started = Date.now();
+      // Its time is on the monotonic clock, in whole ms.
+      const started = performance.now();
       void o.call(m.name, m.args, stop.signal).then((out) => {
-        calls.push({ name: m.name, ok: !out.isError, ms: Date.now() - started });
+        calls.push({ name: m.name, ok: !out.isError, ms: Math.round(performance.now() - started) });
         if (!finished) worker.postMessage({ type: "result", id: m.id, text: out.text, isError: out.isError });
       });
     });

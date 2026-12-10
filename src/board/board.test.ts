@@ -1,8 +1,10 @@
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { startFakeModel, type FakeModel } from "../../test/helpers/fake-model.js";
+import { INTERRUPTED_TEXT } from "../agent/context.js";
 import type { ResolvedModel } from "../config.js";
 import { statePaths, type StatePaths } from "../paths.js";
 import { BoardError, type BoardRuntime } from "./board.js";
@@ -267,5 +269,47 @@ describe("archiving a board", () => {
     hub = openHub();
     hub.loadAll();
     expect(hub.get(b.id).info().archived).toBe(true);
+  });
+});
+
+describe("a tool call's time", () => {
+  it("T-G3h, on a board. with the wall clock moved an hour back during a daemon-driver member's tool call, the member's trace keeps its result and the model's next request gives it the tool's own text", async () => {
+    const began = join(root, "began");
+    const go = join(root, "go");
+    fake.enqueueFor(
+      "You are @lead",
+      { toolCalls: [call("s1", "shell", { command: `touch ${began}; while [ ! -e ${go} ]; do sleep 0.02; done; echo the-tools-own-text` })] },
+      { text: "done" },
+    );
+    const wall = Date.now.bind(Date);
+    let moved: { mockRestore(): void } | undefined;
+    // Every wait of this test from the move on is on the monotonic clock: none reads the moved one.
+    const untilMono = async (what: string, pred: () => boolean): Promise<void> => {
+      const end = performance.now() + 10_000;
+      while (!pred()) {
+        if (performance.now() > end) throw new Error(`timed out waiting for ${what}`);
+        await sleep(10);
+      }
+    };
+    const asked = (): { role: string; content: unknown; tool_call_id?: string }[][] =>
+      fake.requests.filter((r) => JSON.stringify(r.body.messages[0]).includes("You are @lead")).map((r) => r.body.messages);
+    const b = hub.create({ cwd: work, text: "run it" });
+    try {
+      // The command has begun: the wall clock jumps an hour back, then the command ends.
+      await untilMono("the command to begin", () => existsSync(began));
+      moved = vi.spyOn(Date, "now").mockImplementation(() => wall() - 60 * 60_000);
+      await writeFile(go, "");
+      await untilMono("the lead's second request", () => asked().length >= 2);
+      await untilMono("the lead's run to settle", () => idle(b));
+    } finally {
+      moved?.mockRestore();
+    }
+    // Each is told, should either fail: the trace keeps the result (it skips one its schema refuses),
+    // and the model is given the tool's own text, not the text of a call that was interrupted.
+    const kept = store.traceEnvelopes(b.id, "lead").map((t) => t.event).find((e) => e.type === "tool_result" && e.call_id === "s1");
+    expect.soft(kept).toBeDefined();
+    const answer = asked()[1]!.find((m) => m.role === "tool" && m.tool_call_id === "s1");
+    expect.soft(JSON.stringify(answer?.content)).toContain("the-tools-own-text");
+    expect.soft(JSON.stringify(answer?.content)).not.toContain(INTERRUPTED_TEXT);
   });
 });

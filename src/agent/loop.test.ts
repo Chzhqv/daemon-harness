@@ -2,14 +2,15 @@ import { existsSync, fdatasyncSync as fdatasyncReal, readFileSync, writeSync as 
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { startFakeModel, type FakeModel } from "../../test/helpers/fake-model.js";
 import { scratchJobs, type ScratchJobs } from "../../test/helpers/jobs.js";
 import type { ResolvedModel } from "../config.js";
+import { TraceEventSchema } from "../proto/board.js";
 import type { Delta, Envelope } from "../proto/events.js";
 import { EventLog, type EventLogIo } from "../store/event-log.js";
 import { INTERRUPTED_TEXT, SKIPPED_TEXT, SYSTEM_PROMPT } from "./context.js";
-import { runLoop, type RunOptions, type RunResult } from "./loop.js";
+import { NATIVE_TOOLS, runLoop, type RunOptions, type RunResult, type ToolSet } from "./loop.js";
 
 let root: string;
 let fake: FakeModel;
@@ -387,5 +388,36 @@ describe("runLoop", () => {
       "assistant_message",
     ]);
     expectGapless();
+  });
+
+  it("T-G3h. a tool call's time is on the monotonic clock: with the wall clock moved an hour back during the call, its tool_result records the time the call took, at zero or above, and is a valid trace event", async () => {
+    appendUser("call it");
+    fake.enqueue({ toolCalls: [{ id: "t", name: "shell", arguments: { command: "true" } }] }, { text: "done" });
+    const wall = Date.now.bind(Date);
+    let moved: { mockRestore(): void } | undefined;
+    // The call: it has begun, the wall clock jumps an hour back, and it takes 50 ms more on the
+    // monotonic clock.
+    const tools: ToolSet = {
+      schemas: NATIVE_TOOLS.schemas,
+      run: async () => {
+        const end = performance.now() + 50;
+        moved = vi.spyOn(Date, "now").mockImplementation(() => wall() - 60 * 60_000);
+        while (performance.now() < end) await sleep(5);
+        return { text: "the tool's own text", isError: false };
+      },
+    };
+    try {
+      expect(await runLoop({ ...options(), tools })).toEqual({ reason: "done" });
+    } finally {
+      moved?.mockRestore();
+    }
+    expect(moved).toBeDefined();
+    const [r] = ofType("tool_result");
+    expect(r).toMatchObject({ call_id: "t", content: [{ type: "text", text: "the tool's own text" }], is_error: false });
+    // Each is told, should either fail: the time it took (so at zero or above), and that a board's
+    // trace keeps it (a member's trace skips an event its schema refuses, and the call is then given
+    // to the model as interrupted).
+    expect.soft(r!.ms).toBeGreaterThanOrEqual(50);
+    expect.soft(TraceEventSchema.safeParse(r).success).toBe(true);
   });
 });
