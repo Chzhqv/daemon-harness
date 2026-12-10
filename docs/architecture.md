@@ -576,9 +576,14 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     process's environment at each end had made that 13 ms (68 ms). The run time that chooses the
     search is measured on the monotonic clock (`performance.now()`), from the job's start to its
     leader's exit, so a change of the wall clock during a long job cannot make its end trust the
-    short search; `job_ended.ms` records that time, in whole ms. The job's start (`spawnedMs`) and
-    the times of a job still running (`job_moved.after_ms`, a running result's ms) stay on the wall
-    clock.
+    short search; `job_ended.ms` records that time, in whole ms. A job's time so far is measured
+    from the same start, in whole ms, through one reader (`Job.ranMs()`): `job_moved.after_ms`, a
+    running result's ms, the board's report of a job still running and the shell's lines (a
+    background start, how long a joined job has run). So none is below zero, and a `job_moved`
+    stays valid by the board's schema. The job's start on the wall clock (`spawnedMs`) is kept to
+    compare with stored times; the start the log stores is `job_spawned`'s own time, and a time
+    measured from it (the end of a job a restarted daemon finds still running and stops, or of one
+    stopped after its process was gone) is clamped at zero.
     The record goes only when nothing remained. `job_ended` is committed, then the waiters are told.
   - **Wait** (`Job.wait`). The caller that started a job waits at most 25 s
     (`FOREGROUND_WAIT_MS`). Then, or when the caller goes away, the job moves to the background
@@ -1686,6 +1691,10 @@ the plugin is installed, and prints the version and commit it installed.
   T-G3e, gives a Bash call whose command ends 50 ms after the move (made once the call's line was
   read) a result with `ms` of at least 50, valid as the board writes it into the trace (T-G3i,
   `src/board/drivers/claude.test.ts`).
+- A job's time so far on the monotonic clock: a command in the foreground that has begun, the wall
+  clock then moved an hour back, and 50 ms later its starter's wait cut after 20 ms, moves to the
+  background with a `job_moved` whose `after_ms` is at least 50 and which is valid by the board's
+  schema, and the running result's `ms` is at least 50 too (T-G3j, `src/jobs/jobs.test.ts`).
 - The build's id. Its rules through `scripts/stamp-build.mjs --print`, in scratch repositories
   with the hash computed apart (`test/unit/stamp-build.test.ts`, T-FA0): clean, an edited tracked
   file, a second edit, an untracked file and its size and mtime, the same tree twice, no repository,
@@ -1850,3 +1859,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-09 | The delay of a wake by agent posts is timed on the monotonic clock (`performance.now()`): a jump of the wall clock back by an hour while a delay was open held the member's wake for about an hour, and one ahead ended the delay at once. A wait's time limit stays on the wall clock, as the log stores it; the board's one timer is set for the earlier of the two, each measured on its own clock. With a steady wall clock the delay, its upper bound and every wake keep their timing |
 | 2026-12-09 | A job's run time is measured on the monotonic clock (`performance.now()`), from its start to its leader's exit: it chooses the search for the job's tag at its end and is `job_ended.ms`. A jump of the wall clock back during a long job used to make its end search only the pids given out since it began, the search a whole round of the pid counter can escape, and to record a time below zero, which the board's schema rejects, so a later read of the log skipped that end. The job's start and the times of a job still running stay on the wall clock |
 | 2026-12-09 | A tool call's time is measured on the monotonic clock (`performance.now()`), in whole ms: the agent loop's `tool_result.ms`, the Claude Code driver's (from the line that made the call; 0 for a result whose call was not seen) and the time of each inner call of a `js` script. A jump of the wall clock back during a call used to record a time below zero, which the trace's schema rejects, so the next read of a member's trace skipped that `tool_result` and the model was given the call as interrupted |
+| 2026-12-09 | A job's time so far is measured on the monotonic clock, from the start its run time is measured from, in whole ms, through one reader (`Job.ranMs()`): `job_moved.after_ms`, a running result's ms, the board's report of a job still running and the shell's lines. A jump of the wall clock back while a job ran in the foreground used to make its move to the background write a `job_moved` below zero, which the board's schema rejects, so a later read of the log skipped it, and to give a running result a time below zero. The job's start on the wall clock stays, to compare with stored times |

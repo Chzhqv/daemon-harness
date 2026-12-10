@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parseRecord, processStartTime, recordJob, recordTag, tagScans } from "../agent/tools/processes.js";
 import { BoardEventSchema } from "../proto/board.js";
-import { DEFAULT_TIMEOUT_MS, FOREGROUND_WAIT_MS, FRESH_PIDS_MS, Jobs, looseBook, OUTPUT_BYTES, type JobBook, type JobEvent, type JobsOptions, type StartSpec } from "./jobs.js";
+import { DEFAULT_TIMEOUT_MS, FOREGROUND_WAIT_MS, FRESH_PIDS_MS, Jobs, looseBook, OUTPUT_BYTES, type JobBook, type JobEvent, type JobsOptions, type StartSpec, type WaitResult } from "./jobs.js";
 
 let root: string;
 let cwd: string;
@@ -675,6 +675,35 @@ describe("the job engine", () => {
     expect.soft(end.ms).toBeGreaterThanOrEqual(1000);
     // A time below zero is no valid job_ended: a later read of the board's log skips it.
     expect.soft(BoardEventSchema.safeParse(end).success).toBe(true);
+  });
+
+  it("T-G3j. a job's time so far is on the monotonic clock: with the wall clock moved an hour back once a command in the foreground has begun, the cut of its starter's wait moves it to the background with the time it had run, at zero or above, in a valid job_moved and in the running result", async () => {
+    const jobs = engine();
+    const { job } = jobs.start(spec("echo began; sleep 2", { fresh: true }));
+    await until(() => job.excerpt().text.includes("began"), "the command to begin");
+    expect(job.foreground).toBe(true);
+    const wall = Date.now.bind(Date);
+    // The command has begun: the wall clock jumps an hour back. The test's waits from here on are
+    // on the monotonic clock: 50 ms, then its starter's wait, cut after 20 ms.
+    const moved = vi.spyOn(Date, "now").mockImplementation(() => wall() - 60 * 60_000);
+    let cut: WaitResult | undefined;
+    try {
+      const end = performance.now() + 50;
+      while (performance.now() < end) await new Promise((r) => setTimeout(r, 5));
+      cut = await job.wait({ member: "w1", starter: true, capMs: 20 });
+    } finally {
+      moved.mockRestore();
+    }
+    expect(cut).toMatchObject({ state: "running", moved: "wait_cut" });
+    expect(job.foreground).toBe(false);
+    const move = events.find((e) => e.type === "job_moved" && e.job === job.id);
+    expect(move).toMatchObject({ type: "job_moved", why: "wait_cut" });
+    // Each is told, should either fail: the time it had run (so at zero or above), in the event and
+    // in the result, and that the event is valid by the board's schema (a read of the board's log
+    // skips one that is not).
+    expect.soft(move?.type === "job_moved" ? move.after_ms : null).toBeGreaterThanOrEqual(50);
+    expect.soft(BoardEventSchema.safeParse(move).success).toBe(true);
+    expect.soft(cut?.state === "running" ? cut.ms : null).toBeGreaterThanOrEqual(50);
   });
 
   it("a stopped or killed job leaves no process: a tree with a group child, a session child and one that cleared its tag", async () => {

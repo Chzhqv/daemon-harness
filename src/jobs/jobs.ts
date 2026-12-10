@@ -272,8 +272,9 @@ export class Job {
   readonly pid: number;
   readonly start: string;
   readonly logPath: string;
+  /** Its start on the wall clock: a time to compare only with stored times. */
   readonly spawnedMs = Date.now();
-  /** The same moment on the monotonic clock (`performance.now()`): its run time is measured from it. */
+  /** The same moment on the monotonic clock (`performance.now()`), read only by `ranMs()`. */
   readonly #spawnedAt = performance.now();
   /** The limit the caller asked for, if any. */
   readonly timeoutMs: number | null;
@@ -382,6 +383,14 @@ export class Job {
   /** True once the command itself has exited: what it left running is being stopped, and its end follows. */
   get exited(): boolean {
     return this.#exited !== null;
+  }
+
+  /**
+   * How long it has run so far, in whole ms as the log stores it: on the monotonic clock, from its
+   * start, so a change of the wall clock while it runs neither makes it wrong nor puts it below zero.
+   */
+  ranMs(): number {
+    return Math.round(performance.now() - this.#spawnedAt);
   }
 
   /** How it ended, once it has. */
@@ -502,7 +511,7 @@ export class Job {
     // Its run time is on the monotonic clock, in whole ms as `job_ended` stores it: a change of the
     // wall clock while it ran neither chooses its end's search (`#leftovers`) nor makes the time
     // it records wrong, or below zero.
-    this.#exited = { code, signal, ms: Math.round(performance.now() - this.#spawnedAt), stopping: this.#stopping };
+    this.#exited = { code, signal, ms: this.ranMs(), stopping: this.#stopping };
     if (this.#limit !== null) clearTimeout(this.#limit.timer);
     clearTimeout(this.#lookTimer);
     void this.#finish();
@@ -601,7 +610,7 @@ export class Job {
       clearTimeout(this.#limit.timer);
       this.#limit = null;
     }
-    this.#write({ type: "job_moved", job: this.id, why, after_ms: Date.now() - this.spawnedMs });
+    this.#write({ type: "job_moved", job: this.id, why, after_ms: this.ranMs() });
     return true;
   }
 
@@ -624,7 +633,7 @@ export class Job {
       const onEnd = (end: JobEnded): void => done({ state: "ended", end });
       const leave = (why: JobMove): void => {
         const moved = starter && this.#move(why);
-        done({ state: "running", moved: moved ? why : null, ms: Date.now() - this.spawnedMs });
+        done({ state: "running", moved: moved ? why : null, ms: this.ranMs() });
       };
       const onGone = (): void => leave("caller_gone");
       const onStop = (): void => {
@@ -639,7 +648,7 @@ export class Job {
           void this.stop(o.member, o.stopReason ?? "its run was stopped");
           return;
         }
-        done({ state: "running", moved: null, ms: Date.now() - this.spawnedMs });
+        done({ state: "running", moved: null, ms: this.ranMs() });
       };
       this.#onEnd.add(onEnd);
       timer = setTimeout(() => leave("wait_cut"), o.capMs ?? this.#s.foregroundWaitMs);

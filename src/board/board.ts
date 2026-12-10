@@ -2199,7 +2199,7 @@ export class BoardRuntime {
           reports.set(id, { id, state: "ended", event: ended.event, output: r.end.output.text });
           if (until === "any") release.abort();
         } else {
-          reports.set(id, { id, state: "running", job, ms: Date.now() - job.spawnedMs });
+          reports.set(id, { id, state: "running", job, ms: job.ranMs() });
         }
       }),
     );

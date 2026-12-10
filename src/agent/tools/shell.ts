@@ -157,7 +157,7 @@ async function runShell(ctx: ShellContext, call: ShellCall): Promise<ShellOutcom
 
   // A background start is answered at once, with the job's line: nobody waits for it, a call that joined neither.
   if (call.background === true) {
-    return running(Date.now() - job.spawnedMs, joined ? `job j${job.id} is still running in the background` : `job j${job.id} was started in the background: it is running`);
+    return running(job.ranMs(), joined ? `job j${job.id} is still running in the background` : `job j${job.id} was started in the background: it is running`);
   }
 
   // Only the call that started a job moves it to the background or, when its run stops, stops it.
@@ -183,7 +183,7 @@ async function runShell(ctx: ShellContext, call: ShellCall): Promise<ShellOutcom
  */
 function joinedNote(ctx: ShellContext, job: Job, how: { wait: string; stop: string }): string {
   const who = job.owner === ctx.jobs.owner ? "you" : `@${job.owner}`;
-  const age = seconds(Date.now() - job.spawnedMs);
+  const age = seconds(job.ranMs());
   const head = `[joined job j${job.id}: ${who} started this same command in this folder ${age} before this call, and it is still that run. What follows is that run's output and result, not a new run's.`;
   if ((ctx.dialect ?? "daemon") === "daemon") return `${head} To start it again instead, pass fresh: true; to stop that run, ${how.stop}.]\n`;
   const may = ctx.mayStop?.(job.owner);
