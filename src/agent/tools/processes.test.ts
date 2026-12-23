@@ -346,11 +346,12 @@ it.runIf(process.platform === "linux")("with a mark of the pid counter, the tag 
   expect(kind()).toEqual({ pids: both, search: "every" });
   // The counter is below the mark: it wrapped once, so low pids were given out since, as were those above the mark.
   expect(kind({ ...mark, pid: 4_000_000_000 })).toEqual({ pids: both, search: "fresh" });
-  // So many processes since the mark that the counter may have gone all the way round: every pid is read.
-  expect(kind({ ...mark, forks: 0 })).toEqual({ pids: both, search: "every" });
+  const pidMax = Number(readFileSync("/proc/sys/kernel/pid_max", "utf8"));
+  // So many processes since the mark that the counter may have gone all the way round: every pid is
+  // read. Counted from the mark, not from 0: a machine started lately has created fewer than a round.
+  expect(kind({ ...mark, forks: mark.forks - pidMax })).toEqual({ pids: both, search: "every" });
   // The counter passes over pids in use, so it goes round sooner where many are: with enough of
   // them at the mark, a round cannot be ruled out however few processes were created since.
-  const pidMax = Number(readFileSync("/proc/sys/kernel/pid_max", "utf8"));
   expect(kind({ ...mark, tasks: Math.ceil(pidMax / 3) })).toEqual({ pids: both, search: "every" });
   expect(kind({ ...mark, tasks: Math.floor(pidMax / 3) - 1000 })).toEqual({ pids: [after.pid], search: "fresh" });
   // A mark from the future (a counter that was reset): nothing is assumed, every pid is read.
