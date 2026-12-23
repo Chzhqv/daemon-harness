@@ -157,6 +157,13 @@ effort = "minimal"
     expect(() => loadConfig(paths)).toThrow(/drivers.claude.effort is not valid/);
   });
 
+  it("reads resume_after_limit, unset when the file does not name it", async () => {
+    await writeConfig("[drivers.claude]\nresume_after_limit = false\n");
+    expect(loadConfig(paths).claude).toEqual({ resumeAfterLimit: false });
+    await writeConfig("[drivers.claude]\n");
+    expect(loadConfig(paths).claude).toEqual({});
+  });
+
   it("reads the per-role session switches and code_mode; both roles are strict and lean unless set", async () => {
     await writeConfig(`
 [drivers.claude]

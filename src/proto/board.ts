@@ -492,6 +492,10 @@ const TraceRunSettledSchema = z.looseObject({
   error: z.string().nullable().optional(),
   /** The board cursor this settle moved to; absent when it did not move (an interrupted run). */
   cursor: SeqSchema.nullable().optional(),
+  /** Stopped by a usage limit: the member is on hold, and only a wake after this seq runs it... */
+  held_through: SeqSchema.optional(),
+  /** ...or this time (ms), a little after the limit resets. Absent: no reset is known, or it is not to resume by itself. */
+  held_until: Whole.optional(),
 });
 
 export const TraceEventSchema = z.discriminatedUnion("type", [

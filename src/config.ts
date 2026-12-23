@@ -66,6 +66,10 @@ export interface ClaudeDriverConfig {
   codeMode?: boolean;
   /** `[drivers.claude.deny_daemon_files]`: whether a lead, and a worker, get the deny rules for the daemon's own files. Both on unless set. */
   denyDaemonFiles?: { lead?: boolean; worker?: boolean };
+  /** `resume_after_limit`: a member held at a usage limit runs again by itself once the limit resets. Default on. */
+  resumeAfterLimit?: boolean;
+  /** How long after the limit's reset such a member runs; `LIMIT_RESUME_MARGIN_MS` when unset. Not in the file: tests set it. */
+  resumeMarginMs?: number;
   /** How long Claude Code may stay up after its result; the driver's default when unset. Not in the file: tests set it. */
   resultGraceMs?: number;
   /** How long a result that leaves a frame written to the session unread waits for the turn that reads it; the driver's default (5 s) when unset. Not in the file: tests set it. */
@@ -189,6 +193,7 @@ const FileSchema = z.object({
           strict_tools: z.object({ lead: z.boolean().optional(), worker: z.boolean().optional() }).optional(),
           lean_session: z.object({ lead: z.boolean().optional(), worker: z.boolean().optional() }).optional(),
           code_mode: z.boolean().optional(),
+          resume_after_limit: z.boolean().optional(),
         })
         .optional(),
     })
@@ -263,6 +268,7 @@ export function loadConfig(paths: StatePaths): Config {
       ...(claude.strict_tools !== undefined ? { strictTools: perRole(claude.strict_tools) } : {}),
       ...(claude.lean_session !== undefined ? { leanSession: perRole(claude.lean_session) } : {}),
       ...(claude.code_mode !== undefined ? { codeMode: claude.code_mode } : {}),
+      ...(claude.resume_after_limit !== undefined ? { resumeAfterLimit: claude.resume_after_limit } : {}),
     };
   }
   for (const [id, effort] of Object.entries(result.data.model_effort ?? {})) config.modelEffort?.set(id, effort);
