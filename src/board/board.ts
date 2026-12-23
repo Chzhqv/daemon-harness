@@ -68,7 +68,8 @@ import { BoardError } from "./errors.js";
 import { Holds, LIMIT_RESUME_MARGIN_MS } from "./holds.js";
 import { BoardFold, deliverable, heldBy, immediate, postWakes, type Deliverable, type FoldJob, type FoldMember, type FoldThread, type FoldWait } from "./fold.js";
 import { IDLE_RETIRE_MS, isIdle, nextFreeHandle, retireNote, successor, threadSettled, windowText, type IdleFacts } from "./retire.js";
-import { boardLedger, type LedgerJob } from "./ledger.js";
+import { boardLedger, rowCost, type LedgerJob } from "./ledger.js";
+import type { RunSlots } from "./slots.js";
 import { BOARD_KINDS, boardSections, boardToolSchemas, CLAUDE_SHELL_TOOLS, DOSSIER_KIND, fitWakePosts, JOB_END_KIND, memberIdentity, memberPrompt, memberTools, renderJobEnd, WAKE_BUDGET, WAKE_POSTS_FLOOR, wakeTier, type SpawnOffer, type WakeTier } from "./member.js";
 import { claudeBriefing, ENV_MEMBER_SOCKET, ENV_MEMBER_TOKEN, ENV_STRICT_TOOLS, memberBaseEnv, writeMemberPlugin } from "./drivers/claude-plugin.js";
 import { boardSql, type SqlOutcome } from "./sql.js";
@@ -117,6 +118,10 @@ export interface BoardDeps {
   idleRetireMs?: number;
   /** For tests: how long a member in a run is silent before its owner is told. Default HEALTH_STALL_MS. */
   healthStallMs?: number;
+  /** The cap on runs at once, shared by every board; unset: none. */
+  slots?: RunSlots;
+  /** The budget of a board that was given none of its own, in micro-dollars; undefined: none. */
+  defaultBudget?: () => number | undefined;
   /** Whether the daemon drains for a restart: then no run starts and no idle worker is retired. */
   draining?: () => boolean;
   /** The folder the `js` tool loads QuickJS from: the daemon's copy pinned for its build. Unset: where it is installed. */
@@ -402,6 +407,8 @@ export class BoardRuntime {
   /** Members on hold after a usage limit. */
   readonly #holds: Holds;
   readonly #working = new Map<Handle, Working>();
+  /** The recorded cost of all the board's runs, in micro-dollars: read from the traces the first time a budget asks, then kept up. */
+  #spent: number | null = null;
   readonly #offAppend: () => void;
   readonly #offTrace: () => void;
   /** Set while members' folders are removed (a board's archive, the start-up tidy): no run starts until it is done. */
@@ -465,6 +472,7 @@ export class BoardRuntime {
     this.#offTrace = deps.store.onTraceAppend((env) => {
       if (env.board !== id) return;
       this.#heard.set(env.handle, env.at_ms);
+      if (this.#spent !== null) this.#spent += rowCost(env.event);
       // A turn of the member's run: an assistant message with content. One with none (a Claude Code
       // result's cost alone, a model's empty reply) is not.
       const e = env.event;
@@ -554,6 +562,7 @@ export class BoardRuntime {
   }
 
   info(): BoardInfo {
+    const budget = this.#budget();
     return {
       id: this.id,
       cwd: this.fold.cwd,
@@ -565,17 +574,67 @@ export class BoardRuntime {
       working: this.#working.size,
       due: this.#due(),
       archived: this.fold.archived,
+      budget: budget === null ? null : { ...budget, waiting: budget.held ? this.#heldBack().length : 0 },
     };
+  }
+
+  /**
+   * The board's budget (its own, else the config's default) against the recorded cost of its runs;
+   * null when it has none, or is archived. A run that was killed has no recorded cost, so it is not counted.
+   */
+  #budget(): { limit_usd_micros: number; spent_usd_micros: number; held: boolean } | null {
+    if (this.fold.archived) return null; // it runs nothing, and its traces are not worth the read
+    const limit = this.fold.budget !== undefined ? this.fold.budget : (this.#deps.defaultBudget?.() ?? null);
+    if (limit === null) return null;
+    if (this.#spent === null) {
+      let spent = 0;
+      for (const h of this.fold.members.keys()) for (const t of this.#store.traceEnvelopes(this.id, h)) spent += rowCost(t.event);
+      this.#spent = spent;
+    }
+    return { limit_usd_micros: limit, spent_usd_micros: this.#spent, held: this.#spent >= limit };
+  }
+
+  /** The members in no run that have something waiting for them. */
+  #heldBack(): Handle[] {
+    return this.fold.activeMembers().filter((m) => m.permission !== "client" && !this.#working.has(m.handle) && this.#pending(m.handle).length > 0).map((m) => m.handle);
+  }
+
+  /** Sets the board's budget, or takes it away (null). A board held at its budget looks for work again. */
+  setBudget(by: Handle, usdMicros: number | null): void {
+    this.#notArchived();
+    this.#commit([{ type: "budget_set", usd_micros: usdMicros, by }]);
+  }
+
+  /** Says once per budget, to the human, that it is spent and that runs are held back for it. */
+  #tellBudget({ limit_usd_micros, spent_usd_micros }: { limit_usd_micros: number; spent_usd_micros: number }): void {
+    if (this.fold.budgetReached === limit_usd_micros) return;
+    const usd = (micros: number): string => `$${(micros / 1_000_000).toFixed(2)}`;
+    const id = formatBoardId(this.id);
+    this.#commit([
+      { type: "budget_reached", limit_usd_micros, spent_usd_micros },
+      {
+        type: "posted",
+        thread: MAIN_THREAD,
+        author: SYSTEM,
+        kind: "system",
+        body: `[budget] This board's runs have cost ${usd(spent_usd_micros)} (list price) of its budget of ${usd(limit_usd_micros)}. No new run starts; unread posts are kept.
+To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \`daemon board budget ${id} none\`.`,
+        wake: [HUMAN],
+        refs: [],
+        reply_to: null,
+        origin: "system",
+      },
+    ]);
   }
 
   /**
    * How many members are in no run but have not stopped, as a wait counts it (`#stopped`): something
    * for them is after their cursor. That is a wake that the delay for agent posts still holds back,
    * or posts their own wait holds until the members it waits for have stopped. An archived board
-   * runs nothing.
+   * runs nothing, nor does one that has spent its budget.
    */
   #due(): number {
-    if (this.fold.archived) return 0;
+    if (this.fold.archived || this.#budget()?.held === true) return 0;
     return this.fold.activeMembers().filter((m) => !this.#working.has(m.handle) && !this.#stopped(m.handle)).length;
   }
 
@@ -1816,6 +1875,17 @@ export class BoardRuntime {
     queueMicrotask(() => {
       this.#scheduled = false;
       if (this.#stopping || this.#draining || this.fold.archived || this.#removing !== null) return;
+      // A budget that is spent holds every new run back; what would wake a member stays in the log.
+      const budget = this.#budget();
+      if (budget?.held === true) {
+        this.#delays.clear();
+        this.#deps.slots?.keep(this.id, []);
+        if (this.#heldBack().length > 0) this.#tellBudget(budget);
+        this.#checkWaits();
+        return;
+      }
+      /** Members ready to run that found no slot free. */
+      const queued: Handle[] = [];
       for (const h of [...this.#delays.keys()]) if (this.fold.members.get(h)?.retired !== null) this.#delays.delete(h);
       for (const m of this.fold.activeMembers()) {
         if (m.permission === "client" || this.#working.has(m.handle)) {
@@ -1839,10 +1909,16 @@ export class BoardRuntime {
           }
         }
         // Posts by agents alone wait for the burst to end; anything else starts the run now.
-        if (!pending.some((d) => immediate(d, this.fold)) && !this.#delayOver(m.handle, pending.at(-1)!.seq)) continue;
+        // One that waits for a slot was ready already.
+        if (!pending.some((d) => immediate(d, this.fold)) && this.#deps.slots?.waits(this.id, m.handle) !== true && !this.#delayOver(m.handle, pending.at(-1)!.seq)) continue;
         this.#delays.delete(m.handle);
+        if (this.#deps.slots?.take(this.id, m.handle) === false) {
+          queued.push(m.handle);
+          continue;
+        }
         this.#start(m, told ?? pending[0]!);
       }
+      this.#deps.slots?.keep(this.id, queued);
       this.#checkWaits();
     });
   }
@@ -2644,6 +2720,8 @@ export class BoardRuntime {
         this.#deps.logMessage(`${formatBoardId(this.id)} @${handle}: run ${run} passed with retire; work for it arrived after seq ${working.retire}, so it stays`);
       }
     }
+    // The queue first: a member that waited for the slot goes before this board's next work.
+    this.#deps.slots?.freed();
     this.schedule();
   }
 
@@ -2763,6 +2841,7 @@ export class BoardRuntime {
   async archive(by: Handle): Promise<boolean> {
     if (this.fold.archived) return false;
     this.#store.appendBoard(this.id, [{ type: "archived", by }]);
+    this.#deps.slots?.keep(this.id, []);
     const runs = [...this.#working.values()];
     for (const w of runs) w.controller.abort();
     await Promise.all(runs.map((w) => w.settled));

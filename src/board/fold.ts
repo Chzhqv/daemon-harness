@@ -88,6 +88,10 @@ export class BoardFold {
   createdMs = 0;
   updatedMs = 0;
   archived = false;
+  /** The budget the human set, in micro-dollars (null: none); undefined: never set, so the config's default holds. */
+  budget: number | null | undefined = undefined;
+  /** The budget the last `budget_reached` was written for; null once a budget is set after it. */
+  budgetReached: number | null = null;
   readonly threads = new Map<number, FoldThread>();
   readonly members = new Map<Handle, FoldMember>();
   readonly posts: PostView[] = [];
@@ -193,6 +197,13 @@ export class BoardFold {
         break;
       case "restored":
         this.archived = false;
+        break;
+      case "budget_set":
+        this.budget = event.usd_micros;
+        this.budgetReached = null;
+        break;
+      case "budget_reached":
+        this.budgetReached = event.limit_usd_micros;
         break;
       case "member_retired": {
         const member = this.members.get(event.handle);

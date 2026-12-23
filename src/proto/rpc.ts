@@ -86,6 +86,8 @@ export const BoardInfoSchema = z.looseObject({
   working: CountSchema,
   due: CountSchema.default(0),
   archived: z.boolean().default(false),
+  /** Absent (null) from a daemon that predates the field. */
+  budget: z.looseObject({ limit_usd_micros: CountSchema, spent_usd_micros: CountSchema, held: z.boolean(), waiting: CountSchema.default(0) }).nullable().default(null),
 });
 
 export const MemberStateSchema = z.looseObject({ state: z.string() });
@@ -204,6 +206,11 @@ function boardMethods() {
     "board.cost": {
       params: z.looseObject({ board: BoardIdSchema }),
       result: z.looseObject({ ledger: BoardLedgerSchema }),
+    },
+    /** Sets the board's budget in micro-dollars, or takes it away (null). A board held at its budget goes on when it is raised. */
+    "board.budget": {
+      params: z.looseObject({ board: BoardIdSchema, usd_micros: z.number().int().positive().nullable() }),
+      result: z.looseObject({ board: BoardInfoSchema }),
     },
     "board.list": {
       params: z.looseObject({}).prefault({}),
@@ -384,6 +391,8 @@ export const methods = {
       /** Absent (0) from a daemon without boards. */
       boards_loaded: CountSchema.default(0),
       members_working: CountSchema.default(0),
+      /** Members ready to run that wait for a slot (`[limits] max_runs`). Absent (0) from a daemon that predates the field. */
+      members_queued: CountSchema.default(0),
       connections: CountSchema,
     }),
   },

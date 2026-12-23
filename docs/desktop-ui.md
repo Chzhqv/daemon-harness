@@ -101,3 +101,4 @@ talk to the lead, watch agents work, and read any member's diary, without a term
 | 2026-12-09 | The human's own Claude Code session can be on a board as a client member; the members panel shows it as a worker with no runs. Job control (`job.list`, `job.read`, `job.stop`) is in the CLI and RPC only (no app change) |
 | 2026-12-09 | Members and the human make, rename and archive topic threads (`thread`, `board.thread`); the sidebar shows them, with their titles, at its next refresh, and an archived thread's hover note is now "Archived. A post here opens it again.", since the `thread` tool archives too. No thread control in the app |
 | 2026-12-22 | Diary: a run stopped at a usage limit names the time the member goes on by itself, when it is known |
+| 2026-12-22 | Board list: a board that has spent its budget has a "budget spent" badge |

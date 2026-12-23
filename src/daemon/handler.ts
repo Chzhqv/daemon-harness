@@ -145,6 +145,7 @@ export class DaemonHandler implements RpcHandler {
           connections: this.#control.connections,
           boards_loaded: this.#boards?.hub.loaded ?? 0,
           members_working: this.#boards?.hub.working ?? 0,
+          members_queued: this.#boards?.hub.slots.waiting ?? 0,
         };
       }
       case "daemon.shutdown": {
@@ -206,6 +207,11 @@ export class DaemonHandler implements RpcHandler {
         return { boards: this.#hub.list() };
       case "board.cost":
         return { ledger: this.#hub.get(params["board"] as number).ledger() };
+      case "board.budget": {
+        const board = this.#hub.get(params["board"] as number);
+        board.setBudget(HUMAN, params["usd_micros"] as number | null);
+        return { board: board.info() };
+      }
       case "board.archive": {
         const board = this.#hub.get(params["board"] as number);
         await board.archive(HUMAN);

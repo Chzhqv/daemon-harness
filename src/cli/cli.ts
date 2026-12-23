@@ -10,7 +10,7 @@ import { parseThreadId, type ThreadId } from "../proto/ids.js";
 import { createThread, daemonRestart, daemonStatus, daemonStop, daemonUpgrade, describeError, threadShow, UPGRADE_WAIT_S, type Output } from "./commands.js";
 import { monitor } from "./monitor.js";
 import { parseBoardId, type BoardId } from "../proto/board.js";
-import { boardArchive, boardCost, boardList, boardNew, boardPin, boardPost, boardShow, boardThread, boardWait, followLog, memberAdd, memberRetire, memberTool, type ThreadCommand } from "./board.js";
+import { boardArchive, boardBudget, boardCost, boardList, boardNew, boardPin, boardPost, boardShow, boardThread, boardWait, followLog, memberAdd, memberRetire, memberTool, type ThreadCommand } from "./board.js";
 import { claudeSetup, claudeStatusLine, installClaude, removeClaude, SETUP_TARGET, SetupError } from "./setup.js";
 import { jobList, jobRead, jobStop } from "./jobs.js";
 
@@ -33,6 +33,7 @@ boards (a lead and workers that talk through posts):
   daemon board watch <board> [--after <seq>] [--json] [--no-follow]
   daemon board wait <board> [--timeout <seconds>]
   daemon board cost <board> [--json]     (tokens, cost and time of every run)
+  daemon board budget <board> [<usd>|none]     (shows it, or sets it: once the board's runs have cost that much, no new run starts)
   daemon board pin <board> <seq>     (into the board's dossier, which every member is given)
   daemon board unpin <board> <seq>
   daemon board thread new <board> <slug> [--title <t>] [--participants <h,h|all>]     (default: all)
@@ -73,6 +74,7 @@ type Parsed =
   | { kind: "board-list"; json: boolean; all: boolean }
   | { kind: "board-archive"; board: BoardId; restore: boolean }
   | { kind: "board-cost"; board: BoardId; json: boolean }
+  | { kind: "board-budget"; board: BoardId; usdMicros?: number | null }
   | { kind: "board-show"; board: BoardId; posts: number; json: boolean }
   | { kind: "board-watch"; board: BoardId; after: number; json: boolean; follow: boolean }
   | { kind: "board-wait"; board: BoardId; timeoutMs: number }
@@ -360,6 +362,17 @@ function parseBoard(rest: readonly string[]): Parsed {
       expectNoArgs(positionals.slice(1));
       return { kind: "board-cost", board, json: flags.has("--json") };
     }
+    case "budget": {
+      const { positionals } = scanArgs(tail, new Map());
+      const board = boardArg(positionals[0], "board budget");
+      expectNoArgs(positionals.slice(2));
+      const text = positionals[1];
+      if (text === undefined) return { kind: "board-budget", board };
+      if (text === "none") return { kind: "board-budget", board, usdMicros: null };
+      const usdMicros = /^\$?\d+(\.\d+)?$/.test(text) ? Math.round(Number(text.replace("$", "")) * 1_000_000) : Number.NaN;
+      if (!Number.isSafeInteger(usdMicros) || usdMicros < 1) throw new UsageError(`not a budget: ${text}; give an amount in dollars above 0, such as 20, or none`);
+      return { kind: "board-budget", board, usdMicros };
+    }
     case "pin":
     case "unpin": {
       const { positionals } = scanArgs(tail, new Map());
@@ -371,7 +384,7 @@ function parseBoard(rest: readonly string[]): Parsed {
     case "thread":
       return parseBoardThread(tail);
     case undefined:
-      throw new UsageError("board needs a command: new, list, show, watch, wait, cost, pin, unpin or thread");
+      throw new UsageError("board needs a command: new, list, show, watch, wait, cost, budget, pin, unpin or thread");
     default:
       throw new UsageError(`unknown board command ${sub}`);
   }
@@ -698,6 +711,8 @@ export async function main(argv: string[], output: Output): Promise<number> {
       return boardArchive(paths, { board: parsed.board, restore: parsed.restore }, output);
     case "board-cost":
       return boardCost(paths, { board: parsed.board, json: parsed.json }, output);
+    case "board-budget":
+      return boardBudget(paths, { board: parsed.board, ...(parsed.usdMicros !== undefined ? { usdMicros: parsed.usdMicros } : {}) }, output);
     case "board-show":
       return boardShow(paths, { board: parsed.board, posts: parsed.posts, json: parsed.json }, output);
     case "board-watch":

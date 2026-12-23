@@ -5,7 +5,7 @@
 import { readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { z } from "zod";
-import { ConfigError, loadConfig, modelTier, resolveModel, type ClaudeDriverConfig, type ResolvedModel } from "../config.js";
+import { ConfigError, loadConfig, modelTier, resolveModel, type ClaudeDriverConfig, type LimitsConfig, type ResolvedModel } from "../config.js";
 import type { StatePaths } from "../paths.js";
 import { GENERAL_THREAD, HUMAN, MAIN_THREAD, SYSTEM, formatBoardId, type BoardId, type BoardInfo } from "../proto/board.js";
 import { AGENT_WAKE_DELAY_MAX_MS, AGENT_WAKE_DELAY_MS, BoardError, BoardRuntime, HEALTH_STALL_MS, type Driver, type MemberAccess, type MemberSocket, type RestartCut } from "./board.js";
@@ -13,6 +13,7 @@ import { IDLE_RETIRE_MS } from "./retire.js";
 import { Desktop } from "../desktop/desktop.js";
 import type { SweptJob } from "../daemon/orphans.js";
 import { Jobs } from "../jobs/jobs.js";
+import { RunSlots } from "./slots.js";
 import type { BoardStore } from "./store.js";
 
 export interface BoardHubOptions {
@@ -41,6 +42,8 @@ export interface BoardHubOptions {
   healthStallMs?: number;
   /** For tests: how often every board is checked, instead of `IDLE_CHECK_MS` (or the shorter window). */
   checkMs?: number;
+  /** For tests: the limits, read at each use, instead of `[limits]` in the config. */
+  limits?: LimitsConfig;
   /** The folder the `js` tool loads QuickJS from: the daemon's copy pinned for its build. Unset: where it is installed. */
   quickjs?: string;
 }
@@ -177,6 +180,7 @@ export class BoardHub {
     this.quickjs = options.quickjs;
     this.jobs = options.jobs ?? new Jobs({ logsDir: this.#paths.jobsDir, recordsDir: this.#paths.processGroupsDir, log: this.#logMessage });
     this.#claude = options.claude;
+    this.#limitsOption = options.limits;
     this.#defaultDriverOption = options.defaultDriver;
     this.#desktopOption = options.desktop;
     this.#desk = options.desktop ?? new Desktop({ screensDir: join(this.#paths.stateDir, "screens") });
@@ -204,6 +208,23 @@ export class BoardHub {
   get desktopHolder(): string | null {
     return this.#desk.holder;
   }
+
+  readonly #limitsOption: LimitsConfig | undefined;
+  /** The limits last read from the config: they stay while it cannot be read, so a typo there lifts no limit. */
+  #lastLimits: LimitsConfig = {};
+
+  /** `[limits]` from the config, read each time, so a change needs no restart. */
+  #limits(): LimitsConfig {
+    if (this.#limitsOption !== undefined) return this.#limitsOption;
+    return (this.#lastLimits = this.#fromConfig((c) => c.limits ?? {}) ?? this.#lastLimits);
+  }
+
+  /** The cap on runs at once over every board, and who waits for a slot. */
+  readonly slots = new RunSlots({
+    max: () => this.#limits().maxRuns,
+    running: () => this.working,
+    schedule: (board) => this.#boards.get(board)?.schedule(),
+  });
 
   readonly #defaultDriverOption: Driver | undefined;
 
@@ -287,6 +308,8 @@ export class BoardHub {
       agentWakeDelayMaxMs: this.agentWakeDelay.maxMs,
       idleRetireMs: this.idleRetireMs,
       healthStallMs: this.healthStallMs,
+      slots: this.slots,
+      defaultBudget: () => this.#limits().boardBudgetMicros,
       draining: () => this.#draining,
       ...(this.quickjs !== undefined ? { quickjs: this.quickjs } : {}),
     });
@@ -327,6 +350,7 @@ export class BoardHub {
    * idle workers; a board still busy with its last retire is left for the next.
    */
   #check(): void {
+    this.slots.freed(); // the cap may have been raised in the config
     for (const b of this.#boards.values()) {
       try {
         const silent = b.reportSilent();

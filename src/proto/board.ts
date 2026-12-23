@@ -178,6 +178,23 @@ const PinChangedSchema = z.looseObject({
 const ArchivedSchema = z.looseObject({ type: z.literal("archived"), by: HandleSchema });
 const RestoredSchema = z.looseObject({ type: z.literal("restored"), by: HandleSchema });
 
+/**
+ * The human gave the board a budget (`usd_micros`, over the recorded cost of all its runs), or took
+ * it away (null: none, whatever the config's default is). It ends an earlier `budget_reached`.
+ */
+const BudgetSetSchema = z.looseObject({
+  type: z.literal("budget_set"),
+  usd_micros: z.number().int().positive().nullable(),
+  by: HandleSchema,
+});
+
+/** The board's runs have cost its budget, and a member's run was held back for it: written once per budget, with the post that says so. */
+const BudgetReachedSchema = z.looseObject({
+  type: z.literal("budget_reached"),
+  limit_usd_micros: z.number().int().positive(),
+  spent_usd_micros: z.number().int().nonnegative(),
+});
+
 // ---------------------------------------------------------------- jobs
 
 /**
@@ -341,6 +358,8 @@ export const BoardEventSchema = z.discriminatedUnion("type", [
   PinChangedSchema,
   ArchivedSchema,
   RestoredSchema,
+  BudgetSetSchema,
+  BudgetReachedSchema,
   JobSpawnedSchema,
   JobMovedSchema,
   JobJoinedSchema,
@@ -588,6 +607,8 @@ export interface BoardInfo {
   due: number;
   /** Put away: hidden from lists by default; nobody posts or runs until it is restored. */
   archived: boolean;
+  /** The board's budget and what its runs have cost, in micro-dollars; null: it has none. `held`: it is spent, so no run starts; `waiting`: the members with work that waits for that. */
+  budget: { limit_usd_micros: number; spent_usd_micros: number; held: boolean; waiting: number } | null;
 }
 
 // ---------------------------------------------------------------- ledger

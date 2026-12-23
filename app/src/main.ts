@@ -214,6 +214,7 @@ function boardItem(b: BoardInfo): HTMLElement {
     h("span", { class: "board-name" }, b.title ?? `b${b.id}`),
     h("span", { class: "muted" }, `b${b.id}`),
     b.working > 0 ? h("span", { class: "badge working", title: "members working now" }, `${b.working} working`) : null,
+    b.budget?.held === true ? h("span", { class: "badge", title: `no new run starts; raise it with: daemon board budget b${b.id} <usd>` }, "budget spent") : null,
   );
 }
 

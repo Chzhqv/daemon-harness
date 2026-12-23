@@ -89,6 +89,11 @@ interface ShellUse {
   command: string;
 }
 
+/** What one row of a trace adds to its member's cost, in micro-dollars: the sum of a trace's rows is the ledger's total. */
+export function rowCost(event: TraceEnvelope["event"]): number {
+  return event.type === "assistant_message" || event.type === "compacted" ? event.usage.cost_usd_micros : 0;
+}
+
 function emptyTotals(): LedgerTotals {
   return { runs: 0, calls: 0, tool_calls: 0, failed_calls: 0, ...noShellCounts(), input: 0, cache_read: 0, cache_write: 0, output: 0, cost_usd_micros: 0, duration_ms: 0 };
 }

@@ -59,6 +59,10 @@ export function renderBoardEvent(raw: Raw, slugs: Map<number, string>): string {
       return `${at} board archived by @${String(e["by"])}`;
     case "restored":
       return `${at} board restored by @${String(e["by"])}`;
+    case "budget_set":
+      return `${at} @${String(e["by"])} ${e["usd_micros"] === null ? "removed the board's budget" : `set the board's budget to ${dollars(Number(e["usd_micros"]))}`}`;
+    case "budget_reached":
+      return `${at} budget reached: ${dollars(Number(e["spent_usd_micros"]))} of ${dollars(Number(e["limit_usd_micros"]))}; no new run starts`;
     case "posted": {
       const wake = (e["wake"] as string[] | undefined) ?? [];
       const to = wake.length > 0 ? ` -> ${wake.map((h) => `@${h}`).join(" ")}` : "";
@@ -214,7 +218,7 @@ export async function boardList(paths: StatePaths, opts: { json: boolean; all?: 
       return 0;
     }
     for (const b of boards) {
-      const state = b.archived ? "archived" : b.working > 0 ? `${b.working} working` : "idle";
+      const state = b.archived ? "archived" : (b.budget?.waiting ?? 0) > 0 && b.working === 0 ? "held at its budget" : b.working > 0 ? `${b.working} working` : "idle";
       output.out(`${formatBoardId(b.id)}  ${state}  ${b.title ?? ""}  ${b.cwd}`);
     }
     const hidden = every.length - boards.length;
@@ -278,6 +282,19 @@ export async function boardCost(paths: StatePaths, opts: { board: BoardId; json:
     const { ledger } = await client.call("board.cost", { board: opts.board });
     if (opts.json) output.out(JSON.stringify(ledger));
     else for (const line of renderLedger(ledger)) output.out(line);
+    return 0;
+  });
+}
+
+/** `daemon board budget`: shows a board's budget, sets it (`usdMicros`) or removes it (null). */
+export async function boardBudget(paths: StatePaths, opts: { board: BoardId; usdMicros?: number | null }, output: Output): Promise<number> {
+  return withDaemon(paths, output, 2, async ({ client }) => {
+    const { board } =
+      opts.usdMicros === undefined
+        ? await client.call("board.get", { board: opts.board, posts: 0 })
+        : await client.call("board.budget", { board: opts.board, usd_micros: opts.usdMicros });
+    const b = board.budget;
+    output.out(`${formatBoardId(board.id)} ${b === null ? "has no budget" : `budget ${dollars(b.limit_usd_micros)}, spent ${dollars(b.spent_usd_micros)}${b.held ? ": reached, so no new run starts" : ""}`}`);
     return 0;
   });
 }
@@ -426,7 +443,12 @@ export async function boardWait(
     for (;;) {
       const { board } = await client.call("board.get", { board: opts.board, posts: 0 });
       quiet = board.working === 0 && board.due === 0 ? quiet + 1 : 0;
-      if (quiet >= 3) return 0;
+      if (quiet >= 3) {
+        const waiting = board.budget?.waiting ?? 0;
+        if (waiting === 0) return 0;
+        output.err(`${formatBoardId(opts.board)}: held at its budget, with work waiting for ${waiting} member(s); see daemon board budget ${formatBoardId(opts.board)}`);
+        return 1;
+      }
       if (performance.now() > end) {
         output.err(`${formatBoardId(opts.board)}: still working after ${Math.round(opts.timeoutMs / 1000)} s`);
         return 1;

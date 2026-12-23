@@ -39,6 +39,8 @@ export interface BoardInfo {
   updated_ms: number;
   /** Put away: hidden in the list, its agents stopped, until restored. */
   archived?: boolean;
+  /** `held`: the board has spent its budget, so no new run starts. Absent from an older daemon. */
+  budget?: { limit_usd_micros: number; spent_usd_micros: number; held: boolean } | null;
 }
 
 export interface MemberInfo {

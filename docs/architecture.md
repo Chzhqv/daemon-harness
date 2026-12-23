@@ -51,6 +51,7 @@ Rules everything else follows:
 |             | `member.ts`                                                      | What a member is told: its prompt (`memberPrompt`), a post given whole or as a headline and fitted into a wake (`wakeTier`, `fitWakePosts`), the board's dossier, threads and members (`boardSections`, `dossierText`), and its board tools (`memberTools`) |
 |             | `drivers/claude.ts`, `drivers/claude-plugin.ts`, `errors.ts`     | The Claude Code driver (`claude -p` per run) and the member plugin it starts with; `BoardError`, kept apart to avoid an import cycle |
 |             | `hub.ts`                                                         | **BoardHub**: every loaded board; model resolution from config; the drain before a restart or an upgrade, its note and the `[restart]` posts after it |
+|             | `slots.ts` | **RunSlots**: the cap on runs at once over every board, and the queue for a slot |
 |             | `ledger.ts`                                                      | **The ledger**: each run's calls, tokens, cost and time, read from the traces                 |
 | | `sql.ts` | **board_sql**: read-only SQL over one board, in a worker thread with a time limit |
 |             | `subscription.ts`                                                | **LogPump**: gapless live streaming of events to clients                                      |
@@ -118,7 +119,8 @@ transaction so they can never disagree with the logs.
 **Board events:** `created`, `thread_created`, `thread_participants_added`, `thread_archived` and
 `thread_reopened` (section 7, Thread archive), `thread_renamed` (a thread's title, `null` clears it:
 section 7, The thread tool), `member_added`, `member_retired`, `posted`,
-`pin_changed` (section 7, The dossier), `archived`, `restored`, and the job events:
+`pin_changed` (section 7, The dossier), `archived`, `restored`, `budget_set` and `budget_reached`
+(section 7, Budget and run cap), and the job events:
 
 | Type          | Meaning                                                                                                    |
 | ------------- | ---------------------------------------------------------------------------------------------------------- |
@@ -1228,6 +1230,27 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   post wakes nobody, so the limit does not cascade up to the owner. It names the time the member goes
   on by itself, when the limit's reset is known.
 
+### Budget and run cap (`board.ts`, `slots.ts`)
+
+Two things hold new runs back. Neither moves a cursor, so what was held back is delivered when it may run.
+
+- **Budget.** `budget_set` (`usd_micros`, null: none) is the board's own; without one,
+  `[limits] board_budget_usd` holds. It is compared with the sum of the recorded cost of all the
+  board's runs, the ledger's total: read from the traces the first time a budget asks, then kept up as
+  rows are written. When it is spent, `schedule()` starts nothing. The first time that holds a run
+  back it writes `budget_reached` and a `[budget]` post that wakes the human, in one transaction, so a
+  crash leaves both or neither; `budgetReached` in the fold keeps it to once per budget. `due` is 0 on
+  such a board, and `daemon board wait` exits 1 and says why when a member has work that waits
+  (`budget.waiting`), 0 when none has. A run under way is not cut.
+- **Cap.** `[limits] max_runs` is over every board, so the hub holds the one queue (`RunSlots`).
+  `schedule()` asks for a slot just before it starts a run; a member refused is queued once and keeps
+  its place, and those ahead of it have the first claim on a free slot. After each pass the board says
+  which of its members still wait, which drops one that was retired or whose board was archived. When a
+  run settles, the boards in the queue look again, in its order. The queue is in memory: after a
+  restart each board asks again. A queued member has not stopped, so a wait for it stays open.
+
+The hub keeps the last limits it read: a config that cannot be parsed lifts none.
+
 ## 8. Models (`config.ts`, `provider.ts`, `loop.ts`)
 
 - **Ids:** model ids are `<provider>/<model>`, for example
@@ -1279,7 +1302,7 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
 | ------- | ----------------------------------------------------------------------------------------------------------------------------- |
 | Daemon  | `initialize`, `daemon.status`, `daemon.shutdown`                                                                        |
 | Threads | `thread.create`, `thread.get`, `thread.events`, `thread.subscribe`, `thread.unsubscribe`                            |
-| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost` |
+| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.budget` |
 | Members | `member.add`, `member.retire`, `member.tool` (member token only)                                                          |
 | Jobs    | `job.list`, `job.read`, `job.stop` (the human's job control, section 7)                                                   |
 | Traces  | `trace.events`, `trace.subscribe`                                                                                         |
@@ -1874,3 +1897,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-09 | A job's time so far is measured on the monotonic clock, from the start its run time is measured from, in whole ms, through one reader (`Job.ranMs()`): `job_moved.after_ms`, a running result's ms, the board's report of a job still running and the shell's lines. A jump of the wall clock back while a job ran in the foreground used to make its move to the background write a `job_moved` below zero, which the board's schema rejects, so a later read of the log skipped it, and to give a running result a time below zero. The job's start on the wall clock stays, to compare with stored times |
 | 2026-12-09 | T-G3d's bound is the reconnect window less 50 ms. The test takes its moment in the callback of the line that says the connection was lost, after the monitor took its own, and the monitor's last try passes the window by under 1 ms, so under load the test measured 1499 ms against 1500. A window on the wall clock gave up after about 100 ms, which the bound still fails. The monitor does not change |
 | 2026-12-22 | A member stopped by Claude Code's usage limit runs again by itself a minute after the limit resets: the driver reads the reset from `rate_limit_event`, `run_settled` carries `held_until`, and the board's timer or the next daemon's start ends the hold. A wait for such a member stays open. `[drivers.claude] resume_after_limit = false` turns it off |
+| 2026-12-22 | A board can have a budget (`daemon board budget`, `[limits] board_budget_usd`): once the recorded cost of its runs reaches it, no new run starts and the human is told. `[limits] max_runs` caps the runs at once over every board; members wait for a slot in one queue |

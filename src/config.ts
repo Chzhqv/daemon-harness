@@ -34,6 +34,24 @@ export interface Config {
   defaultWorkerModel?: string;
   /** `[desktop]`: whether members given the desktop may use this computer's screen. */
   desktop?: DesktopConfig;
+  /** `[limits]`: what new runs are held back by. */
+  limits?: LimitsConfig;
+  /** `[notify] desktop`: whether the daemon tells the human on the desktop. Default on. */
+  notifyDesktop?: boolean;
+  /** `[projects."<folder>"]`, by the repository's folder as written, `~/` included. */
+  projects?: Map<string, ProjectConfig>;
+}
+
+export interface LimitsConfig {
+  /** `max_runs`: the most members in a run at once, over every board. Unset: no cap. */
+  maxRuns?: number;
+  /** `board_budget_usd`, in micro-dollars: the budget of a board that was given none of its own. Unset: none. */
+  boardBudgetMicros?: number;
+}
+
+export interface ProjectConfig {
+  /** `worktree_setup`: a shell command run in each new worktree of this repository, before its member starts. */
+  worktreeSetup?: string;
 }
 
 export interface DesktopConfig {
@@ -178,6 +196,9 @@ const FileSchema = z.object({
   default_driver: z.enum(["daemon", "claude"]).optional(),
   default_worker_model: z.string().min(1).optional(),
   desktop: z.object({ enabled: z.boolean().default(false), display: z.string().min(1).optional() }).optional(),
+  limits: z.object({ max_runs: z.number().int().positive().optional(), board_budget_usd: z.number().positive().optional() }).optional(),
+  notify: z.object({ desktop: z.boolean().optional() }).optional(),
+  projects: z.record(z.string().min(1), z.object({ worktree_setup: z.string().min(1).optional() })).optional(),
   drivers: z
     .object({
       claude: z
@@ -254,6 +275,17 @@ export function loadConfig(paths: StatePaths): Config {
   if (result.data.default_worker_model !== undefined) config.defaultWorkerModel = result.data.default_worker_model;
   const desktop = result.data.desktop;
   if (desktop !== undefined) config.desktop = { enabled: desktop.enabled, ...(desktop.display !== undefined ? { display: desktop.display } : {}) };
+  const { limits, notify, projects } = result.data;
+  if (limits !== undefined) {
+    config.limits = {
+      ...(limits.max_runs !== undefined ? { maxRuns: limits.max_runs } : {}),
+      ...(limits.board_budget_usd !== undefined ? { boardBudgetMicros: Math.round(limits.board_budget_usd * 1_000_000) } : {}),
+    };
+  }
+  if (notify?.desktop !== undefined) config.notifyDesktop = notify.desktop;
+  if (projects !== undefined) {
+    config.projects = new Map(Object.entries(projects).map(([dir, p]) => [dir, p.worktree_setup !== undefined ? { worktreeSetup: p.worktree_setup } : {}]));
+  }
   const claude = result.data.drivers?.claude;
   if (claude !== undefined) {
     config.claude = {

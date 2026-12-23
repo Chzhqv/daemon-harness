@@ -287,6 +287,30 @@ When the board's directory is a git repository, a worker can get its own checkou
   are kept and a `[worktree]` post says where; the next retire or daemon start tries again.
 - `--repo <dir>` (tool: `repo`) picks a repository inside the board's directory.
 
+### Budgets and a cap on runs at once
+
+```sh
+daemon board budget b1 20       # once b1's runs have cost $20, no new run starts
+daemon board budget b1          # the budget, and what is spent
+daemon board budget b1 none     # no budget, whatever the default is
+```
+
+```toml
+[limits]
+board_budget_usd = 20   # default: none; the budget of every board that was given none of its own
+max_runs = 4            # default: no cap; the most members in a run at once, over every board
+```
+
+- A budget is over the **recorded** cost, which is at list price: on a Claude subscription it is not
+  what you pay. A run that was killed has no recorded cost and is not counted.
+- It holds **new** runs only. A run that is under way ends, so a board can pass its budget by what its
+  open runs still cost. Unread posts are kept, and a `[budget]` post tells you, once.
+  Raise or remove the budget and the held members run.
+- With a cap, a member that finds no slot free waits its turn, first come first served.
+  `daemon daemon status` shows how many wait (`members_queued`).
+- Both are read at each use, so a change needs no restart. While the config cannot be read, the last
+  limits stay.
+
 ### Workers that use the desktop
 
 A worker can be given this computer's screen, mouse and keyboard: it takes screenshots, looks at
