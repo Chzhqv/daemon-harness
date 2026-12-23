@@ -1,10 +1,41 @@
 # daemon-harness
 
+**Long agent work that finishes, and that you can check.**
+
 A TypeScript agent harness: a long-lived daemon owns every run, and short-lived clients only talk to it.
 Closing a client never stops a run.
 
 Docs: [docs/architecture.md](docs/architecture.md) (how it works),
 [docs/desktop-ui.md](docs/desktop-ui.md) (the planned app), [AGENTS.md](AGENTS.md) (rules for coding agents).
+
+## Install
+
+Linux or macOS, with `git` and `curl`. To run Claude Code members (no API key needed), have `claude`
+installed and signed in.
+
+```sh
+git clone https://github.com/Chzhqv/daemon-harness.git
+cd daemon-harness
+scripts/first-install.sh         # Node 26 into .tools/node, the build, and ~/.local/bin/daemon
+
+daemon daemon run &              # or: daemon setup service, to start it at every login (Linux)
+daemon board new --driver claude --cwd ~/proj -- "add a /health endpoint and a test"
+daemon board watch b1
+```
+
+The script installs nothing for the system, starts nothing, and can be run again. Without `claude`, give
+the daemon a model provider in `~/.daemon/config.toml` and leave `--driver claude` out:
+
+```toml
+default_model = "openrouter/anthropic/claude-haiku-5.5"
+
+[providers.openrouter]
+url = "https://openrouter.ai/api/v1/chat/completions"
+api_key = "..."
+```
+
+[Local install](#local-install) says how to update it. **Members run any command as you, unasked**: use
+it on projects and tasks where you would let an agent do that.
 
 ## How it works
 
@@ -378,7 +409,7 @@ Always put the pinned Node first: `export PATH=$PWD/.tools/node/bin:$PATH` (Node
 | Command                     | Does                                                 |
 | --------------------------- | ---------------------------------------------------- |
 | `npm run typecheck`       | `tsc --noEmit`                                     |
-| `npm test`                | unit tests                                           |
+| `npm test`                | unit tests; CI (`.github/workflows/ci.yml`) runs this and the typecheck on Linux |
 | `npm run test:acceptance` | builds, then runs the acceptance tests               |
 | `DAEMON_REAL_CLAUDE=1 npx vitest run --config vitest.real.config.ts` | the Claude Code driver against the real `claude` (costs a few cents) |
 | `npm run build`           | builds `dist/`, then writes the build's id into `dist/build.json` (not when the compile fails, which leaves `dist/` as it was); the binary is `dist/cli/main.js` |
@@ -433,7 +464,8 @@ it works. The diary shows the whole story; its header counts the cost and tokens
 - At its start the daemon copies the `js` tool's QuickJS into
   `~/.local/state/daemon-harness/builds/<build>/`, so an install under a running daemon does not
   change what the tool loads; the copies of other builds are removed.
-- `scripts/install.sh` does all of it: in a clean checkout on `main` it pulls, runs `npm ci` and
+- `scripts/first-install.sh` sets a fresh clone up ([Install](#install)); run it again when `.nvmrc` names
+  another Node. `scripts/install.sh` updates: in a clean checkout on `main` it pulls, runs `npm ci` and
   `npm run build`, upgrades a running daemon (without `--now`: it waits up to 30 minutes for the
   members' runs, Ctrl-C leaves the old daemon running, and while a thread's run is active the
   upgrade is refused; it says how to do it later), and sets up the Claude Code plugin again if it
