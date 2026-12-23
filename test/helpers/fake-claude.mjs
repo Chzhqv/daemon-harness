@@ -33,6 +33,9 @@
  *   {"compact": {...}}            Claude Code compacts the session: a `system` frame of subtype
  *                                 `compact_boundary` with this as its `compact_metadata`
  *                                 (`trigger`, `pre_tokens`); null: a frame without it
+ *   {"limit": {...}}              a `rate_limit_event` line with this as its `rate_limit_info`
+ *                                 (`status`, `resetsAt` in seconds, `errorCode`); `resetsIn`: <ms>
+ *                                 in place of `resetsAt` counts from now
  *   {"error": "..."}              ends with an error result
  *   {"exit": <code>}              exits without a result
  *                                 With `"stderr": "..."` beside either, that is what it writes to stderr first
@@ -407,6 +410,9 @@ async function runSteps(list) {
       frameTurns.push(step.onFrame);
     } else if (step.deaf !== undefined) {
       deaf = true;
+    } else if (step.limit !== undefined) {
+      const { resetsIn, ...info } = step.limit;
+      out({ type: "rate_limit_event", rate_limit_info: { ...info, ...(resetsIn !== undefined ? { resetsAt: (Date.now() + resetsIn) / 1000 } : {}) }, uuid: `limit-${id}` });
     } else if (step.error !== undefined) {
       if (step.stderr !== undefined) process.stderr.write(`${step.stderr}\n`);
       out({ type: "result", subtype: "error_during_execution", is_error: true, result: step.error, total_cost_usd: 0.001 });

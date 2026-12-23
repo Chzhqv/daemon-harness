@@ -27,6 +27,7 @@
  *   the usage. That usage is read while the reply streams and holds few of its output tokens, so each
  *   `result` (whose usage is exact, for its turn) adds the output tokens the rows are short of.
  * - A run stopped by Claude Code's usage limit is marked `limited`, so the board holds the member.
+ *   When the limit resets is read from its `rate_limit_event` lines (`limitResetsMs`).
  * - The process runs in its own process group, recorded like a shell command's. Claude Code gives
  *   each shell a group of its own, so the driver also looks below it every second and adds what it
  *   finds (pid and start time) to the record. However a run ends (its result, a stop, a crash of
@@ -133,6 +134,8 @@ export interface ClaudeRunResult {
   resumeFailed?: boolean;
   /** Stopped by a usage limit: trying again before it resets fails the same way. */
   limited?: boolean;
+  /** When that limit resets (ms), as Claude Code's `rate_limit_event` said it; absent: not known, or waiting does not end it. */
+  limitResetsMs?: number;
 }
 
 /** How Claude Code says a usage or rate limit stopped it. */
@@ -311,6 +314,10 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
     const callStarted = new Map<string, number>();
     const counted = new Set<string>(); // message ids whose usage a row already carries
     let reported = emptyUsage(); // the tokens rows have carried since the last result
+
+    // When the usage limit resets (ms), from the `rate_limit_event` lines: the last one that refused a
+    // request, else the last one. Null: that one named no time, or it asks for credits to be bought.
+    let limitResets: { refused: boolean; ms: number | null } | null = null;
 
     const flush = (): void => {
       if (pending === null) return;
@@ -575,6 +582,15 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
           resultTimer = setTimeout(() => void endTree(), o.resultGraceMs ?? RESULT_GRACE_MS);
           return;
         }
+        case "rate_limit_event": {
+          const info = isRecord(m["rate_limit_info"]) ? m["rate_limit_info"] : {};
+          const refused = info["status"] === "rejected";
+          if (limitResets?.refused === true && !refused) return;
+          const at = info["resetsAt"]; // in seconds
+          const known = typeof at === "number" && Number.isFinite(at) && at > 0 && info["errorCode"] !== "credits_required";
+          limitResets = { refused, ms: known ? Math.round(at * 1000) : null };
+          return;
+        }
         case "system": {
           if (m["subtype"] !== "compact_boundary") return;
           flush(); // the messages before the compaction come before it in the trace
@@ -620,7 +636,9 @@ export function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
         return;
       }
       if (result.isError) {
-        finish({ reason: "error", error: `claude: ${result.text.slice(0, 500) || "error"}`, ...(isUsageLimit(result.text) ? { limited: true } : {}) });
+        const resets = limitResets?.ms ?? null;
+        const limited = isUsageLimit(result.text) ? { limited: true, ...(resets !== null ? { limitResetsMs: resets } : {}) } : {};
+        finish({ reason: "error", error: `claude: ${result.text.slice(0, 500) || "error"}`, ...limited });
         return;
       }
       finish({ reason: "done" });
