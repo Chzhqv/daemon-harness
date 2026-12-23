@@ -834,9 +834,17 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     that carries the cost (and `session_cost_usd_micros`), so the next run does not count it again.
   - Usage limit: a `result` error such as "You've hit your 5-hour limit" marks the run `limited`.
     The board settles it `error` with `held_through: <the run's to>` and **without** moving the
-    cursor, and posts a `[health]` note that wakes nobody. `#firstPending` skips posts up to
-    `held_through`, so only a wake after it runs the member again (and that run gets the held posts
+    cursor, and posts a `[health]` note that wakes nobody. `#pending` skips posts up to
+    `held_through`, so a wake after it runs the member again (and that run gets the held posts
     too). The hold is read back from the last `run_settled` after a restart.
+  - The limit's reset: the driver reads Claude Code's `rate_limit_event` lines (`resetsAt`, in
+    seconds; the last with `status: "rejected"`, else the last). When it is known, the settle also
+    carries `held_until`: the reset plus a minute (`LIMIT_RESUME_MARGIN_MS`). From then on the hold
+    is over: the board's timer, or the next daemon's start, schedules, and the held posts run the
+    member once. No `held_until` is written, so only a wake ends the hold, when the reset is not
+    named or is already past (which would start run after run), when the event says
+    `credits_required`, or with `resume_after_limit = false`. A member on hold until a time has not
+    stopped (`#stopped`): a wait for it stays open, and `due` counts it, so `daemon board wait` waits.
   - **The member plugin** (`drivers/claude-plugin.ts`): before each run the board writes a Claude
     Code plugin for that member into `<stateDir>/plugins/b<id>-<handle>/` (`.claude-plugin/plugin.json`,
     `hooks/hooks.json`, `hooks/register.tsx`; 0600, rewritten only when its bytes change) and passes
@@ -1216,7 +1224,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     The hub's options `healthStallMs` and `checkMs` shorten the window and the tick for tests.
 
   A run stopped by a usage limit is held instead (see the Claude Code driver), and its `[health]`
-  post wakes nobody, so the limit does not cascade up to the owner.
+  post wakes nobody, so the limit does not cascade up to the owner. It names the time the member goes
+  on by itself, when the limit's reset is known.
 
 ## 8. Models (`config.ts`, `provider.ts`, `loop.ts`)
 
@@ -1863,3 +1872,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-09 | A tool call's time is measured on the monotonic clock (`performance.now()`), in whole ms: the agent loop's `tool_result.ms`, the Claude Code driver's (from the line that made the call; 0 for a result whose call was not seen) and the time of each inner call of a `js` script. A jump of the wall clock back during a call used to record a time below zero, which the trace's schema rejects, so the next read of a member's trace skipped that `tool_result` and the model was given the call as interrupted |
 | 2026-12-09 | A job's time so far is measured on the monotonic clock, from the start its run time is measured from, in whole ms, through one reader (`Job.ranMs()`): `job_moved.after_ms`, a running result's ms, the board's report of a job still running and the shell's lines. A jump of the wall clock back while a job ran in the foreground used to make its move to the background write a `job_moved` below zero, which the board's schema rejects, so a later read of the log skipped it, and to give a running result a time below zero. The job's start on the wall clock stays, to compare with stored times |
 | 2026-12-09 | T-G3d's bound is the reconnect window less 50 ms. The test takes its moment in the callback of the line that says the connection was lost, after the monitor took its own, and the monitor's last try passes the window by under 1 ms, so under load the test measured 1499 ms against 1500. A window on the wall clock gave up after about 100 ms, which the bound still fails. The monitor does not change |
+| 2026-12-22 | A member stopped by Claude Code's usage limit runs again by itself a minute after the limit resets: the driver reads the reset from `rate_limit_event`, `run_settled` carries `held_until`, and the board's timer or the next daemon's start ends the hold. A wait for such a member stays open. `[drivers.claude] resume_after_limit = false` turns it off |

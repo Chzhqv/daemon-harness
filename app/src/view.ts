@@ -99,7 +99,8 @@ export function traceLines(event: Raw): TraceLine[] {
       return [at({ kind: "note", text: "Passed with retire: it retires when this run ends, unless new work for it arrives first" })];
     case "run_settled": {
       if (typeof event["held_through"] === "number") {
-        return [at({ kind: "error", text: `Run ${String(run)} stopped at a usage limit; on hold until someone wakes it`, full: String(event["error"] ?? "") })];
+        const until = typeof event["held_until"] === "number" ? `until about ${clock(event["held_until"])}, or until` : "until";
+        return [at({ kind: "error", text: `Run ${String(run)} stopped at a usage limit; on hold ${until} someone wakes it`, full: String(event["error"] ?? "") })];
       }
       const reason = String(event["reason"]);
       const err = event["error"] ? `: ${String(event["error"])}` : "";
@@ -128,7 +129,7 @@ export function money(usd: number): string {
 export function clock(ms: number, now = Date.now()): string {
   const d = new Date(ms);
   const time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  return now - ms < 20 * 60 * 60 * 1000 ? time : `${d.toLocaleDateString([], { month: "short", day: "numeric" })} ${time}`;
+  return Math.abs(now - ms) < 20 * 60 * 60 * 1000 ? time : `${d.toLocaleDateString([], { month: "short", day: "numeric" })} ${time}`;
 }
 
 /** The member's model, as people say it: "claude/sonnet" → "Claude Code · sonnet". */

@@ -229,7 +229,14 @@ lead = false      # worker = false for workers
   Code no longer has the session, the run goes on in a new session that is told all of it.
 - If Claude Code stops at its usage limit, the member is put **on hold**: its unread posts are kept,
   a `[health]` post says so without waking anyone (waking its lead would hit the same limit), and it
-  runs again only when someone wakes it.
+  runs again by itself a minute after the limit resets, or sooner when someone wakes it. The post
+  names the time. When Claude Code does not say when the limit resets, or credits must be bought,
+  only a wake runs it. To always wait for a wake:
+
+  ```toml
+  [drivers.claude]
+  resume_after_limit = false      # default true; read at each stop, so no restart is needed
+  ```
 - What it may do without asking is set in `~/.daemon/config.toml`:
 
   ```toml
