@@ -207,6 +207,26 @@ function boardMethods() {
       params: z.looseObject({ board: BoardIdSchema }),
       result: z.looseObject({ ledger: BoardLedgerSchema }),
     },
+    /** The worktrees and branches of the board's members, retired ones included, that are still there. */
+    "board.branches": {
+      params: z.looseObject({ board: BoardIdSchema }),
+      result: z.looseObject({
+        branches: z.array(
+          z.looseObject({
+            handle: HandleSchema,
+            retired: z.boolean(),
+            repo: z.string(),
+            branch: z.string(),
+            target: z.string(),
+            path: z.string().nullable(),
+            ahead: CountSchema,
+            uncommitted: CountSchema,
+            bytes: CountSchema.nullable(),
+            merge: z.string().nullable(),
+          }),
+        ),
+      }),
+    },
     /** Sets the board's budget in micro-dollars, or takes it away (null). A board held at its budget goes on when it is raised. */
     "board.budget": {
       params: z.looseObject({ board: BoardIdSchema, usd_micros: z.number().int().positive().nullable() }),

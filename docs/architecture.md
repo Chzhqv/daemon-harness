@@ -1231,6 +1231,19 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   post wakes nobody, so the limit does not cascade up to the owner. It names the time the member goes
   on by itself, when the limit's reset is known.
 
+### Worktree setup and branches (`worktree.ts`, `board.ts`)
+
+- **Setup.** `[projects."<folder>"] worktree_setup` is the user's own config, never a file of the
+  repository, so a clone cannot make the daemon run something. `spawnMember` runs it between making the
+  worktree and adding the member, through the job engine but in a scope of its own
+  (`b<id>-setup-<handle>`): it is no job of the board, and the start-up sweep stops what a dead daemon
+  left of it. It has `WORKTREE_SETUP_MS` (20 s), since the call of the member that spawns is answered
+  within 35 s or not at all. A failure, or files that `git status` lists afterwards, refuses the spawn
+  and discards the worktree and its branch, in which nobody has worked. A worktree that a crash left
+  before its member was added is removed by the next spawn of that handle when it is clean and merged.
+- **Branches.** `board.branches` reads git and `du` for each member with a recorded worktree and changes
+  nothing. `ahead` counts the commits the main worktree's branch does not have.
+
 ### Budget and run cap (`board.ts`, `slots.ts`)
 
 Two things hold new runs back. Neither moves a cursor, so what was held back is delivered when it may run.
@@ -1314,7 +1327,7 @@ the tests' daemons have none, so they never show one.
 | ------- | ----------------------------------------------------------------------------------------------------------------------------- |
 | Daemon  | `initialize`, `daemon.status`, `daemon.shutdown`                                                                        |
 | Threads | `thread.create`, `thread.get`, `thread.events`, `thread.subscribe`, `thread.unsubscribe`                            |
-| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.budget` |
+| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.budget`, `board.branches` |
 | Members | `member.add`, `member.retire`, `member.tool` (member token only)                                                          |
 | Jobs    | `job.list`, `job.read`, `job.stop` (the human's job control, section 7)                                                   |
 | Traces  | `trace.events`, `trace.subscribe`                                                                                         |
@@ -1911,3 +1924,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-22 | A member stopped by Claude Code's usage limit runs again by itself a minute after the limit resets: the driver reads the reset from `rate_limit_event`, `run_settled` carries `held_until`, and the board's timer or the next daemon's start ends the hold. A wait for such a member stays open. `[drivers.claude] resume_after_limit = false` turns it off |
 | 2026-12-22 | A board can have a budget (`daemon board budget`, `[limits] board_budget_usd`): once the recorded cost of its runs reaches it, no new run starts and the human is told. `[limits] max_runs` caps the runs at once over every board; members wait for a slot in one queue |
 | 2026-12-22 | The daemon notifies the human on the desktop (`notify-send`) of a post that wakes them, a hold at a usage limit and a board that has finished; `[notify] desktop = false` turns it off |
+| 2026-12-22 | `daemon board branches` lists the worktrees and branches of a board's members with what is unmerged, the size and the merge command. `[projects."<folder>"] worktree_setup` runs a command in each new worktree, to share packages between them |

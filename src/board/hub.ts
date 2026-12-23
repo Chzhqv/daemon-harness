@@ -2,7 +2,7 @@
  * Every board of the daemon. Boards are loaded and recovered at startup, before any client connects;
  * after recovery each board schedules, so members whose runs were cut short are woken again.
  */
-import { readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { z } from "zod";
 import { ConfigError, loadConfig, modelTier, resolveModel, type ClaudeDriverConfig, type LimitsConfig, type ResolvedModel } from "../config.js";
@@ -44,6 +44,8 @@ export interface BoardHubOptions {
   checkMs?: number;
   /** Told of each notice of any board. Unset: nobody is. */
   notify?: (notice: Notice) => void;
+  /** For tests: the worktree setup of a repository, instead of `[projects]` in the config. */
+  worktreeSetup?: (repo: string) => string | undefined;
   /** For tests: the limits, read at each use, instead of `[limits]` in the config. */
   limits?: LimitsConfig;
   /** The folder the `js` tool loads QuickJS from: the daemon's copy pinned for its build. Unset: where it is installed. */
@@ -184,6 +186,7 @@ export class BoardHub {
     this.#claude = options.claude;
     this.#limitsOption = options.limits;
     this.#notify = options.notify;
+    this.#worktreeSetup = options.worktreeSetup ?? ((repo) => this.#setupFromConfig(repo));
     this.#defaultDriverOption = options.defaultDriver;
     this.#desktopOption = options.desktop;
     this.#desk = options.desktop ?? new Desktop({ screensDir: join(this.#paths.stateDir, "screens") });
@@ -213,6 +216,23 @@ export class BoardHub {
   }
 
   readonly #notify: ((notice: Notice) => void) | undefined;
+  readonly #worktreeSetup: (repo: string) => string | undefined;
+
+  /** `worktree_setup` of the `[projects]` entry whose folder is `repo`, compared as real paths. */
+  #setupFromConfig(repo: string): string | undefined {
+    const real = (dir: string): string => {
+      try {
+        return realpathSync(dir);
+      } catch {
+        return dir;
+      }
+    };
+    for (const [dir, project] of this.#fromConfig((c) => c.projects) ?? []) {
+      if (real(dir === "~" || dir.startsWith("~/") ? join(this.#paths.home, dir.slice(1)) : dir) === real(repo)) return project.worktreeSetup;
+    }
+    return undefined;
+  }
+
   readonly #limitsOption: LimitsConfig | undefined;
   /** The limits last read from the config: they stay while it cannot be read, so a typo there lifts no limit. */
   #lastLimits: LimitsConfig = {};
@@ -312,6 +332,7 @@ export class BoardHub {
       agentWakeDelayMaxMs: this.agentWakeDelay.maxMs,
       idleRetireMs: this.idleRetireMs,
       healthStallMs: this.healthStallMs,
+      worktreeSetup: this.#worktreeSetup,
       slots: this.slots,
       ...(this.#notify !== undefined ? { notify: this.#notify } : {}),
       defaultBudget: () => this.#limits().boardBudgetMicros,

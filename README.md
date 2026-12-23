@@ -286,6 +286,20 @@ When the board's directory is a git repository, a worker can get its own checkou
 - On retire, the worktree and branch are removed if the work is committed and merged. If not, they
   are kept and a `[worktree]` post says where; the next retire or daemon start tries again.
 - `--repo <dir>` (tool: `repo`) picks a repository inside the board's directory.
+- `daemon board branches <board>` lists each worktree and branch that is left: what is not merged or
+  not committed, its size on disk, and the command that merges it.
+- A new worktree holds only what git tracks, so each one would install its own packages. A project can
+  name a command that is run in each new worktree, before its worker starts, for example to share them:
+
+  ```toml
+  [projects."~/proj"]                       # the repository's folder
+  worktree_setup = 'ln -s "$DAEMON_REPO/node_modules" node_modules'
+  ```
+
+  `DAEMON_REPO` is the repository it was made from. The command has 20 s, so link or copy, do not
+  install. When it fails, or leaves files that git does not ignore, the worker is not added and the
+  reason is given. (`node_modules/` in `.gitignore` does not match a link; `node_modules` does.)
+  Workers that share a folder also share what one of them changes in it.
 
 ### Budgets and a cap on runs at once
 

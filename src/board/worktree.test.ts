@@ -4,7 +4,7 @@
  */
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -24,6 +24,8 @@ let fake: FakeModel;
 let store: BoardStore;
 let hub: BoardHub;
 let logs: string[];
+/** The project's `worktree_setup`. */
+let setup: string | undefined;
 
 const git = (cwd: string, ...args: string[]): string =>
   execFileSync("git", ["-C", cwd, ...args], {
@@ -56,11 +58,13 @@ beforeEach(async () => {
   fake = await startFakeModel();
   store = BoardStore.open(join(paths.stateDir, "daemon.db"));
   logs = [];
+  setup = undefined;
   hub = new BoardHub({
     ...NO_WAKE_DELAY,
     store,
     paths,
     logMessage: (m) => logs.push(m),
+    worktreeSetup: (r) => (r === repo ? setup : undefined),
     resolveModel: (): ResolvedModel => ({ id: "fake/fake-model", provider: { id: "fake", url: fake.url }, upstream: "fake-model" }),
   });
 });
@@ -200,5 +204,97 @@ describe("worktree workers on a board", () => {
     expect(git(repo, "branch", "--list", "daemon/*")).toBe("");
     await strict.interruptAll();
     strict.closeAll();
+  });
+});
+
+describe("what is left of a board's worktrees", () => {
+  it("says of each branch what is unmerged, uncommitted and how large it is, and the merge command works", async () => {
+    const b = hub.create({ cwd: repo, lead: false });
+    const add = (handle: string) => b.spawnMember({ handle, permission: "worker", workspace: "worktree" });
+    b.addMember({ handle: "shared", permission: "worker" });
+    const [w1, w2] = [await add("w1"), await add("w2")];
+    await writeFile(join(w1.cwd, "a.txt"), "two\n");
+    git(w1.cwd, "commit", "-qam", "work");
+    await writeFile(join(w1.cwd, "new.txt"), "x\n");
+    const before = await b.branches();
+    expect(before.map((s) => s.handle)).toEqual(["w1", "w2"]);
+    expect(before[0]).toMatchObject({ retired: false, branch: "daemon/b1/w1", target: "main", path: w1.cwd, ahead: 1, uncommitted: 1, merge: `git -C ${repo} merge daemon/b1/w1` });
+    expect(before[0]!.bytes).toBeGreaterThan(0);
+    expect(before[1]).toMatchObject({ ahead: 0, uncommitted: 0, path: w2.cwd, merge: null });
+
+    execFileSync("sh", ["-c", before[0]!.merge!], { stdio: "pipe" });
+    expect(await readFile(join(repo, "a.txt"), "utf8")).toBe("two\n");
+    await rm(join(w1.cwd, "new.txt"));
+    await b.retire("w1", "human");
+    // Merged, clean and retired: nothing is left of it to list.
+    expect((await b.branches()).map((s) => s.handle)).toEqual(["w2"]);
+  });
+
+  it("lists a branch whose folder was deleted by hand", async () => {
+    const b = hub.create({ cwd: repo, lead: false });
+    const w = await b.spawnMember({ handle: "w1", permission: "worker", workspace: "worktree" });
+    await writeFile(join(w.cwd, "a.txt"), "two\n");
+    git(w.cwd, "commit", "-qam", "work");
+    await rm(w.cwd, { recursive: true });
+    expect(await b.branches()).toMatchObject([{ handle: "w1", path: null, bytes: null, uncommitted: 0, ahead: 1 }]);
+  });
+});
+
+describe("a project's worktree setup", () => {
+  const add = (handle = "w1") => hub.get(1).spawnMember({ handle, permission: "worker", workspace: "worktree" });
+  beforeEach(async () => {
+    hub.create({ cwd: repo, lead: false });
+    await writeFile(join(repo, ".gitignore"), "/deps\n");
+    git(repo, "add", ".");
+    git(repo, "commit", "-q", "-m", "ignore");
+    await mkdir(join(repo, "deps"));
+    await writeFile(join(repo, "deps", "big"), "shared\n");
+  });
+
+  it("runs in the new worktree before the member is added, with the repository in DAEMON_REPO; removing the worktree leaves what it linked", async () => {
+    setup = 'ln -s "$DAEMON_REPO/deps" deps';
+    const w = await add();
+    expect(await readFile(join(w.cwd, "deps", "big"), "utf8")).toBe("shared\n");
+    expect(git(w.cwd, "status", "--porcelain")).toBe("");
+    await hub.get(1).retire("w1", "human");
+    expect(existsSync(w.cwd)).toBe(false);
+    expect(await readFile(join(repo, "deps", "big"), "utf8")).toBe("shared\n");
+    // Its log is not kept, and it is no job of the board.
+    expect(existsSync(join(paths.jobsDir, "b1-setup-w1"))).toBe(false);
+    expect(hub.get(1).fold.lastJob).toBe(0);
+  });
+
+  it.each([
+    ["fails", "echo no network >&2; echo half > deps; exit 3", /failed \(exit 3\).*no network/],
+    ["leaves files that git does not ignore", "echo x > stray", /does not ignore.*stray/],
+  ])("refuses the spawn when the command %s, and leaves no worktree, branch or member", async (_what, command, message) => {
+    setup = command;
+    await expect(add()).rejects.toThrow(message);
+    expect(hub.get(1).members()).toEqual([]);
+    expect(git(repo, "branch", "--list", "daemon/*")).toBe("");
+    expect(existsSync(join(paths.stateDir, "worktrees", "b1", "w1"))).toBe(false);
+    setup = undefined;
+    expect((await add()).handle).toBe("w1");
+  });
+
+  it("takes over a worktree that a crash left before its member was added, but not one that holds work", async () => {
+    const left = await createWorktree({ from: repo, stateDir: paths.stateDir, board: 1, handle: "w1" });
+    expect((await add("w1")).cwd).toBe(left.path);
+    const work = await createWorktree({ from: repo, stateDir: paths.stateDir, board: 1, handle: "w2" });
+    await writeFile(join(work.path, "a.txt"), "mine\n");
+    await expect(add("w2")).rejects.toThrow(/already exists/);
+    expect(await readFile(join(work.path, "a.txt"), "utf8")).toBe("mine\n");
+  });
+
+  it("is found in the config by the repository's folder, ~/ and links included", async () => {
+    const plain = new BoardHub({ ...NO_WAKE_DELAY, store, paths, logMessage: () => {}, defaultDriver: "claude" });
+    await mkdir(join(paths.home, ".daemon"), { recursive: true });
+    await rename(repo, join(paths.home, "app"));
+    await symlink(join(paths.home, "app"), repo);
+    await writeFile(paths.configFile, '[projects."~/app"]\nworktree_setup = "touch deps"\n');
+    const b = plain.create({ cwd: repo, lead: false });
+    const w = await b.spawnMember({ handle: "w1", permission: "worker", workspace: "worktree" });
+    expect(existsSync(join(w.cwd, "deps"))).toBe(true);
+    plain.closeAll();
   });
 });

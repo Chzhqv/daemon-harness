@@ -286,6 +286,32 @@ export async function boardCost(paths: StatePaths, opts: { board: BoardId; json:
   });
 }
 
+const size = (bytes: number | null): string => (bytes === null ? "-" : bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.ceil(bytes / 1e6)} MB`);
+
+/** `daemon board branches`: each worktree and branch of the board's members that is still there, and how to merge it. */
+export async function boardBranches(paths: StatePaths, opts: { board: BoardId; json: boolean }, output: Output): Promise<number> {
+  return withDaemon(paths, output, 2, async ({ client }) => {
+    const { branches } = await client.call("board.branches", { board: opts.board });
+    if (opts.json) {
+      output.out(JSON.stringify(branches));
+      return 0;
+    }
+    if (branches.length === 0) output.out(`${formatBoardId(opts.board)}: no member's worktree or branch is left`);
+    for (const b of branches) {
+      const work = [
+        b.ahead > 0 ? `${b.ahead} commit(s) not in ${b.target}` : `nothing to merge into ${b.target}`,
+        ...(b.uncommitted > 0 ? [`${b.uncommitted} file(s) not committed`] : []),
+        ...(b.path === null ? ["worktree gone"] : [size(b.bytes)]),
+      ];
+      output.out(`@${b.handle}${b.retired ? " (retired)" : ""}  ${b.branch}  ${work.join(", ")}`);
+      if (b.path !== null) output.out(`    ${b.path}`);
+      if (b.merge !== null) output.out(`    ${b.merge}`);
+      if (b.retired && b.ahead === 0 && b.uncommitted === 0) output.out("    merged and clean: the next retire or daemon start removes it");
+    }
+    return 0;
+  });
+}
+
 /** `daemon board budget`: shows a board's budget, sets it (`usdMicros`) or removes it (null). */
 export async function boardBudget(paths: StatePaths, opts: { board: BoardId; usdMicros?: number | null }, output: Output): Promise<number> {
   return withDaemon(paths, output, 2, async ({ client }) => {

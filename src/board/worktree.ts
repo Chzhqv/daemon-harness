@@ -58,14 +58,32 @@ export async function createWorktree(o: { from: string; stateDir: string; board:
   const head = await git(repo, ["rev-parse", "HEAD"]);
   if (!head.ok) throw new WorktreeError(`${repo} has no commit yet; a worktree needs one to branch from`);
   const path = join(o.stateDir, "worktrees", `b${o.board}`, o.handle);
+  const branch = branchFor(o.board, o.handle);
+  // Left by a spawn that a crash cut before its member was added: it goes when it holds no work.
+  if (existsSync(path)) await cleanupWorktree({ repo, branch, path, base: head.out });
   if (existsSync(path)) throw new WorktreeError(`${path} already exists`);
   await mkdir(join(o.stateDir, "worktrees", `b${o.board}`), { recursive: true, mode: 0o700 });
-  const branch = branchFor(o.board, o.handle);
   const add = await git(repo, ["worktree", "add", "-b", branch, path, head.out]);
   if (!add.ok) throw new WorktreeError(`git worktree add failed: ${add.err}`);
   const inside = relative(repo, resolve(o.from));
   const cwd = inside === "" || inside.startsWith("..") || isAbsolute(inside) ? path : join(path, inside);
   return { repo, branch, path, base: head.out, cwd };
+}
+
+/**
+ * Removes a worktree whose member never came to be, with whatever a setup command put in it, and its
+ * branch. Only for one made in the same call: nobody has worked in it.
+ */
+export async function discardWorktree(w: WorktreeInfo): Promise<void> {
+  await git(w.repo, ["worktree", "remove", "--force", w.path]);
+  await git(w.repo, ["branch", "-D", w.branch]);
+  await rmdir(dirname(w.path)).catch(() => {});
+}
+
+/** The files in the worktree that git would list as changed or new. */
+export async function untidy(w: WorktreeInfo): Promise<string[]> {
+  const status = await git(w.path, ["status", "--porcelain"]);
+  return status.out === "" ? [] : status.out.split("\n").map((l) => l.trim().replace(/^\S+\s+/, ""));
 }
 
 export type CleanupResult =
@@ -99,6 +117,60 @@ export async function cleanupWorktree(w: WorktreeInfo): Promise<CleanupResult> {
   }
   await rmdir(dirname(w.path)).catch(() => {}); // the board's folder, once its last worktree is gone
   return { removed: true };
+}
+
+/** One member's worktree or branch that is still there, as `daemon board branches` lists it. */
+export interface BranchState {
+  repo: string;
+  branch: string;
+  /** What `branch` would be merged into: the branch the main worktree has checked out ("HEAD" when detached). */
+  target: string;
+  /** The worktree's folder; null when it is gone and only the branch is left. */
+  path: string | null;
+  /** Commits on `branch` that `target` does not have. 0: merged, or nothing was committed. */
+  ahead: number;
+  /** Files changed or new in the worktree and not committed. */
+  uncommitted: number;
+  /** What the worktree takes on disk, in bytes; null when it is gone or could not be measured. */
+  bytes: number | null;
+  /** Merges the branch, as a shell command; null when there is nothing to merge. */
+  merge: string | null;
+}
+
+const shellWord = (s: string): string => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replaceAll("'", "'\\''")}'`);
+
+/** What is left of `w`; null when both its folder and its branch are gone. Changes nothing. */
+export async function branchState(w: WorktreeInfo): Promise<BranchState | null> {
+  const path = existsSync(w.path) ? w.path : null;
+  const [exists, main, count, status, bytes] = await Promise.all([
+    git(w.repo, ["rev-parse", "--verify", "--quiet", `refs/heads/${w.branch}`]),
+    git(w.repo, ["rev-parse", "--abbrev-ref", "HEAD"]),
+    git(w.repo, ["rev-list", "--count", `HEAD..refs/heads/${w.branch}`]),
+    path === null ? null : git(path, ["status", "--porcelain"]),
+    path === null ? null : diskBytes(path),
+  ]);
+  if (path === null && !exists.ok) return null;
+  const ahead = count.ok ? Number(count.out) : 0;
+  return {
+    repo: w.repo,
+    branch: w.branch,
+    target: main.ok ? main.out : "HEAD",
+    path,
+    ahead,
+    uncommitted: status === null || status.out === "" ? 0 : status.out.split("\n").length,
+    bytes,
+    merge: ahead > 0 ? `git -C ${shellWord(w.repo)} merge ${shellWord(w.branch)}` : null,
+  };
+}
+
+/** The size of a folder on disk, by `du`; null when it does not say within the time limit. */
+function diskBytes(dir: string): Promise<number | null> {
+  return new Promise((done) => {
+    execFile("du", ["-sk", "--", dir], { timeout: GIT_TIMEOUT_MS }, (_err, stdout) => {
+      const kb = /^(\d+)\s/.exec(String(stdout));
+      done(kb === null ? null : Number(kb[1]) * 1024);
+    });
+  });
 }
 
 /** The worktree recorded in a member's options, if any. */

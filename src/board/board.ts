@@ -73,10 +73,10 @@ import type { RunSlots } from "./slots.js";
 import { BOARD_KINDS, boardSections, boardToolSchemas, CLAUDE_SHELL_TOOLS, DOSSIER_KIND, fitWakePosts, JOB_END_KIND, memberIdentity, memberPrompt, memberTools, renderJobEnd, WAKE_BUDGET, WAKE_POSTS_FLOOR, wakeTier, type SpawnOffer, type WakeTier } from "./member.js";
 import { claudeBriefing, ENV_MEMBER_SOCKET, ENV_MEMBER_TOKEN, ENV_STRICT_TOOLS, memberBaseEnv, writeMemberPlugin } from "./drivers/claude-plugin.js";
 import { boardSql, type SqlOutcome } from "./sql.js";
-import { cleanupWorktree, createWorktree, worktreeOf, WorktreeError, type WorktreeInfo } from "./worktree.js";
+import { branchState, cleanupWorktree, createWorktree, discardWorktree, untidy, worktreeOf, WorktreeError, type BranchState, type WorktreeInfo } from "./worktree.js";
 import type { BoardStore } from "./store.js";
 import type { SweptJob } from "../daemon/orphans.js";
-import type { Job, JobBook, Jobs, JobScope } from "../jobs/jobs.js";
+import { looseBook, type Job, type JobBook, type Jobs, type JobScope } from "../jobs/jobs.js";
 import { lastLines } from "../jobs/log.js";
 import { ToolError } from "../agent/tools/common.js";
 import { bashTool, type ShellContext } from "../agent/tools/shell.js";
@@ -118,6 +118,8 @@ export interface BoardDeps {
   idleRetireMs?: number;
   /** For tests: how long a member in a run is silent before its owner is told. Default HEALTH_STALL_MS. */
   healthStallMs?: number;
+  /** The setup command of the project whose repository is `repo` (`[projects]`); undefined: none. */
+  worktreeSetup?: (repo: string) => string | undefined;
   /** Told of each `Notice` as it happens, never again after a restart. Must not throw. */
   notify?: (notice: Notice) => void;
   /** The cap on runs at once, shared by every board; unset: none. */
@@ -204,6 +206,12 @@ function guardStreak(fold: BoardFold, thread: number): number {
 export const AGENT_WAKE_DELAY_MS = 2_000;
 /** And never longer than this after the first of them, however many keep coming. */
 export const AGENT_WAKE_DELAY_MAX_MS = 8_000;
+/**
+ * How long a project's worktree setup may take: the member that spawns waits for it, and its call is
+ * answered within 35 s or not at all (`MEMBER_FETCH_LIMIT_MS`).
+ */
+export const WORKTREE_SETUP_MS = 20_000;
+
 /** A time as a post says it: local, "2026-12-11 02:11". */
 function localTime(ms: number): string {
   const d = new Date(ms);
@@ -860,16 +868,61 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
         throw err;
       }
       const { cwd, ...info } = wt;
+      const setup = this.#deps.worktreeSetup?.(info.repo);
+      if (setup !== undefined) {
+        const failed = await this.#setUpWorktree(handle, info, setup);
+        if (failed !== null) {
+          await discardWorktree(info);
+          throw new BoardError("EINVALID", failed);
+        }
+      }
       try {
         this.#spawning.delete(handle);
         return this.addMember({ ...rest, handle, cwd, worktree: info });
       } catch (err) {
-        await cleanupWorktree(info); // nothing was done in it yet
+        await discardWorktree(info); // nothing was done in it yet
         throw err;
       }
     } finally {
       this.#spawning.delete(handle);
     }
+  }
+
+  /**
+   * Runs the project's setup command in a new worktree, before its member is added; null when it
+   * went well, else why not. It is a job of its own scope, not of the board, so that a daemon that
+   * dies while it runs stops what is left of it at its next start. A command that leaves files git
+   * would list is refused: the member would commit them, and the worktree would never be removed.
+   */
+  async #setUpWorktree(handle: Handle, w: WorktreeInfo, command: string): Promise<string | null> {
+    const scope = `${formatBoardId(this.id)}-setup-${handle}`;
+    const what = `the project's worktree_setup command (${command})`;
+    try {
+      const { job } = this.#deps.jobs.start({
+        scope,
+        book: looseBook(),
+        owner: SYSTEM,
+        command,
+        cwd: w.path,
+        env: { DAEMON_REPO: w.repo },
+        baseEnv: memberBaseEnv(),
+        timeoutMs: WORKTREE_SETUP_MS,
+        fresh: true,
+        foreground: true,
+      });
+      const end = await job.ended();
+      if (end.ended === "timed_out") return `${what} did not end within ${WORKTREE_SETUP_MS / 1000} s, so it was stopped and no worktree was kept`;
+      if (end.ended !== "exited" || end.exitCode !== 0) {
+        return `${what} failed (${end.ended === "exited" ? `exit ${String(end.exitCode)}` : end.ended}), so no worktree was kept: ${job.excerpt(2_000).text.trim()}`;
+      }
+    } catch (err) {
+      return `${what} could not be run: ${describe(err)}`;
+    } finally {
+      this.#deps.jobs.removeLogs(scope);
+    }
+    const left = await untidy(w);
+    if (left.length === 0) return null;
+    return `${what} left files that git does not ignore, so no worktree was kept: ${left.slice(0, 5).join(", ")}. Ignore them in the repository's .gitignore (a pattern that ends in "/" does not match a link)`;
   }
 
   /**
@@ -1036,6 +1089,16 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
       if (!r.removed) kept.push({ handle: m.handle, worktree: w, reason: r.reason });
     }
     return kept;
+  }
+
+  /** What is left of each member's worktree and branch, in the order the members joined. */
+  async branches(): Promise<(BranchState & { handle: Handle; retired: boolean })[]> {
+    const all = [...this.fold.members.values()].map(async (m) => {
+      const w = worktreeOf(m.options);
+      const state = w === null ? null : await branchState(w);
+      return state === null ? [] : [{ handle: m.handle, retired: m.retired !== null, ...state }];
+    });
+    return (await Promise.all(all)).flat();
   }
 
   /**
