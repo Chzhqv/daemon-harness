@@ -562,7 +562,8 @@ export class BoardRuntime {
   #lookDone(): void {
     if (!this.#busy || this.#working.size > 0 || this.fold.jobs.size > 0 || this.#due() > 0) return;
     this.#busy = false;
-    if (!this.#told) this.#notify("done", SYSTEM, this.fold.posts.at(-1)?.body ?? "");
+    // With the last thing an agent posted: not the human's own words, nor the system's.
+    if (!this.#told) this.#notify("done", SYSTEM, this.fold.posts.findLast((p) => p.author !== SYSTEM && !this.fold.isHumanLike(p.author))?.body ?? "");
   }
 
   /** What `handle` runs commands with: the engine, this board as the scope, the board's log as the book. */

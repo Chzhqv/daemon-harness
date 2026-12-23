@@ -100,7 +100,8 @@ it("waits for a job in the background before it says a board has finished", asyn
   expect(notices).toEqual([]);
   await until(() => notices.length === 1, "the notice after the job");
   expect(b.fold.jobs.size).toBe(0);
-  expect(kinds()).toEqual(["done system"]);
+  // No agent posted, and what the human wrote is not told back to them.
+  expect(notices).toMatchObject([{ kind: "done", from: "system", text: "" }]);
 });
 
 it("says nothing of a board that is archived, stopped or only loaded again", async () => {

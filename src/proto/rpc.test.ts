@@ -25,6 +25,8 @@ const specMethods = [
   "board.list",
   "board.archive",
   "board.cost",
+  "board.budget",
+  "board.branches",
   "board.restore",
   "board.get",
   "board.post",
