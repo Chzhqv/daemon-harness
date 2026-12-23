@@ -4,7 +4,7 @@ import { defineConfig } from "vitest/config";
 export default defineConfig({
   test: {
     include: ["test/real/**/*.test.ts"],
-    globalSetup: ["test/setup/node-version.ts", "test/setup/real-enabled.ts", "test/setup/stray-check.ts"],
+    globalSetup: ["test/setup/no-notifications.ts", "test/setup/node-version.ts", "test/setup/real-enabled.ts", "test/setup/stray-check.ts"],
     setupFiles: ["test/setup/leak-guard.ts"],
     fileParallelism: false,
     testTimeout: 240_000,

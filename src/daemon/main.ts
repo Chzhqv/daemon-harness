@@ -17,6 +17,7 @@ import { openHttpDoor, type HttpDoor } from "./http.js";
 import { openMemberApi, type MemberApi } from "./member-api.js";
 import { MemberTokens, OWNER_TOKEN_FILE, ownerToken } from "./tokens.js";
 import { DaemonHandler, type DaemonControl } from "./handler.js";
+import { desktopNotifier } from "./notify.js";
 import { attachSession } from "./session.js";
 import { acquireDaemonLock, type DaemonLock } from "./lock.js";
 import { sweepOrphans, type SweptJob } from "./orphans.js";
@@ -427,7 +428,17 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
       }
       // Boards: a store that cannot open is a startup error, so it never runs half-loaded.
       boardStore = BoardStore.open(paths.db);
-      hub = new BoardHub({ store: boardStore, paths, logMessage: log, jobs: engine, ...(quickjs !== undefined ? { quickjs } : {}) });
+      const notifyHuman = desktopNotifier({
+        enabled: () => {
+          try {
+            return loadConfig(paths).notifyDesktop ?? true;
+          } catch {
+            return true; // a config that cannot be read turns nothing off
+          }
+        },
+        log,
+      });
+      hub = new BoardHub({ store: boardStore, paths, logMessage: log, jobs: engine, notify: notifyHuman, ...(quickjs !== undefined ? { quickjs } : {}) });
       const loaded = hub.loadAll(swept);
       log(`loaded ${loaded.boards} board(s), closed ${loaded.interrupted} interrupted run(s), recorded the end of ${loaded.jobs} job(s)`);
     }

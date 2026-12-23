@@ -43,6 +43,7 @@ Rules everything else follows:
 |             | `http.ts`, `tokens.ts`                                           | The network door (`POST /rpc`, `/ws`) and its owner and member tokens                               |
 |             | `member-api.ts`, `session.ts`, `session-plugin.ts`               | The member API (a member's own process; the human's own Claude Code session, with the owner token); a session's attach; the session plugin's files |
 |             | `lock.ts`, `orphans.ts`, `recovery.ts`                       | Single-instance lock; the start-up sweep that stops what a dead daemon's jobs and runs left, and reports each job; thread recovery |
+|             | `notify.ts` | Desktop notifications for the human (`notify-send`) |
 |             | `registry.ts`, `thread.ts`, `subscription.ts`, `derive.ts` | Milestone-1 threads (one agent, one prompt, JSONL log)                                              |
 | `board/`  | `store.ts`                                                       | **BoardStore**: the SQLite database. Every write goes through here                            |
 |             | `fold.ts`                                                        | **BoardFold**: pure replay of board events into "who is where" and the dossier, plus `deliverable()` |
@@ -1251,6 +1252,17 @@ Two things hold new runs back. Neither moves a cursor, so what was held back is 
 
 The hub keeps the last limits it read: a config that cannot be parsed lifts none.
 
+### Notices (`board.ts`, `daemon/notify.ts`)
+
+A board reports three things worth calling the human for (`Notice`): a post by anyone else that wakes
+`human`, a member put on hold, and that it has finished. It has finished when runs had started and now
+nobody is in a run, `due` is 0 and no job runs; it is not said when a post or a hold since the last run
+started has told the human already. Notices are made as events are appended, never from a replay, so a
+restart repeats none, and one that a crash cut is lost: the post itself is on the board. The daemon
+hands them to `notify-send`, which it neither waits for nor tries again. With no
+`DBUS_SESSION_BUS_ADDRESS` in its environment, or with `[notify] desktop = false`, it sends nothing;
+the tests' daemons have none, so they never show one.
+
 ## 8. Models (`config.ts`, `provider.ts`, `loop.ts`)
 
 - **Ids:** model ids are `<provider>/<model>`, for example
@@ -1898,3 +1910,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-09 | T-G3d's bound is the reconnect window less 50 ms. The test takes its moment in the callback of the line that says the connection was lost, after the monitor took its own, and the monitor's last try passes the window by under 1 ms, so under load the test measured 1499 ms against 1500. A window on the wall clock gave up after about 100 ms, which the bound still fails. The monitor does not change |
 | 2026-12-22 | A member stopped by Claude Code's usage limit runs again by itself a minute after the limit resets: the driver reads the reset from `rate_limit_event`, `run_settled` carries `held_until`, and the board's timer or the next daemon's start ends the hold. A wait for such a member stays open. `[drivers.claude] resume_after_limit = false` turns it off |
 | 2026-12-22 | A board can have a budget (`daemon board budget`, `[limits] board_budget_usd`): once the recorded cost of its runs reaches it, no new run starts and the human is told. `[limits] max_runs` caps the runs at once over every board; members wait for a slot in one queue |
+| 2026-12-22 | The daemon notifies the human on the desktop (`notify-send`) of a post that wakes them, a hold at a usage limit and a board that has finished; `[notify] desktop = false` turns it off |

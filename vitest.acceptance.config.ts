@@ -8,6 +8,6 @@ export default defineConfig({
     maxWorkers: 1,
     testTimeout: 120000,
     hookTimeout: 60000,
-    globalSetup: ["test/setup/node-version.ts", "test/setup/stray-check.ts"],
+    globalSetup: ["test/setup/no-notifications.ts", "test/setup/node-version.ts", "test/setup/stray-check.ts"],
   },
 });

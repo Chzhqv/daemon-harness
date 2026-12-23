@@ -20,7 +20,7 @@ import { processStartTime } from "../../agent/tools/shell.js";
 import { sweepOrphans } from "../../daemon/orphans.js";
 import { statePaths, type StatePaths } from "../../paths.js";
 import { TraceEventSchema, type BoardLedger } from "../../proto/board.js";
-import type { BoardRuntime } from "../board.js";
+import type { Notice, BoardRuntime } from "../board.js";
 import { BoardHub } from "../hub.js";
 import { BoardStore } from "../store.js";
 import { claudeArgs, runClaude } from "./claude.js";
@@ -37,6 +37,7 @@ let paths: StatePaths;
 let fake: FakeModel;
 let store: BoardStore;
 let hub: BoardHub;
+let notices: Notice[];
 let door: HttpDoor;
 let api: MemberApi;
 let work: string;
@@ -112,10 +113,12 @@ beforeEach(async () => {
   desktop = new Desktop({ screensDir: join(paths.stateDir, "screens"), runner: fakeScreen });
   desktop.configure({ enabled: true, display: ":9" });
   store = BoardStore.open(join(paths.stateDir, "daemon.db"));
+  notices = [];
   hub = new BoardHub({
     ...NO_WAKE_DELAY,
     store,
     paths,
+    notify: (n) => notices.push(n),
     logMessage: () => {},
     resolveModel: (): ResolvedModel => {
       if (!providers) throw new Error("no model given, and the daemon's config names no usable default_model");
@@ -709,6 +712,14 @@ describe("a Claude Code member", () => {
     again.schedule();
     await new Promise((r) => setTimeout(r, 200));
     expect(settles(again, "w1")).toHaveLength(1);
+  });
+
+  it("calls for the human when a member is put on hold, and says when it goes on", async () => {
+    b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
+    await script({ w1: [[{ limit: { status: "rejected", resetsIn: 3_600_000 } }, { error: "You've hit your 5-hour limit" }]] });
+    b.post({ author: "human", thread: "general", body: "go", wake: ["w1"] });
+    await until(() => notices.length === 1, "the notice");
+    expect(notices[0]).toMatchObject({ board: b.id, kind: "hold", from: "w1", text: expect.stringMatching(/5-hour limit .*by itself at about/) });
   });
 
   describe("a hold whose limit names its reset", () => {

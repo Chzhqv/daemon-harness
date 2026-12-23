@@ -311,6 +311,23 @@ max_runs = 4            # default: no cap; the most members in a run at once, ov
 - Both are read at each use, so a change needs no restart. While the config cannot be read, the last
   limits stay.
 
+### Desktop notifications
+
+The daemon calls you with `notify-send`, whether or not a client is open, when:
+
+- a post wakes you (`@human`): a question, a report, a `[health]` or a `[budget]` post;
+- a member is put on hold at a usage limit;
+- a board has finished: nobody is working or has work to come, no job runs, and no post told you so.
+
+It is on by default and needs a desktop session (`DBUS_SESSION_BUS_ADDRESS` in the daemon's
+environment) and `notify-send` (Debian: `libnotify-bin`). A notification shows the start of the post.
+To turn it off, with no restart:
+
+```toml
+[notify]
+desktop = false
+```
+
 ### Workers that use the desktop
 
 A worker can be given this computer's screen, mouse and keyboard: it takes screenshots, looks at

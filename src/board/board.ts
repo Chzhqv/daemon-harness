@@ -118,6 +118,8 @@ export interface BoardDeps {
   idleRetireMs?: number;
   /** For tests: how long a member in a run is silent before its owner is told. Default HEALTH_STALL_MS. */
   healthStallMs?: number;
+  /** Told of each `Notice` as it happens, never again after a restart. Must not throw. */
+  notify?: (notice: Notice) => void;
   /** The cap on runs at once, shared by every board; unset: none. */
   slots?: RunSlots;
   /** The budget of a board that was given none of its own, in micro-dollars; undefined: none. */
@@ -137,6 +139,19 @@ export interface RestartCut {
   handle: Handle;
   run: number | null;
   jobs: number[];
+}
+
+/**
+ * Something the human may want to be called for: a post that wakes them, a member put on hold at a
+ * usage limit, or a board that has gone quiet without such a post in its last runs.
+ */
+export interface Notice {
+  board: BoardId;
+  title: string | null;
+  kind: "post" | "hold" | "done";
+  /** Who posted, or who is on hold; for `done`, the system. */
+  from: Handle;
+  text: string;
 }
 
 export type Driver = "daemon" | "claude";
@@ -409,6 +424,9 @@ export class BoardRuntime {
   readonly #working = new Map<Handle, Working>();
   /** The recorded cost of all the board's runs, in micro-dollars: read from the traces the first time a budget asks, then kept up. */
   #spent: number | null = null;
+  /** For the `done` notice: a run has started since the board was last quiet, and the human was told something since the last start. */
+  #busy = false;
+  #told = false;
   readonly #offAppend: () => void;
   readonly #offTrace: () => void;
   /** Set while members' folders are removed (a board's archive, the start-up tidy): no run starts until it is done. */
@@ -466,6 +484,8 @@ export class BoardRuntime {
       this.#apply(env);
       // Before the listeners: a script asleep in a run then finds what it was told waiting.
       this.#push(env);
+      const e = env.event;
+      if (e.type === "posted" && e.author !== HUMAN && e.wake.includes(HUMAN)) this.#notify("post", e.author, e.body);
       for (const listener of [...this.#listeners]) listener();
       for (const watcher of [...this.#watchers]) watcher();
     });
@@ -485,8 +505,8 @@ export class BoardRuntime {
         const event = written.type === "job_ended" ? this.#routeJobEnd(written) : written;
         this.#store.appendBoard(this.id, [event]);
         // An end that is owed to someone is a message to them: it starts their run when they are in
-        // none. No other job event wakes anybody.
-        if (event.type === "job_ended" && event.owed.length > 0) this.schedule();
+        // none. No other job event wakes anybody. The last job's end may leave the board quiet.
+        if (event.type === "job_ended") this.schedule();
       },
     };
   }
@@ -520,6 +540,21 @@ export class BoardRuntime {
     const m = this.fold.members.get(handle);
     const jobEnds = m === undefined || events.length === 0 ? [] : this.#jobEnds(m, since, events.at(-1)!.seq).map((j) => ({ ...j, seq: this.fold.endedJobs.get(j.job)?.seq ?? 0 }));
     return { events, more, head, wakes, jobEnds };
+  }
+
+  #notify(kind: Notice["kind"], from: Handle, text: string): void {
+    this.#told = true;
+    this.#deps.notify?.({ board: this.id, title: this.fold.title, kind, from, text });
+  }
+
+  /**
+   * Tells the human that the board has finished: runs had started, and now nobody is in a run or has
+   * one to come and no job runs. Not when a post or a hold since the last run started told them already.
+   */
+  #lookDone(): void {
+    if (!this.#busy || this.#working.size > 0 || this.fold.jobs.size > 0 || this.#due() > 0) return;
+    this.#busy = false;
+    if (!this.#told) this.#notify("done", SYSTEM, this.fold.posts.at(-1)?.body ?? "");
   }
 
   /** What `handle` runs commands with: the engine, this board as the scope, the board's log as the book. */
@@ -1882,6 +1917,7 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
         this.#deps.slots?.keep(this.id, []);
         if (this.#heldBack().length > 0) this.#tellBudget(budget);
         this.#checkWaits();
+        this.#lookDone();
         return;
       }
       /** Members ready to run that found no slot free. */
@@ -1920,6 +1956,7 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
       }
       this.#deps.slots?.keep(this.id, queued);
       this.#checkWaits();
+      this.#lookDone();
     });
   }
 
@@ -2119,6 +2156,8 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
     const controller = new AbortController();
     const working: Working = { run, since: Date.now(), first, turns: 0, actions: 0, controller, settled: Promise.resolve(), to, sent: to };
     this.#working.set(handle, working);
+    this.#busy = true;
+    this.#told = false;
     try {
       this.#store.appendTrace(this.id, handle, {
         type: "run_started",
@@ -2756,6 +2795,7 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
         body: `[health] @${m.handle} run ${run} stopped at a usage limit: ${error}\n@${m.handle} is on hold and keeps its unread posts. ${next}`,
         wake: [],
       });
+      this.#notify("hold", m.handle, `${error} ${next}`);
     } catch (err) {
       this.#deps.logMessage(`${formatBoardId(this.id)}: hold notice for @${m.handle} failed: ${describe(err)}`);
     }

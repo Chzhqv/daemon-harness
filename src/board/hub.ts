@@ -8,7 +8,7 @@ import { z } from "zod";
 import { ConfigError, loadConfig, modelTier, resolveModel, type ClaudeDriverConfig, type LimitsConfig, type ResolvedModel } from "../config.js";
 import type { StatePaths } from "../paths.js";
 import { GENERAL_THREAD, HUMAN, MAIN_THREAD, SYSTEM, formatBoardId, type BoardId, type BoardInfo } from "../proto/board.js";
-import { AGENT_WAKE_DELAY_MAX_MS, AGENT_WAKE_DELAY_MS, BoardError, BoardRuntime, HEALTH_STALL_MS, type Driver, type MemberAccess, type MemberSocket, type RestartCut } from "./board.js";
+import { AGENT_WAKE_DELAY_MAX_MS, AGENT_WAKE_DELAY_MS, BoardError, BoardRuntime, HEALTH_STALL_MS, type Driver, type MemberAccess, type MemberSocket, type Notice, type RestartCut } from "./board.js";
 import { IDLE_RETIRE_MS } from "./retire.js";
 import { Desktop } from "../desktop/desktop.js";
 import type { SweptJob } from "../daemon/orphans.js";
@@ -42,6 +42,8 @@ export interface BoardHubOptions {
   healthStallMs?: number;
   /** For tests: how often every board is checked, instead of `IDLE_CHECK_MS` (or the shorter window). */
   checkMs?: number;
+  /** Told of each notice of any board. Unset: nobody is. */
+  notify?: (notice: Notice) => void;
   /** For tests: the limits, read at each use, instead of `[limits]` in the config. */
   limits?: LimitsConfig;
   /** The folder the `js` tool loads QuickJS from: the daemon's copy pinned for its build. Unset: where it is installed. */
@@ -181,6 +183,7 @@ export class BoardHub {
     this.jobs = options.jobs ?? new Jobs({ logsDir: this.#paths.jobsDir, recordsDir: this.#paths.processGroupsDir, log: this.#logMessage });
     this.#claude = options.claude;
     this.#limitsOption = options.limits;
+    this.#notify = options.notify;
     this.#defaultDriverOption = options.defaultDriver;
     this.#desktopOption = options.desktop;
     this.#desk = options.desktop ?? new Desktop({ screensDir: join(this.#paths.stateDir, "screens") });
@@ -209,6 +212,7 @@ export class BoardHub {
     return this.#desk.holder;
   }
 
+  readonly #notify: ((notice: Notice) => void) | undefined;
   readonly #limitsOption: LimitsConfig | undefined;
   /** The limits last read from the config: they stay while it cannot be read, so a typo there lifts no limit. */
   #lastLimits: LimitsConfig = {};
@@ -309,6 +313,7 @@ export class BoardHub {
       idleRetireMs: this.idleRetireMs,
       healthStallMs: this.healthStallMs,
       slots: this.slots,
+      ...(this.#notify !== undefined ? { notify: this.#notify } : {}),
       defaultBudget: () => this.#limits().boardBudgetMicros,
       draining: () => this.#draining,
       ...(this.quickjs !== undefined ? { quickjs: this.quickjs } : {}),
