@@ -711,6 +711,159 @@ describe("a Claude Code member", () => {
     expect(settles(again, "w1")).toHaveLength(1);
   });
 
+  describe("a hold whose limit names its reset", () => {
+    const LIMIT = "You've hit your 5-hour limit";
+    const limited = (info: Record<string, unknown>): unknown[] => [{ limit: { status: "rejected", ...info } }, { error: LIMIT }];
+    const settled = (handle: string): Record<string, unknown>[] => store.traceEnvelopes(b.id, handle).map((t) => t.event as Record<string, unknown>).filter((e) => e["type"] === "run_settled");
+    const quiet = (ms = 300): Promise<void> => new Promise((r) => setTimeout(r, ms));
+    const go = (body = "the task", wake = ["w1"]): void => void b.post({ author: "human", thread: "general", body, wake });
+
+    beforeEach(() => {
+      claudeConfig.resumeMarginMs = 0;
+      b.addMember({ handle: "w1", permission: "worker", driver: "claude" });
+    });
+
+    it("runs again once by itself after the reset, with the held posts, and not before", async () => {
+      await script({ w1: [limited({ resetsIn: 1500 }), [{ text: "back" }]] });
+      go();
+      await until(() => settled("w1").length === 1, "the limited run");
+      const heldUntil = settled("w1")[0]!["held_until"] as number;
+      expect(b.posts({}).find((p) => p.author === "system")).toMatchObject({ body: expect.stringMatching(/on hold[\s\S]*by itself at about \d{4}-\d\d-\d\d \d\d:\d\d/), wake: [] });
+      await until(() => settled("w1").length === 2, "the run after the reset");
+      const started = store.traceEnvelopes(b.id, "w1").filter((t) => t.event.type === "run_started");
+      expect(started[1]!.at_ms).toBeGreaterThanOrEqual(heldUntil);
+      expect(settled("w1")[1]).toMatchObject({ reason: "done" });
+      expect((await runs())[1]!.input).toMatch(/the task/);
+      await quiet();
+      expect(settled("w1")).toHaveLength(2);
+    });
+
+    it("waits the margin after the reset", async () => {
+      claudeConfig.resumeMarginMs = 60_000;
+      await script({ w1: [limited({ resetsAt: Math.ceil(Date.now() / 1000) })] });
+      const resets = Date.now();
+      go();
+      await until(() => settled("w1").length === 1, "the limited run");
+      expect(settled("w1")[0]!["held_until"]).toBeGreaterThanOrEqual(resets + 60_000);
+      await quiet();
+      expect(settled("w1")).toHaveLength(1);
+    });
+
+    it.each([["still ahead", 1500, 0], ["past while it was down", 700, 900]])("holds across a restart, the reset %s", async (_when, resetsIn, down) => {
+      await script({ w1: [limited({ resetsIn }), [{ text: "back" }]] });
+      go();
+      await until(() => settled("w1").length === 1, "the limited run");
+      hub.closeAll();
+      await quiet(down);
+      expect(settled("w1")).toHaveLength(1);
+      hub.loadAll();
+      hub.startAll();
+      await until(() => settled("w1").length === 2, "the run after the reset");
+      expect(settled("w1")[1]).toMatchObject({ reason: "done" });
+    });
+
+    it("runs when the hold's time comes while the board schedules, between the look for work and the setting of the timer", async () => {
+      await script({ w1: [limited({ resetsIn: 3_600_000 }), [{ text: "back" }]] });
+      go();
+      await until(() => settled("w1").length === 1, "the limited run");
+      const heldUntil = settled("w1")[0]!["held_until"] as number;
+      let reads = 0;
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => (reads++ === 0 ? heldUntil - 1 : heldUntil));
+      try {
+        b.schedule();
+        await new Promise((r) => setImmediate(r));
+      } finally {
+        clock.mockRestore();
+      }
+      await until(() => settled("w1").length === 2, "the run after the reset", 3000);
+    });
+
+    it("names no time, and stays on hold, when the reset is past or unknown, when credits must be bought, or when resuming is off", async () => {
+      await script({
+        w1: [limited({ resetsAt: 1_765_000_000 }), [{ text: "too soon" }]],
+        w2: [limited({}), [{ text: "too soon" }]],
+        w3: [limited({ resetsIn: 300, errorCode: "credits_required" }), [{ text: "too soon" }]],
+      });
+      for (const h of ["w2", "w3"]) b.addMember({ handle: h, permission: "worker", driver: "claude" });
+      go("the task", ["w1", "w2", "w3"]);
+      await until(() => ["w1", "w2", "w3"].every((h) => settled(h).length === 1), "the limited runs");
+      claudeConfig.resumeAfterLimit = false;
+      await script({ w4: [limited({ resetsIn: 300 }), [{ text: "too soon" }]] });
+      b.addMember({ handle: "w4", permission: "worker", driver: "claude" });
+      go("the task", ["w4"]);
+      await until(() => settled("w4").length === 1, "the limited run with resuming off");
+      await quiet(600);
+      for (const h of ["w1", "w2", "w3", "w4"]) {
+        expect(settled(h), h).toHaveLength(1);
+        expect(settled(h)[0], h).toHaveProperty("held_through");
+        expect(settled(h)[0], h).not.toHaveProperty("held_until");
+      }
+    });
+
+    it("takes the refusal's reset over a later allowed one, and an allowed one's when nothing else names it", async () => {
+      const at = Math.ceil(Date.now() / 1000) + 3600;
+      await script({
+        w1: [[{ limit: { status: "rejected", resetsAt: at } }, { limit: { status: "allowed", resetsAt: at + 50 } }, { error: LIMIT }]],
+        w2: [[{ limit: { status: "allowed", resetsAt: at + 70 } }, { error: LIMIT }]],
+      });
+      b.addMember({ handle: "w2", permission: "worker", driver: "claude" });
+      go("the task", ["w1", "w2"]);
+      await until(() => settled("w1").length === 1 && settled("w2").length === 1, "the limited runs");
+      expect([settled("w1")[0]!["held_until"], settled("w2")[0]!["held_until"]]).toEqual([at * 1000, (at + 70) * 1000]);
+    });
+
+    it("is held anew when the limit stops it again", async () => {
+      await script({ w1: [limited({ resetsIn: 500 }), limited({ resetsIn: 500 }), [{ text: "back" }]] });
+      go();
+      await until(() => settled("w1").length === 3, "the third run");
+      const [one, two, three] = settled("w1");
+      expect(two!["held_until"]).toBeGreaterThan(one!["held_until"] as number);
+      expect(three).toMatchObject({ reason: "done" });
+    });
+
+    it("runs at once for a wake before the reset, and the reset starts no second run", async () => {
+      await script({ w1: [limited({ resetsIn: 1500 }), [{ text: "back" }], [{ text: "one too many" }]] });
+      go();
+      await until(() => settled("w1").length === 1, "the limited run");
+      go("go on");
+      await until(() => settled("w1").length === 2, "the run for the wake");
+      expect(Date.now()).toBeLessThan(settled("w1")[0]!["held_until"] as number);
+      await quiet(1700);
+      expect(settled("w1")).toHaveLength(2);
+    });
+
+    it("keeps a lead's wait for it open until it has gone on and stopped", async () => {
+      await script({
+        lead: [[{ tool: { name: "board_pass", arguments: { await: { members: ["w1"] } } } }, { text: "waiting" }], [{ text: "all done" }]],
+        w1: [[{ sleep: 700 }, ...limited({ resetsIn: 1500 })], [{ text: "back" }]],
+      });
+      b.addMember({ handle: "lead", permission: "orchestrator", driver: "claude" });
+      go("the task", ["w1", "lead"]);
+      await until(() => settled("w1").length === 1, "the limited run");
+      expect(b.fold.waits.has("lead")).toBe(true);
+      await quiet();
+      expect(b.fold.waits.has("lead")).toBe(true);
+      await until(() => settled("lead").length === 2, "the lead's wait to end");
+      expect(settled("w1")).toHaveLength(2);
+      expect(store.boardEnvelopes(b.id).map((e) => e.event).filter((e) => e.type === "wait_ended")).toMatchObject([{ member: "lead", why: "met" }]);
+    });
+
+    it("starts nothing for a retired member or on an archived board", async () => {
+      await script({ w1: [limited({ resetsIn: 600 }), [{ text: "no" }]], w2: [limited({ resetsIn: 600 }), [{ text: "no" }]] });
+      b.addMember({ handle: "w2", permission: "worker", driver: "claude" });
+      go("the task", ["w1", "w2"]);
+      await until(() => settled("w1").length === 1 && settled("w2").length === 1, "the limited runs");
+      await b.retire("w1", "human");
+      await b.archive("human");
+      await quiet(900);
+      expect([settled("w1"), settled("w2")].map((s) => s.length)).toEqual([1, 1]);
+      // Restored, the member still there goes on: its reset is past.
+      b.restore("human");
+      await until(() => settled("w2").length === 2, "w2 to go on");
+      expect(settled("w1")).toHaveLength(1);
+    });
+  });
+
   it("needs the daemon's member socket, not the network door", async () => {
     hub.memberAccess = null; // no [server] http: a Claude Code member runs all the same
     await script({ w0: [[{ tool: { name: "board_post", arguments: { thread: "general", body: "no door needed", wake: [] } } }, { text: "ok" }]] });

@@ -183,6 +183,23 @@ function guardStreak(fold: BoardFold, thread: number): number {
 export const AGENT_WAKE_DELAY_MS = 2_000;
 /** And never longer than this after the first of them, however many keep coming. */
 export const AGENT_WAKE_DELAY_MAX_MS = 8_000;
+/** A member held at a usage limit runs again this long after the limit resets, so that it does not meet the same limit. */
+export const LIMIT_RESUME_MARGIN_MS = 60_000;
+
+/** A member's hold: only a wake after seq `through` runs it, or the time `until` (ms on the wall clock; null: no time). */
+interface Hold {
+  through: BoardSeq;
+  until: number | null;
+}
+const NO_HOLD: Readonly<Hold> = { through: 0, until: null };
+
+/** A time as a post says it: local, "2026-12-11 02:11". */
+function localTime(ms: number): string {
+  const d = new Date(ms);
+  const two = (n: number): string => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
+}
+
 /** What the board's timer is set for when it is set for nothing (`#timerAt`). */
 const NO_TIMER: Readonly<{ wall: number; mono: number }> = { wall: Infinity, mono: Infinity };
 /** A member in a run that nothing has been heard from for this long is reported to its owner, once. */
@@ -392,11 +409,11 @@ export class BoardRuntime {
   readonly #deps: BoardDeps;
   readonly #log: BoardEnvelope[] = [];
   /**
-   * Members on hold after a usage limit: the board seq they were held at. Such a member keeps its
-   * unread posts (its cursor did not move) but runs again only for a wake after that seq. Read from
-   * the trace's last `run_settled` the first time it is needed; 0: not held.
+   * Members on hold after a usage limit. Such a member keeps its unread posts (its cursor did not
+   * move) but runs again only for a wake after the seq it was held at, or once its hold's time has
+   * come. Read from the trace's last `run_settled` the first time it is needed.
    */
-  readonly #held = new Map<Handle, number>();
+  readonly #held = new Map<Handle, Readonly<Hold>>();
   readonly #working = new Map<Handle, Working>();
   readonly #offAppend: () => void;
   readonly #offTrace: () => void;
@@ -1044,7 +1061,7 @@ export class BoardRuntime {
    * the run while it works (`#pushRange`) is written into the session as frames, and the run has
    * it once Claude Code has read it.
    */
-  async #driveClaude(m: FoldMember, run: number, working: Working): Promise<RunResult> {
+  async #driveClaude(m: FoldMember, run: number, working: Working): Promise<RunResult & { hold?: boolean; holdUntil?: number }> {
     const handle = m.handle;
     const signal = working.controller.signal;
     const access = this.#deps.memberSocket?.() ?? null;
@@ -1177,7 +1194,11 @@ export class BoardRuntime {
         for (const c of standing) append({ type: "context", kind: c.kind, text: c.text });
         r = await once(undefined, [identity, ...standing.map((c) => `[${c.kind}]\n${c.text}`), ...wake].join("\n\n"));
       }
-      return { reason: r.reason, ...(r.error !== undefined ? { error: r.error } : {}), ...(r.limited === true ? { hold: true } : {}) };
+      // On hold until a little after the reset. A time already past is not one to wait for: a limit
+      // that names it again would start run after run.
+      const until = r.limitResetsMs !== undefined && (cfg.resumeAfterLimit ?? true) ? r.limitResetsMs + (cfg.resumeMarginMs ?? LIMIT_RESUME_MARGIN_MS) : 0;
+      const hold = r.limited === true ? { hold: true, ...(until > Date.now() ? { holdUntil: until } : {}) } : {};
+      return { reason: r.reason, ...(r.error !== undefined ? { error: r.error } : {}), ...hold };
     } finally {
       working.feed = undefined;
       this.#unreadFrames(handle, working, "it wakes the member again");
@@ -1884,14 +1905,15 @@ export class BoardRuntime {
 
   /**
    * True when `handle` has stopped, as a wait counts it: it is retired (or no member), or it is in
-   * no run and nothing is waiting to start one.
+   * no run and nothing is waiting to start one. A member on hold until a time has not stopped: it
+   * goes on by itself.
    */
   #stopped(handle: Handle): boolean {
     const m = this.fold.members.get(handle);
     if (m === undefined || m.retired !== null) return true;
     if (this.#working.has(handle)) return false;
     if (m.permission === "client") return true;
-    return this.#pending(handle).length === 0;
+    return this.#resumesAt(handle) === null && this.#pending(handle).length === 0;
   }
 
   /**
@@ -1914,9 +1936,10 @@ export class BoardRuntime {
   }
 
   /**
-   * Sets the board's timer for the earliest time limit of a wait or end of a delay: either ends at
-   * its time even when nothing else happens. Each is measured on its own clock: a wait's time limit,
-   * which the log stores so that it holds across a restart, against the wall clock; a delay's end,
+   * Sets the board's timer for the earliest time limit of a wait, end of a timed hold or end of a
+   * delay: each ends at its time even when nothing else happens. Each is measured on its own clock:
+   * a wait's time limit and a hold's end, which the log stores so that they hold across a restart,
+   * against the wall clock; a delay's end,
    * in memory only, against the monotonic clock. When the timer fires, `#checkWaits` and
    * `#delayOver` read their own clocks, so a time limit that a change of the wall clock made fire
    * early or late is checked again then, and the timer set again for what is left.
@@ -1924,6 +1947,18 @@ export class BoardRuntime {
   #setTimer(): void {
     let wall = Infinity;
     for (const w of this.fold.waits.values()) if (w.deadline !== null) wall = Math.min(wall, w.deadline);
+    for (const m of this.fold.activeMembers()) {
+      if (this.#working.has(m.handle)) continue;
+      const until = this.#held.get(m.handle)?.until ?? null;
+      if (until === null) continue;
+      if (Date.now() < until) wall = Math.min(wall, until);
+      else {
+        // Its time has come, maybe since this pass looked for its work: the hold is dropped, once,
+        // and the board looks again, for no timer is left to do it.
+        this.#held.set(m.handle, NO_HOLD);
+        this.schedule();
+      }
+    }
     let mono = Infinity;
     for (const d of this.#delays.values()) mono = Math.min(mono, d.due);
     if (wall === this.#timerAt.wall && mono === this.#timerAt.mono) return;
@@ -2010,22 +2045,32 @@ export class BoardRuntime {
     return `waiting for ${list(members)} to stop${limit}.${replaced} End your run now with a short reply: you are woken once, when all of them have stopped or the time limit passes. A human post, a job's end or a post by anyone else wakes you sooner, and ends the wait.`;
   }
 
-  /** The board seq `handle` is held at after a usage limit, or 0. */
-  #heldThrough(handle: Handle): number {
+  /** The hold `handle` is on after a usage limit, `NO_HOLD` when it is on none or the hold's time has come. */
+  #hold(handle: Handle): Readonly<Hold> {
     let held = this.#held.get(handle);
     if (held === undefined) {
-      held = 0;
-      for (const t of this.#store.traceEnvelopes(this.id, handle)) {
-        if (t.event.type === "run_settled") held = typeof t.event["held_through"] === "number" ? t.event["held_through"] : 0;
+      held = NO_HOLD;
+      for (const { event: e } of this.#store.traceEnvelopes(this.id, handle)) {
+        if (e.type === "run_settled") held = e.held_through !== undefined ? { through: e.held_through, until: e.held_until ?? null } : NO_HOLD;
       }
       this.#held.set(handle, held);
     }
-    return held;
+    return held.until !== null && Date.now() >= held.until ? NO_HOLD : held;
+  }
+
+  /** The board seq `handle` is held at after a usage limit, or 0. */
+  #heldThrough(handle: Handle): number {
+    return this.#hold(handle).through;
+  }
+
+  /** When `handle`, on hold, runs again by itself (ms); null: it is not on hold, or only a wake runs it. */
+  #resumesAt(handle: Handle): number | null {
+    return this.#hold(handle).until;
   }
 
   #start(m: FoldMember, first: Deliverable): void {
     const handle = m.handle;
-    this.#held.set(handle, 0);
+    this.#held.set(handle, NO_HOLD);
     const from = this.#store.cursor(this.id, handle);
     const to = this.fold.head;
     const trace = this.#store.traceEnvelopes(this.id, handle);
@@ -2588,7 +2633,7 @@ export class BoardRuntime {
 
   async #drive(m: FoldMember, run: number, working: Working, first: Deliverable): Promise<void> {
     const handle = m.handle;
-    let result: RunResult & { hold?: boolean };
+    let result: RunResult & { hold?: boolean; holdUntil?: number };
     try {
       result = m.driver === "claude" ? await this.#driveClaude(m, run, working) : await this.#driveNative(m, run, working);
     } catch (err) {
@@ -2603,9 +2648,10 @@ export class BoardRuntime {
         // The cursor stays: the posts of this run are delivered again on the next wake.
         this.#store.appendTrace(this.id, handle, { type: "run_settled", run, reason: "interrupted" });
       } else if (result.hold === true) {
-        // A usage limit: the cursor stays, so the posts are not lost, but it waits for a new wake.
-        this.#store.appendTrace(this.id, handle, { type: "run_settled", run, reason: "error", error: result.error ?? "usage limit", held_through: to });
-        this.#held.set(handle, to);
+        // A usage limit: the cursor stays, so the posts are not lost, but it waits for a new wake, or
+        // for the limit's reset when that is known.
+        this.#store.appendTrace(this.id, handle, { type: "run_settled", run, reason: "error", error: result.error ?? "usage limit", held_through: to, ...(result.holdUntil !== undefined ? { held_until: result.holdUntil } : {}) });
+        this.#held.set(handle, { through: to, until: result.holdUntil ?? null });
       } else {
         this.#store.appendTrace(
           this.id,
@@ -2621,7 +2667,7 @@ export class BoardRuntime {
     }
 
     if (result.hold === true && !this.#stopping && this.fold.members.get(handle)?.retired === null) {
-      this.#holdNotice(m, run, result.error ?? "usage limit", first);
+      this.#holdNotice(m, run, result.error ?? "usage limit", first, result.holdUntil);
     } else if (result.reason === "error" && !this.#stopping && !this.#retired(handle)) {
       this.#health(m, first, `@${handle} run ${run} failed: ${result.error ?? "unknown error"}`);
     } else if (result.reason === "done" && working.turns === 0 && working.actions === 0 && !this.#stopping && !this.#retired(handle)) {
@@ -2663,13 +2709,17 @@ export class BoardRuntime {
    * A run stopped by a usage limit: a system post that wakes nobody. Waking the owner would only run
    * it into the same limit (and wake its owner in turn).
    */
-  #holdNotice(m: FoldMember, run: number, error: string, first: Deliverable): void {
+  #holdNotice(m: FoldMember, run: number, error: string, first: Deliverable, until: number | undefined): void {
+    const next =
+      until !== undefined
+        ? `It picks up where it stopped by itself at about ${localTime(until)}, once the limit has reset, or sooner when someone wakes it.`
+        : "Wake it again once the limit resets, and it picks up where it stopped.";
     const thread = m.permission === "orchestrator" ? MAIN_THREAD : first.thread;
     try {
       this.post({
         author: SYSTEM,
         thread,
-        body: `[health] @${m.handle} run ${run} stopped at a usage limit: ${error}\n@${m.handle} is on hold and keeps its unread posts. Wake it again once the limit resets, and it picks up where it stopped.`,
+        body: `[health] @${m.handle} run ${run} stopped at a usage limit: ${error}\n@${m.handle} is on hold and keeps its unread posts. ${next}`,
         wake: [],
       });
     } catch (err) {
