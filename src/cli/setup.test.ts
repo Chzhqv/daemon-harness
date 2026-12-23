@@ -74,7 +74,7 @@ describe("E: daemon setup claude", () => {
   it("installs the plugin for this user from a marketplace in the state folder, and a second run changes nothing", () => {
     const paths = statePaths(home);
     const dir = join(paths.stateDir, "plugins", "claude");
-    expect(daemon(["setup"]).out).toEqual(["claude   not installed  (daemon setup claude)"]);
+    expect(daemon(["setup"]).out).toEqual(["claude   not installed  (daemon setup claude)", "service  not installed  (daemon setup service)"]);
     calls();
 
     const first = daemon(["setup", "claude"]);
@@ -91,7 +91,7 @@ describe("E: daemon setup claude", () => {
     expect(module).toContain(`const SOCKET: string = ${JSON.stringify(paths.memberSocket)};`);
     expect(module).toContain(`const TOKEN_FILE: string = ${JSON.stringify(join(paths.stateDir, "token"))};`);
     expect(JSON.parse(readFileSync(join(dir, ".claude-plugin", "marketplace.json"), "utf8"))).toMatchObject({ name: "daemon-local", plugins: [{ name: "daemon", source: "./plugins/daemon" }] });
-    expect(daemon(["setup"]).out).toEqual(["claude   installed  (daemon setup claude)"]);
+    expect(daemon(["setup"]).out).toEqual(["claude   installed  (daemon setup claude)", "service  not installed  (daemon setup service)"]);
     calls();
 
     const second = daemon(["setup", "claude"]);
@@ -126,7 +126,7 @@ describe("E: daemon setup claude", () => {
     expect(removed.out).toEqual(["uninstalled the plugin daemon@daemon-local", "removed the marketplace daemon-local", `removed ${dir}`]);
     expect(calls()).toEqual(["plugin list --json", "plugin uninstall daemon@daemon-local --scope user", "plugin marketplace list --json", "plugin marketplace remove daemon-local"]);
     expect(existsSync(dir)).toBe(false);
-    expect(daemon(["setup"]).out).toEqual(["claude   not installed  (daemon setup claude)"]);
+    expect(daemon(["setup"]).out).toEqual(["claude   not installed  (daemon setup claude)", "service  not installed  (daemon setup service)"]);
     expect(daemon(["setup", "claude", "--remove"]).out).toEqual(["the plugin is not set up for claude; nothing to remove"]);
   });
 
@@ -137,7 +137,7 @@ describe("E: daemon setup claude", () => {
     expect(r.code).toBe(1);
     expect(r.err.trim()).toBe("daemon setup claude: claude is not on PATH: install Claude Code, then run this again");
     expect(existsSync(join(statePaths(home).stateDir, "plugins"))).toBe(false);
-    expect(daemon(["setup"], empty).out).toEqual(["claude   claude is not on PATH: install Claude Code, then run this again  (daemon setup claude)"]);
+    expect(daemon(["setup"], empty).out).toEqual(["claude   claude is not on PATH: install Claude Code, then run this again  (daemon setup claude)", "service  not installed  (daemon setup service)"]);
     expect(daemon(["setup", "codex"]).code).toBe(2);
     expect(daemon(["setup", "--remove"]).code).toBe(2);
   });

@@ -10,6 +10,7 @@ import { formatThreadId, type ThreadId } from "../proto/ids.js";
 import { RpcError } from "../rpc/error.js";
 import type { RpcClient } from "../rpc/client.js";
 import { buildString } from "../version.js";
+import { isService, startService } from "./service.js";
 import { NO_DAEMON_MESSAGE, NoDaemon, connectDaemon, type Session } from "./connect.js";
 
 export interface Output {
@@ -36,7 +37,8 @@ const UPGRADE_GONE_GRACE_MS = 1_500;
 const LOG_LINES = 8;
 const LOG_TAIL_BYTES = 64 * 1024;
 /** This CLI's own entry point: `daemon restart` starts the daemon with it. */
-const CLI_MAIN = fileURLToPath(new URL("./main.js", import.meta.url));
+/** The script a daemon is started from. */
+export const CLI_MAIN = fileURLToPath(new URL("./main.js", import.meta.url));
 
 export function describeError(err: unknown): string {
   if (err instanceof RpcError) return err.message;
@@ -182,13 +184,15 @@ export interface DaemonRestartOptions {
 /**
  * `daemon daemon restart`: stops the daemon at once, waits until its process is gone, and starts a
  * new one in the background: a session of its own, its output appended to daemon.log. It returns
- * once the new one answers, or with the last lines of the log when it exits first.
+ * once the new one answers, or with the last lines of the log when it exits first. A daemon that is
+ * the systemd service (`daemon setup service`) is started again as the service.
  *
  * It waits for nobody: while a thread's run (`daemon new`) is active, or a member is in a run, it is
  * refused unless forced. `daemon daemon upgrade` is the one that waits for the members. The daemon
  * leaves the note of what it cut, and the new one tells each member it names.
  */
 export async function daemonRestart(opts: DaemonRestartOptions, output: Output): Promise<number> {
+  let service = false;
   const stopped = await withDaemon(opts.paths, output, 2, async ({ client, daemon }) => {
     const status = await client.call("daemon.status", {});
     const threads = Math.max(0, status.running - status.members_working);
@@ -200,6 +204,7 @@ export async function daemonRestart(opts: DaemonRestartOptions, output: Output):
       output.err(`${status.members_working} member(s) working; a restart interrupts them. Use --force to restart anyway, or \`daemon daemon upgrade\` to wait for them`);
       return 1;
     }
+    service = isService(opts.paths, daemon.pid);
     try {
       await client.call("daemon.shutdown", { force: true, reason: "restart" });
     } catch (err) {
@@ -212,7 +217,7 @@ export async function daemonRestart(opts: DaemonRestartOptions, output: Output):
     }
     return 0;
   });
-  return stopped !== 0 ? stopped : startDaemon(opts, output, "restarted");
+  return stopped !== 0 ? stopped : startDaemon({ ...opts, service }, output, "restarted");
 }
 
 export interface DaemonUpgradeOptions {
@@ -325,24 +330,30 @@ async function awaitReplacement(opts: DaemonUpgradeOptions, output: Output, old:
  * Starts `daemon run` in a session of its own, its output appended to the log, and waits until it
  * answers, up to `START_WAIT_MS` on the monotonic clock; then prints `daemon <done> (pid N)`.
  */
-async function startDaemon(opts: { paths: StatePaths; command?: { program: string; args: string[] } }, output: Output, done: "restarted" | "started"): Promise<number> {
+async function startDaemon(opts: { paths: StatePaths; command?: { program: string; args: string[] }; service?: boolean }, output: Output, done: "restarted" | "started"): Promise<number> {
   const { paths } = opts;
   mkdirSync(paths.stateDir, { recursive: true, mode: 0o700 });
   const log = openSync(paths.log, "a", 0o600);
   let exit: string | null = null;
   try {
-    const child = spawn(opts.command?.program ?? process.execPath, [...(opts.command?.args ?? [CLI_MAIN]), "daemon", "run"], {
-      detached: true, // setsid: no terminal, no signal from this one
-      stdio: ["ignore", log, log],
-    });
-    // Exit 0 is a daemon that found the lock taken: another one is coming up, and is waited for.
-    child.once("exit", (code, signal) => {
-      if (code !== 0) exit = signal !== null ? `was killed by ${signal}` : `exited ${String(code)}`;
-    });
-    child.once("error", (err) => {
-      exit = `could not be started: ${err.message}`;
-    });
-    child.unref();
+    if (opts.service === true) startService();
+    else {
+      const child = spawn(opts.command?.program ?? process.execPath, [...(opts.command?.args ?? [CLI_MAIN]), "daemon", "run"], {
+        detached: true, // setsid: no terminal, no signal from this one
+        stdio: ["ignore", log, log],
+      });
+      // Exit 0 is a daemon that found the lock taken: another one is coming up, and is waited for.
+      child.once("exit", (code, signal) => {
+        if (code !== 0) exit = signal !== null ? `was killed by ${signal}` : `exited ${String(code)}`;
+      });
+      child.once("error", (err) => {
+        exit = `could not be started: ${err.message}`;
+      });
+      child.unref();
+    }
+  } catch (err) {
+    if (opts.service !== true) throw err;
+    exit = `could not be started: ${describeError(err)}`;
   } finally {
     closeSync(log);
   }

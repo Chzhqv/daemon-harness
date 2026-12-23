@@ -502,5 +502,16 @@ http = "127.0.0.1:7700"     # host:port; keep 127.0.0.1 unless other machines mu
   what is left of it at its next start and records the job's end on the board. A job in the
   background keeps the member token of the run that started it, which stops working when that
   run ends. A job in the background goes on after the run that started it.
-- The daemon is started by hand (`daemon daemon run`) and does not come back after a reboot.
+- The daemon is started by hand (`daemon daemon run`), unless `daemon setup service` is used:
+
+  ```sh
+  daemon setup service             # a systemd user service: the daemon starts when you log in
+  daemon setup service --remove
+  loginctl enable-linger           # optional: start it at boot, before you log in
+  ```
+
+  The service keeps the `PATH` you ran the command with, which is where members find `claude`, `git`
+  and the rest: run it again after either that or the Node version changes. It starts a daemon that
+  failed again; `daemon daemon stop` stays stopped until the next login. `daemon daemon upgrade` and
+  `restart` keep the daemon in the service.
 - State lives in `~/.local/state/daemon-harness/`.

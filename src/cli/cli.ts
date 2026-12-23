@@ -7,11 +7,13 @@ import { resolve } from "node:path";
 import { REEXEC, execInPlace, runDaemon } from "../daemon/main.js";
 import { statePaths } from "../paths.js";
 import { parseThreadId, type ThreadId } from "../proto/ids.js";
-import { createThread, daemonRestart, daemonStatus, daemonStop, daemonUpgrade, describeError, threadShow, UPGRADE_WAIT_S, type Output } from "./commands.js";
+import { CLI_MAIN, createThread, daemonRestart, daemonStatus, daemonStop, daemonUpgrade, describeError, threadShow, UPGRADE_WAIT_S, type Output } from "./commands.js";
 import { monitor } from "./monitor.js";
 import { parseBoardId, type BoardId } from "../proto/board.js";
 import { boardArchive, boardBranches, boardBudget, boardCost, boardList, boardNew, boardPin, boardPost, boardShow, boardThread, boardWait, followLog, memberAdd, memberRetire, memberTool, type ThreadCommand } from "./board.js";
 import { claudeSetup, claudeStatusLine, installClaude, removeClaude, SETUP_TARGET, SetupError } from "./setup.js";
+import { installService, removeService, serviceStatusLine } from "./service.js";
+import { connectDaemon } from "./connect.js";
 import { jobList, jobRead, jobStop } from "./jobs.js";
 
 const USAGE = `usage:
@@ -51,9 +53,10 @@ jobs (every command a member runs is a job of its board):
   daemon job read <board> <job> [--lines <n>]     (the end of its log)
   daemon job stop <board> <job> [--reason <text>]
 
-your own Claude Code sessions on boards:
-  daemon setup     (says whether the plugin is installed)
-  daemon setup claude [--remove]     (installs the plugin for this user, or removes it)`;
+set up for this user:
+  daemon setup     (says what is installed)
+  daemon setup claude [--remove]     (the plugin that puts your own Claude Code sessions on boards)
+  daemon setup service [--remove]     (a systemd user service: the daemon starts when you log in)`;
 
 /** Set by the commands that stay attached: when their reader goes away (`| head`) they stop quietly. */
 let exitOnClosedStdout = false;
@@ -86,7 +89,7 @@ type Parsed =
   | { kind: "member-add"; board: BoardId; handle: string; lead: boolean; model?: string; owner?: string; worktree: boolean; repo?: string; driver?: "daemon" | "claude"; desktop?: boolean }
   | { kind: "member-retire"; board: BoardId; handle: string }
   | { kind: "trace"; board: BoardId; handle: string; after: number; json: boolean; follow: boolean }
-  | { kind: "setup"; target: typeof SETUP_TARGET | null; remove: boolean }
+  | { kind: "setup"; target: typeof SETUP_TARGET | "service" | null; remove: boolean }
   | { kind: "job-list"; board: BoardId; all: boolean; json: boolean }
   | { kind: "job-read"; board: BoardId; job: number; lines?: number }
   | { kind: "job-stop"; board: BoardId; job: number; reason?: string };
@@ -609,9 +612,9 @@ function parseSetup(rest: readonly string[]): Parsed {
   const { flags, positionals } = scanArgs(rest, new Map([["--remove", "bool"]]));
   const [target, ...more] = positionals;
   expectNoArgs(more);
-  if (target !== undefined && target !== SETUP_TARGET) throw new UsageError(`unknown setup target ${target}: the one target is ${SETUP_TARGET}`);
+  if (target !== undefined && target !== SETUP_TARGET && target !== "service") throw new UsageError(`unknown setup target ${target}: the targets are ${SETUP_TARGET} and service`);
   if (target === undefined && flags.has("--remove")) throw new UsageError(`--remove needs a target: daemon setup ${SETUP_TARGET} --remove`);
-  return { kind: "setup", target: target === undefined ? null : SETUP_TARGET, remove: flags.has("--remove") };
+  return { kind: "setup", target: target ?? null, remove: flags.has("--remove") };
 }
 
 function parse(argv: readonly string[]): Parsed {
@@ -662,6 +665,16 @@ async function daemonRun(output: Output): Promise<never> {
   // An upgrade: the daemon starts again in this process, from what its files hold now.
   if (code === REEXEC) execInPlace();
   process.exit(code);
+}
+
+/** Whether a daemon answers on the socket now. */
+async function answers(paths: ReturnType<typeof statePaths>): Promise<boolean> {
+  try {
+    (await connectDaemon(paths)).client.close();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Parses `argv` (without the program name) and runs the command. Resolves with the exit code. */
@@ -758,14 +771,22 @@ export async function main(argv: string[], output: Output): Promise<number> {
       const setup = claudeSetup(paths);
       if (parsed.target === null) {
         output.out(claudeStatusLine(setup));
+        output.out(serviceStatusLine(paths));
         return 0;
       }
       try {
+        if (parsed.target === "service") {
+          const lines = parsed.remove
+            ? removeService(paths)
+            : installService(paths, { node: process.execPath, cli: CLI_MAIN, path: process.env["PATH"] ?? "", running: await answers(paths) });
+          for (const line of lines) output.out(line);
+          return 0;
+        }
         for (const line of parsed.remove ? removeClaude(setup) : installClaude(setup)) output.out(line);
         return 0;
       } catch (err) {
         if (!(err instanceof SetupError)) throw err;
-        output.err(`daemon setup ${SETUP_TARGET}: ${err.message}`);
+        output.err(`daemon setup ${parsed.target}: ${err.message}`);
         return 1;
       }
     }

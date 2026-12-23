@@ -36,7 +36,7 @@ Rules everything else follows:
 | `cli/`    | `main.ts`                                                        | The entry: reads the build's id, then loads `cli.ts` (`import()`)                                    |
 |             | `cli.ts`                                                         | Parses `daemon ...` commands; `daemon daemon run` *is* the daemon                             |
 |             | `board.ts`, `commands.ts`, `monitor.ts`, `connect.ts`      | Board, thread and daemon commands (`daemon daemon restart` and `upgrade` among them); live `--follow` output    |
-|             | `jobs.ts`, `setup.ts`                                            | The human's job commands (`daemon job`); `daemon setup claude`, which installs the session plugin for the user |
+|             | `jobs.ts`, `setup.ts`, `service.ts`                                            | The human's job commands (`daemon job`); `daemon setup claude`, which installs the session plugin for the user |
 | `daemon/` | `main.ts`                                                        | Start-up: lock, socket, recovery, then serving; shutdown; an upgrade's exec in place (`execInPlace`) |
 |             | `pin.ts`                                                         | The `js` tool's QuickJS, copied per build into the state folder at the start                       |
 |             | `handler.ts`                                                     | Maps each JSON-RPC method to the hub/registry                                                       |
@@ -1265,6 +1265,15 @@ Two things hold new runs back. Neither moves a cursor, so what was held back is 
 
 The hub keeps the last limits it read: a config that cannot be parsed lifts none.
 
+### The systemd service (`cli/service.ts`)
+
+`daemon setup service` writes `~/.config/systemd/user/daemon-harness.service` and enables it; it starts it
+only when no daemon answers. The unit runs `daemon daemon run` with this CLI's Node, so an upgrade's exec
+in place stays the service's main process. `Restart=on-failure` brings back a daemon that died and not
+one that was stopped, which exits 0. `KillMode=mixed` sends SIGTERM to the daemon alone, which stops its
+members' processes itself. `daemon daemon restart` asks systemd whether the daemon it stops is the
+service (`MainPID`), and then starts the next one with `systemctl --user start` instead of by itself.
+
 ### Notices (`board.ts`, `daemon/notify.ts`)
 
 A board reports three things worth calling the human for (`Notice`): a post by anyone else that wakes
@@ -1401,7 +1410,9 @@ check, timed on the monotonic clock):
 ```
 daemon daemon run | status [--json] | stop [--force] | restart [--force] | upgrade [--now] [--wait <s>] [--always]
 daemon board new [--cwd <dir>] [--model <id>] [--driver daemon|claude] [--title <t>] [--no-lead] [--] ["<first message>"]
-daemon board list | show <board> | watch <board> | wait <board> | cost <board> [--json]
+daemon board list | show <board> | watch <board> | wait <board> | cost <board> | branches <board> [--json]
+daemon board budget <board> [<usd>|none]
+daemon setup [claude|service [--remove]]
 daemon board pin <board> <seq>  ·  daemon board unpin <board> <seq>
 daemon board thread new <board> <slug> [--title <t>] [--participants <h,h|all>]     # default: all
 daemon board thread rename <board> <thread> [--title <t>]  ·  daemon board thread archive <board> <thread> [--unarchive]
@@ -1925,3 +1936,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-22 | A board can have a budget (`daemon board budget`, `[limits] board_budget_usd`): once the recorded cost of its runs reaches it, no new run starts and the human is told. `[limits] max_runs` caps the runs at once over every board; members wait for a slot in one queue |
 | 2026-12-22 | The daemon notifies the human on the desktop (`notify-send`) of a post that wakes them, a hold at a usage limit and a board that has finished; `[notify] desktop = false` turns it off |
 | 2026-12-22 | `daemon board branches` lists the worktrees and branches of a board's members with what is unmerged, the size and the merge command. `[projects."<folder>"] worktree_setup` runs a command in each new worktree, to share packages between them |
+| 2026-12-22 | `daemon setup service` installs a systemd user service that starts the daemon at login and again after a failure; `daemon daemon restart` of such a daemon goes through systemd |

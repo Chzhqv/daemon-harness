@@ -7,7 +7,7 @@
  *   its files changed), then the plugin is installed at user scope (or updated). A second run
  *   changes nothing.
  * - `daemon setup claude --remove` uninstalls the plugin, removes the marketplace and its folder.
- * - `daemon setup` says whether the plugin is installed.
+ * - `daemon setup` says whether the plugin is installed. The other target, `service`, is in `service.ts`.
  *
  * Nothing else of Claude Code's is touched: no settings file, no project scope.
  */
@@ -18,7 +18,7 @@ import { OWNER_TOKEN_FILE } from "../daemon/tokens.js";
 import { SESSION_MARKETPLACE, SESSION_PLUGIN_ID, writeSessionPlugin } from "../daemon/session-plugin.js";
 import type { StatePaths } from "../paths.js";
 
-/** The one target `daemon setup` knows. */
+/** The target that installs the Claude Code plugin. */
 export const SETUP_TARGET = "claude";
 
 export interface ClaudeSetup {
