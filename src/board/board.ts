@@ -47,6 +47,7 @@ import {
   type BoardId,
   type BoardInfo,
   type BoardLedger,
+  type BoardRecap,
   type BoardSeq,
   type Handle,
   type AttentionItem,
@@ -71,6 +72,7 @@ import { BoardFold, deliverable, heldBy, immediate, postWakes, type Deliverable,
 import { IDLE_RETIRE_MS, isIdle, nextFreeHandle, retireNote, successor, threadSettled, windowText, type IdleFacts } from "./retire.js";
 import { boardLedger, rowCost, type LedgerJob } from "./ledger.js";
 import { boardAttention, openAsks } from "./attention.js";
+import { boardRecap } from "./recap.js";
 import type { RunSlots } from "./slots.js";
 import { BOARD_KINDS, boardSections, boardToolSchemas, CLAUDE_SHELL_TOOLS, DOSSIER_KIND, fitWakePosts, JOB_END_KIND, memberIdentity, memberPrompt, memberTools, renderJobEnd, WAKE_BUDGET, WAKE_POSTS_FLOOR, wakeTier, type SpawnOffer, type WakeTier } from "./member.js";
 import { claudeBriefing, ENV_MEMBER_SOCKET, ENV_MEMBER_TOKEN, ENV_STRICT_TOOLS, memberBaseEnv, writeMemberPlugin } from "./drivers/claude-plugin.js";
@@ -805,6 +807,28 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
       })),
       now,
     );
+  }
+
+  /**
+   * What happened on the board from `since` on, and its state now; null when nothing did. Of each
+   * member's trace only the window's rows are read.
+   */
+  recap(since: number, now = Date.now()): BoardRecap | null {
+    const members = [...this.fold.members.values()];
+    return boardRecap({
+      board: this.id,
+      events: this.#log,
+      members: members.map((m) => ({ handle: m.handle, driver: m.driver, trace: this.#store.traceSince(this.id, m.handle, since) })),
+      facts: {
+        working: this.#working.size,
+        // An archived board runs nothing, and its holds are not worth the read of its traces.
+        held: this.fold.archived ? 0 : this.fold.activeMembers().filter((m) => this.#holds.through(m.handle) > 0).length,
+        due: this.#due(),
+        ran: members.some((m) => this.#store.traceHead(this.id, m.handle) > 0),
+      },
+      since,
+      now,
+    });
   }
 
   /** The thread an id ("3", "t3") or a slug ("main", "#main") names. */

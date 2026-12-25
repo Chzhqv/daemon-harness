@@ -62,6 +62,7 @@ Rules everything else follows:
 |             | `ledger.ts`                                                      | **The ledger**: each run's calls, tokens, cost and time, read from the traces                 |
 |             | `usage.ts`                                                       | **Usage**: tokens, cost and prompt-cache use over every board, by driver, model, board and day |
 |             | `attention.ts`                                                   | **What waits for the human** on a board: unanswered posts that woke them, members on hold    |
+|             | `recap.ts`                                                       | **The recap**: what a board did in a window of time and its state now, read from its log and the window's trace rows |
 | | `sql.ts` | **board_sql**: read-only SQL over one board, in a worker thread with a time limit |
 | | `search.ts` | **Search**: a searched text as the pattern SQLite is given, and the one-line snippet of a post around the match |
 |             | `subscription.ts`                                                | **LogPump**: gapless live streaming of events to clients                                      |
@@ -1316,6 +1317,44 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     (`src/board/search.test.ts` prints the times). The time grows with the size of the bodies
     read. Nothing bounds it: a query in a worker thread with a time limit, as `board_sql` has,
     would.
+- **Recap** (`recap.ts`, RPC `board.recap`, CLI `daemon recap [--hours <n>] [--board <board>]
+  [--json]`): what each board did in a window of time, and its state now. Like the ledger it is a
+  pure reading of the logs: `boardRecap` takes a board's log, its members' traces, the window's
+  start and now. No model is called for it (rules 8 and 9), nothing is written and nothing is kept.
+  - A board is in the window when an event of its log or a row of a member's trace has `at_ms` at or
+    after the window's start (one a millisecond before is out). An archived board is treated like
+    any other. The boards are listed the last active first, by the time of that last event or row.
+  - Each fact is counted at its own time. From the log: posts by you (the human and clients), by
+    members and by the daemon (`system`); jobs that ended, those that exited non-zero and those
+    stopped at their time limit; leads and workers added and retired (a client is the human's own
+    session, so it is not counted); threads created. The last post of a lead or a worker and the
+    daemon's `[health]` and `[budget]` posts are quoted, each as one line cut to 200 characters.
+  - Runs, model calls, tokens and cost come from the ledger, which is given only the window's
+    trace rows: `runs.started` counts the runs whose `run_started` is in the window, the ends
+    (`done`, `error`, `interrupted`, `held`) the runs whose `run_settled` is, and calls, tokens and
+    cost the calls made in it. So a run that started before the window and ended in it is not among
+    the runs started; its end is counted, and so are the calls it made in the window, not those
+    before. The ledger books a row only to a run it has seen start, so the rows are given with the
+    `run_started` of the run that was open at the window's start before them (`traceSince`).
+    `tokens_in` is the input side: input, cache-read and cache-write tokens.
+  - The state is the first of these that holds: `archived`; `working`, a member is in a run;
+    `waits for you`, a post that wakes the human is newer than the last post of the human or a
+    client in its thread (`waitsOnHuman` in `retire.ts`, the rule the thread archive uses);
+    `on hold`, an active member is held at a usage limit (`Holds`); `working` again, a member has a
+    run still to come (`due`); `finished`, a run has started on the board at some time; else
+    `idle`. `BoardRuntime.recap` gathers the four facts no row of the window says (members in a
+    run, held, `due`, whether any trace has a row).
+  - `BoardStore.traceSince` reads of each trace only the rows of the window (`at_ms >= ?`) and
+    that `run_started`, so the rest of a long trace is not parsed. Measured twice on a made-up
+    board of 30,040 trace rows with 36 in the window: 170 and 183 ms to read and count the whole
+    traces, 11 and 12 ms the window's rows. Nearly all of the 11 ms is the look at every row's
+    time, since there is no index on `at_ms`: a board with no row in the window costs the same.
+  - `board.recap {since_ms, board?}` answers `{since_ms, now_ms, boards, total}`, `total` being
+    runs started, model calls and cost over the boards listed. With `board` it reads that board
+    alone (`BOARD_NOT_FOUND` for one that is not there). The CLI sends `since_ms` as now less
+    `--hours` (12 by default; a number above 0, fractions allowed) and prints a block per board,
+    leaving out a line whose counts are all 0, then the totals; `--json` prints the answer as it
+    came. With no board in the window it prints `nothing happened on any board in the last 12 hours`.
 - **Health** (`#health`, `reportSilent` in `board.ts`): a `[health]` system post about a member wakes
   only its owner, or the human when it has none or its owner is retired: in `#general` for an owner
   that is a member; for the human, in `#main` for a lead, else in the thread of what started the run.
@@ -1646,6 +1685,7 @@ and runs the real `cat`. The setting is off by default, so no other test's daemo
 | Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.usage`, `board.budget`, `board.branches` |
 | Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.budget`, `board.attention`, `board.seen`, `board.branches` |
 | Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.budget`, `board.branches`, `board.search` |
+| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.recap`, `board.budget`, `board.branches` |
 | Members | `member.add`, `member.retire`, `member.tool` (member token only)                                                          |
 | Jobs    | `job.list`, `job.read`, `job.stop` (the human's job control, section 7)                                                   |
 | Traces  | `trace.events`, `trace.subscribe`                                                                                         |
@@ -1661,6 +1701,8 @@ Notifications: `thread.event`, `thread.delta`, `thread.snapshot`, `board.event`,
 `board.search {text, board?, author?, since_ms?, limit?, all?}` reads only (section 7, Search) and is
 answered `{results, total}`. Like every method but `member.tool` it is the owner's: a member token is
 refused.
+`board.recap {since_ms, board?}` reads and changes nothing (section 7, Recap). Like `board.cost` it
+is the owner's: a member token is refused, as for every method but `member.tool`.
 
 **Transports:** the Unix socket (newline-framed JSON-RPC, mode 0600, no token), and, when the config
 has `[server] http = "host:port"`, the network door in `daemon/http.ts`. A socket connection whose
@@ -1729,6 +1771,7 @@ daemon board usage [--days <n>] [--json]     # tokens and cost over every board:
 daemon notify test     # runs `[notify] command` once with a made-up notice, in front of the human
 daemon attention [--json]  ·  daemon attention clear [<board>]     # what waits for the human, over every board
 daemon board export <board> [--out <file> [--force]]     # the whole board as one Markdown document
+daemon recap [--hours <n>] [--board <board>] [--json]     # what each board did in the last n hours (default 12)
 daemon setup [claude|service [--remove]]
 daemon board pin <board> <seq>  ·  daemon board unpin <board> <seq>
 daemon board thread new <board> <slug> [--title <t>] [--participants <h,h|all>]     # default: all
@@ -2191,6 +2234,22 @@ the plugin is installed, and prints the version and commit it installed.
   when given `--include-partial-messages`, as Claude Code does: each text message streamed before
   its `assistant` line, and a `stream` step that streams with no message; so every fake-`claude`
   test runs with deltas on.
+- The recap. The pure function on board events and traces written by hand
+  (`src/board/recap.test.ts`): every count; an event and a model call exactly at the window's start
+  and a millisecond before it; a board that only a trace row puts in the window; a run that started
+  before the window and ended in it; each state, and which comes first when two hold; the order of
+  the boards and their sums; the cut of a quoted post, by code point. The store's read of the
+  window on a made-up board of 30,040 trace rows: it gives the rows that the same cut of the whole
+  traces gives, and the same recap; the test prints what each read took (about 170 ms for the whole
+  traces and 11 ms for the window when it was written) and asserts no time. `daemon recap` through the CLI against the
+  handler, with the fake model (`src/cli/recap.test.ts`): two boards with real runs (a command that
+  exits 3, a failed run, a retire, a lead's report, a new thread), the exact text with the times
+  replaced; `--board`, `--hours` and `--json`, parsed by the result's schema; an empty window, with
+  no board and with boards; a board that is not there (exit 1); a board whose run the test holds
+  open (`working`), then `finished`, then `archived`; a member held at a usage limit, its rows
+  written to the store by hand and read by a hub that loads the board (`on hold`); the usage
+  errors, exit 2; and that the fake model got no request, and no log a row, from any recap. A
+  member token is refused `board.recap` (`src/daemon/http.test.ts`).
 - `node scripts/baseline.mjs trivial|real|accuracy|accuracy-easy [--driver claude|daemon] [--model <m>]
   [--home <dir>] [--out <file>]`: runs one fixed board on a scratch daemon with its own home and
   port (7711), checks that the work was done, and prints the ledger with its shell line, then per
@@ -2357,3 +2416,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-25 | The ledger says how full each member's context was: `prompt_last` and `prompt_max` per run and per member (one call's input, cache-read and cache-write tokens together). `daemon board cost` shows the last as a `prompt` column and names each member whose largest was more |
 | 2026-12-25 | `[power] keep_awake = true` keeps the computer from sleeping while members work: the daemon holds a `systemd-inhibit` child while a member of any board is in a run or a board's job runs, or a member on hold runs again by itself within 6 hours, and releases it 60 s after the last work. The child's standard input is a pipe the daemon holds, so the inhibitor ends with the daemon, `kill -9` included. `daemon daemon status` shows `keep_awake` |
 | 2026-12-25 | `daemon doctor [--json]` checks the install and says how to fix what is wrong: Node, the build's id, the config (never its values), the state folder, the database (read-only `quick_check`, schema, boards), the daemon's build, `claude`, `git`, desktop notifications, the service, the session plugin and free disk space. It changes nothing and needs no daemon; exit 1 when a check failed |
+| 2026-12-25 | `daemon recap [--hours <n>] [--board <board>] [--json]` (`board.recap`) says what each board did in the last n hours, 12 by default, and its state now (`working`, `waits for you`, `on hold`, `finished`, `idle`, `archived`): posts by whom, runs started and how runs ended, the model calls, tokens and cost of the window, jobs, members, threads, the last post of a member and the daemon's `[health]` and `[budget]` posts, then the totals. It is read from the logs; no model is called and nothing is kept. Each fact is counted at its own time, so a run that started before the window and ended in it counts by its end and by the calls it made in the window. Only the window's trace rows are read (`BoardStore.traceSince`): about 11 ms where the whole traces of a made-up board of 30,040 rows took about 175 ms |
