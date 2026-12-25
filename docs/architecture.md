@@ -1299,6 +1299,20 @@ the tests' daemons have none, so they never show one.
     `fallback_model`, else the top-level one.
   - `fatal` never falls back.
 - **Cost:** OpenRouter is asked for usage accounting, and `usage.cost_usd_micros` holds the real cost.
+- **Prompt cache:** a request for an Anthropic model through OpenRouter carries one top-level
+  `cache_control: {type: "ephemeral"}` (`wantsPromptCache`). Such a model caches nothing unless
+  asked, and with the field the provider caches the prompt up to its last block and reads what the
+  request before cached.
+  - Other models cache by themselves, and a server that does not know the field may refuse the
+    request, so nothing is sent elsewhere. A provider's `prompt_cache = true` sends it for every
+    model of that provider, `false` for none.
+  - The cache matches a request by its start. A member's messages are a pure reading of its
+    append-only trace, and its tools and system message are the same from call to call, so every
+    call starts with the whole call before it (`board/prefix.test.ts` holds that, in a run and
+    across runs). A compaction starts a new prefix.
+  - `usage.cache_read` is `prompt_tokens_details.cached_tokens` and `usage.cache_write` is
+    `cache_write_tokens`; both are taken to be parts of `prompt_tokens`, and `usage.input` is the
+    rest.
 
 ## 9. Context and compaction (`project.ts`, `loop.ts`, `board.ts`)
 
@@ -1938,3 +1952,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-22 | `daemon board branches` lists the worktrees and branches of a board's members with what is unmerged, the size and the merge command. `[projects."<folder>"] worktree_setup` runs a command in each new worktree, to share packages between them |
 | 2026-12-22 | `daemon setup service` installs a systemd user service that starts the daemon at login and again after a failure; `daemon daemon restart` of such a daemon goes through systemd |
 | 2026-12-22 | `scripts/first-install.sh` goes from a fresh clone to a `daemon` command: the pinned Node (checked against its published SHA-256), the build and the launcher. GitHub Actions runs the typecheck and the unit tests on `main` and on pull requests |
+| 2026-12-25 | The daemon's own driver asks for prompt caching where it is needed: a request for an Anthropic model through OpenRouter carries `cache_control`, a provider's `prompt_cache` turns it on or off elsewhere, and tokens written to the cache are counted (`usage.cache_write`). A test holds that a member's every model call starts with the whole call before it |

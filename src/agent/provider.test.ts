@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { startFakeModel } from "../../test/helpers/fake-model.js";
 import type { FakeModel } from "../../test/helpers/fake-model.js";
 import { nativeParts } from "../proto/events.js";
-import { ProviderAborted, ProviderError, streamChat } from "./provider.js";
+import { ProviderAborted, ProviderError, streamChat, wantsPromptCache } from "./provider.js";
 import type { ChatRequest } from "./provider.js";
 
 type Delta = { kind: "text" | "thinking"; index: number; delta: string };
@@ -209,6 +209,15 @@ describe("streamChat with the fake model", () => {
     expect(r.usage.cache_read).toBe(30);
   });
 
+  it("counts the tokens written to the cache apart from the input", async () => {
+    fake.enqueue({ text: "x", usage: { prompt_tokens: 100, completion_tokens: 20, cached_tokens: 50, cache_write_tokens: 30 } });
+    fake.enqueue({ text: "x", usage: { prompt_tokens: 10, completion_tokens: 1, cached_tokens: 8, cache_write_tokens: 30 } });
+    const r = await streamChat(req(fake.url));
+    expect(r.usage).toEqual({ input: 20, output: 20, cache_read: 50, cache_write: 30, reasoning: 0, cost_usd_micros: 0 });
+    const over = await streamChat(req(fake.url));
+    expect(over.usage).toMatchObject({ input: 0, cache_read: 8, cache_write: 30 });
+  });
+
   it("gives empty usage when the server sends none", async () => {
     await withRaw(
       (res) => {
@@ -278,6 +287,28 @@ describe("streamChat with the fake model", () => {
     const recorded = fake.requests[0];
     expect(recorded?.headers["authorization"]).toBeUndefined();
     expect(recorded?.body).not.toHaveProperty("tools");
+  });
+
+  it("asks for the prompt to be cached only where the provider is set to, and sends nothing of it otherwise", async () => {
+    fake.enqueue({ text: "x" }, { text: "x" }, { text: "x" });
+    await streamChat(req(fake.url, { provider: { id: "p", url: fake.url, promptCache: true } }));
+    await streamChat(req(fake.url, { provider: { id: "p", url: fake.url, promptCache: false }, upstream: "anthropic/claude-haiku-5.5" }));
+    await streamChat(req(fake.url, { upstream: "anthropic/claude-haiku-5.5" }));
+    expect(fake.requests[0]?.body.cache_control).toEqual({ type: "ephemeral" });
+    expect(fake.requests[1]?.body).not.toHaveProperty("cache_control");
+    expect(fake.requests[2]?.body).not.toHaveProperty("cache_control");
+  });
+
+  it("by itself asks only for an Anthropic model through OpenRouter", () => {
+    const openRouter = { id: "openrouter", url: "https://openrouter.ai/api/v1/chat/completions" };
+    const other = { id: "gw", url: "https://gw.example/v1/chat/completions" };
+    expect(wantsPromptCache(openRouter, "anthropic/claude-haiku-5.5")).toBe(true);
+    expect(wantsPromptCache(openRouter, "~anthropic/claude-sonnet-latest")).toBe(true);
+    expect(wantsPromptCache(openRouter, "openai/gpt-5.6")).toBe(false);
+    expect(wantsPromptCache(openRouter, "google/anthropic/x")).toBe(false);
+    expect(wantsPromptCache(other, "anthropic/claude-haiku-5.5")).toBe(false);
+    expect(wantsPromptCache({ ...openRouter, promptCache: false }, "anthropic/claude-haiku-5.5")).toBe(false);
+    expect(wantsPromptCache({ ...other, promptCache: true }, "any-model")).toBe(true);
   });
 
   // ---------------------------------------------------------------- errors

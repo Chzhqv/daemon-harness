@@ -91,6 +91,19 @@ function isOpenRouter(url: string): boolean {
   return /(^|\.|\/\/)openrouter\.ai\//.test(url);
 }
 
+/**
+ * Whether the request carries `cache_control`, which asks the provider to cache the prompt up to its
+ * last block and to read what an earlier request cached.
+ *
+ * An Anthropic model caches nothing unless the request asks, and OpenRouter takes the one top-level
+ * field for it. Other models cache by themselves, and a server that does not know the field may
+ * refuse the request, so nothing is sent elsewhere unless the provider's `prompt_cache` says so.
+ */
+export function wantsPromptCache(provider: ProviderConfig, upstream: string): boolean {
+  if (provider.promptCache !== undefined) return provider.promptCache;
+  return isOpenRouter(provider.url) && /^~?anthropic\//.test(upstream);
+}
+
 export class ProviderAborted extends Error {
   constructor(message = "request aborted") {
     super(message);
@@ -136,9 +149,13 @@ function parseUsage(raw: unknown): Usage {
   const usage = emptyUsage();
   const prompt = count(raw["prompt_tokens"]);
   const details = raw["prompt_tokens_details"];
+  // `prompt_tokens` is the whole input; what was read from the cache and what was written to it are
+  // parts of it (`cache_write_tokens` comes only from providers that price a cache write).
   const cached = isRecord(details) ? count(details["cached_tokens"]) : 0;
-  usage.input = Math.max(0, prompt - cached);
+  const written = isRecord(details) ? count(details["cache_write_tokens"]) : 0;
+  usage.input = Math.max(0, prompt - cached - written);
   usage.cache_read = cached;
+  usage.cache_write = written;
   usage.output = count(raw["completion_tokens"]);
   const out = raw["completion_tokens_details"];
   if (isRecord(out)) usage.reasoning = count(out["reasoning_tokens"]);
@@ -193,6 +210,7 @@ export async function streamChat(request: ChatRequest): Promise<ChatResult> {
       else body["reasoning_effort"] = request.effort;
     }
     if (request.maxOutput !== undefined) body["max_tokens"] = request.maxOutput;
+    if (wantsPromptCache(provider, request.upstream)) body["cache_control"] = { type: "ephemeral" };
     if (request.tools.length > 0) {
       body["tools"] = request.tools.map((t) => ({
         type: "function",

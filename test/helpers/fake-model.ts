@@ -17,7 +17,7 @@ export interface ScriptedTurn {
   /** Default: tool_calls if toolCalls is non-empty, else stop. */
   finishReason?: "stop" | "tool_calls" | "length" | "content_filter";
   /** Default {prompt_tokens: 10, completion_tokens: 5}. */
-  usage?: { prompt_tokens: number; completion_tokens: number; cached_tokens?: number; cost?: number };
+  usage?: { prompt_tokens: number; completion_tokens: number; cached_tokens?: number; cache_write_tokens?: number; cost?: number };
   /** When set and not 200: reply with this HTTP status and a JSON error body, no stream. */
   status?: number;
   /** The response stops after its first chunk until this resolves. */
@@ -119,7 +119,10 @@ function buildChunks(turn: ScriptedTurn, includeUsage: boolean): { chunks: Chunk
         prompt_tokens: usage.prompt_tokens,
         completion_tokens: usage.completion_tokens,
         total_tokens: usage.prompt_tokens + usage.completion_tokens,
-        prompt_tokens_details: { cached_tokens: usage.cached_tokens ?? 0 },
+        prompt_tokens_details: {
+          cached_tokens: usage.cached_tokens ?? 0,
+          ...(usage.cache_write_tokens !== undefined ? { cache_write_tokens: usage.cache_write_tokens } : {}),
+        },
         ...(usage.cost !== undefined ? { cost: usage.cost } : {}),
       },
     });
@@ -166,7 +169,10 @@ function nonStreamBody(turn: ScriptedTurn): unknown {
       prompt_tokens: usage.prompt_tokens,
       completion_tokens: usage.completion_tokens,
       total_tokens: usage.prompt_tokens + usage.completion_tokens,
-      prompt_tokens_details: { cached_tokens: usage.cached_tokens ?? 0 },
+      prompt_tokens_details: {
+        cached_tokens: usage.cached_tokens ?? 0,
+        ...(usage.cache_write_tokens !== undefined ? { cache_write_tokens: usage.cache_write_tokens } : {}),
+      },
       ...(usage.cost !== undefined ? { cost: usage.cost } : {}),
     },
   };
