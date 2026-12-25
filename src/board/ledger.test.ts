@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import type { TraceEnvelope, TraceEvent } from "../proto/board.js";
+import { BoardLedgerSchema, type TraceEnvelope, type TraceEvent } from "../proto/board.js";
 import type { Usage } from "../proto/events.js";
 import { renderLedger } from "../cli/board.js";
 import { boardLedger, failureKind, memberRuns, onlyReads, startsWithCd } from "./ledger.js";
@@ -194,6 +194,111 @@ describe("the board ledger", () => {
     expect(r).toMatchObject({ calls: 1, input: 900, output: 40, cost_usd_micros: 100, compactions: 1 });
   });
 
+  it("says how much each call gave the model to read: the last call's size, and the largest", () => {
+    // usage(input, cache write, cache read, output): a call's prompt is the first three together.
+    const lead = trace("lead", [
+      [1000, started(1)],
+      [1100, said(1, usage(100, 400, 0, 10))], // 500
+      [1200, said(1, usage(20, 80, 500, 10))], // 600
+      [1300, { type: "run_settled", run: 1, reason: "done", cursor: 1 }],
+      [2000, started(2)],
+      [2100, said(2, usage(30, 70, 800, 10))], // 900
+      [2200, { type: "compacted", run: 2, summary: "s", model: "m", usage: usage(50, 0, 900, 40), tokens_before: 950 }], // 950: the call that compacts
+      [2300, said(2, usage(120, 180, 0, 10))], // 300: small again
+      [2400, said(2, usage(0, 0, 0, 0, 5))], // a row with only a cost is no call
+      [2500, { type: "run_settled", run: 2, reason: "done", cursor: 2 }],
+      [3000, started(3)], // a run with no call yet
+    ]);
+    const w1 = trace("w1", [
+      [1500, started(1)],
+      [1600, said(1, usage(10, 0, 40, 5))], // 50
+    ]);
+    const l = boardLedger(1, [
+      { handle: "lead", driver: "daemon", trace: lead },
+      { handle: "w1", driver: "daemon", trace: w1 },
+      { handle: "idle", driver: "daemon", trace: [] },
+    ]);
+    expect(l.runs.map((r) => [r.handle, r.run, r.prompt_last, r.prompt_max])).toEqual([
+      ["lead", 1, 600, 600],
+      ["w1", 1, 50, 50],
+      ["lead", 2, 300, 950],
+      ["lead", 3, 0, 0],
+    ]);
+    // A member: its last run that says a prompt's size, and the largest of all its runs.
+    expect(l.members.map((m) => [m.handle, m.prompt_last, m.prompt_max])).toEqual([
+      ["lead", 300, 950],
+      ["w1", 50, 50],
+    ]);
+    expect(l.total).not.toHaveProperty("prompt_last");
+
+    const table = renderLedger(l);
+    const cells = (line: string): string[] => line.trim().split(/\s{2,}/);
+    const prompt = cells(table[0]!).indexOf("prompt");
+    expect(cells(table[0]!).slice(prompt - 1, prompt + 2)).toEqual(["output", "prompt", "cost"]);
+    // Every number column is as wide as its widest cell, so a row's cells line up with the head's.
+    const at = table[0]!.indexOf("prompt") + "prompt".length;
+    const column = (line: string): string => line.slice(0, at).trim().split(/\s+/).at(-1)!;
+    expect(table.slice(1, 5).map(column)).toEqual(["600", "50", "300", "0"]);
+    expect(table.slice(5, 7).map(column)).toEqual(["300", "50"]); // each member's row
+    expect(table[7]!.slice(table[0]!.indexOf("prompt"), at).trim()).toBe(""); // the board's row has none
+    expect(table.at(-2)).toBe("largest prompt: @lead 950");
+  });
+
+  it("takes a prompt's size only from a row that is one model call", () => {
+    // A Claude Code turn's calls that had no line of their own come as one row with their tokens
+    // together and no message id: thousands of tokens that no single call read.
+    const named = (run: number, u: Usage, id: string): TraceEvent => ({ ...said(run, u), message_id: id });
+    const t = trace("lead", [
+      [1000, started(1)],
+      [1100, named(1, usage(10, 90, 400, 5), "m1")], // 500
+      [1200, said(1, usage(30, 270, 2700, 0))], // 3,000 over several calls
+      [1300, { type: "run_settled", run: 1, reason: "done", cursor: 1 }],
+      [2000, started(2)],
+      [2100, said(2, usage(40, 360, 3600, 0))], // a run with no named call at all
+    ]);
+    const claude = boardLedger(1, [{ handle: "lead", driver: "claude", trace: t }]);
+    expect(claude.runs.map((r) => [r.run, r.calls, r.prompt_last, r.prompt_max])).toEqual([
+      [1, 2, 500, 500],
+      [2, 1, 0, 0],
+    ]);
+    // The member's size is the last one known, not the 0 of the run that says none.
+    expect(claude.members[0]).toMatchObject({ prompt_last: 500, prompt_max: 500 });
+    // A daemon member's every row is one call of the provider.
+    const daemon = boardLedger(1, [{ handle: "lead", driver: "daemon", trace: t }]);
+    expect(daemon.runs.map((r) => [r.run, r.prompt_last, r.prompt_max])).toEqual([
+      [1, 3000, 3000],
+      [2, 4000, 4000],
+    ]);
+  });
+
+  it("reads a ledger from a daemon that does not count prompt sizes yet, as zeros", () => {
+    const t = trace("lead", [
+      [1000, started(1)],
+      [1100, said(1, usage(100, 400, 0, 10))],
+    ]);
+    const counted = boardLedger(1, [{ handle: "lead", driver: "daemon", trace: t }]);
+    expect(counted.runs[0]).toMatchObject({ prompt_last: 500, prompt_max: 500 });
+    // As an older daemon sends it: the same ledger without the two fields.
+    const without = (o: object): object => Object.fromEntries(Object.entries(o).filter(([k]) => k !== "prompt_last" && k !== "prompt_max"));
+    const read = BoardLedgerSchema.parse({ ...counted, runs: counted.runs.map(without), members: counted.members.map(without) });
+    expect(read.runs[0]).toMatchObject({ calls: 1, input: 100, prompt_last: 0, prompt_max: 0 });
+    expect(read.members[0]).toMatchObject({ prompt_last: 0, prompt_max: 0 });
+    const table = renderLedger(read);
+    expect(table[0]).toMatch(/\soutput\s+prompt\s+cost\s/);
+    expect(table.some((line) => line.startsWith("largest prompt"))).toBe(false);
+  });
+
+  it("has no line of largest prompts when no member's context was ever larger than it is now", () => {
+    const t = trace("lead", [
+      [1000, started(1)],
+      [1100, said(1, usage(100, 400, 0, 10))],
+      [1200, said(1, usage(20, 80, 500, 10))],
+    ]);
+    const table = renderLedger(boardLedger(1, [{ handle: "lead", driver: "daemon", trace: t }]));
+    expect(table.some((line) => line.startsWith("largest prompt"))).toBe(false);
+    expect(table.at(-1)).toMatch(/^shell: /);
+  });
+
   it("leaves out the tokens of a call that an older trace recorded twice, and keeps its cost", () => {
     const t = trace("lead", [
       [1000, started(1)],
@@ -224,8 +329,8 @@ describe("the board ledger", () => {
     ]);
     expect(l.total).toMatchObject({ runs: 5, calls: 15, input: 30, cache_write: 57449, cache_read: 396639, cost_usd_micros: 16857 });
     const table = renderLedger(l);
-    expect(table[0]).toMatch(/^member\s+run\s+model\s+calls\s+tools\s+exit\s+killed\s+refused\s+input\s+cache write\s+cache read\s+output\s+cost\s+time\s+outcome$/);
+    expect(table[0]).toMatch(/^member\s+run\s+model\s+calls\s+tools\s+exit\s+killed\s+refused\s+input\s+cache write\s+cache read\s+output\s+prompt\s+cost\s+time\s+outcome$/);
     expect(table.at(-1)).toMatch(/^shell: 0 commands; 0 only read or search; 0 start with cd; 0 ran over 60 s; 0 repeat an earlier one$/);
-    expect(table.at(-2)).toMatch(/^b1\s+all\s+15\s+0\s+0\s+0\s+0\s+30\s+57,449\s+396,639\s+\d+\s+\$0\.0169\s+[\d.]+s\s+5 runs$/);
+    expect(table.find((line) => line.startsWith("b1 "))).toMatch(/^b1\s+all\s+15\s+0\s+0\s+0\s+0\s+30\s+57,449\s+396,639\s+\d+\s+\$0\.0169\s+[\d.]+s\s+5 runs$/);
   });
 });

@@ -191,6 +191,8 @@ function readMember(member: LedgerMember, now: number): { runs: LedgerRun[]; she
     model: string,
     usage: { input: number; cache_read: number; cache_write: number; output: number; cost_usd_micros: number },
     old = false,
+    /** The row is one model call, so its input side is one prompt. A Claude Code row without a message id can hold several calls' tokens together. */
+    one = true,
   ): void => {
     const r = runs.get(run);
     if (r === undefined) return; // a row of no run we know: nothing to book it to
@@ -205,6 +207,11 @@ function readMember(member: LedgerMember, now: number): { runs: LedgerRun[]; she
       lastCall.set(run, key);
       r.calls += 1;
       reply.call = true;
+      // What the model was given to read at this call: how full the member's context was.
+      if (one) {
+        r.prompt_last = inputSide;
+        r.prompt_max = Math.max(r.prompt_max, inputSide);
+      }
     }
     r.input += usage.input;
     r.cache_read += usage.cache_read;
@@ -264,6 +271,8 @@ function readMember(member: LedgerMember, now: number): { runs: LedgerRun[]; she
           cache_write: 0,
           output: 0,
           cost_usd_micros: 0,
+          prompt_last: 0,
+          prompt_max: 0,
           outcome: "running",
           resumed: e.trigger.kind === "resumed",
           model_switches: 0,
@@ -272,14 +281,18 @@ function readMember(member: LedgerMember, now: number): { runs: LedgerRun[]; she
         });
         open = runs.get(e.run);
         break;
-      case "assistant_message":
-        count(when, e.run, e.model, e.usage, member.driver === "claude" && e["message_id"] === undefined);
+      case "assistant_message": {
+        // A Claude Code row names its model call by a message id. One without (the calls of a turn
+        // that had no line of their own, or a trace from before ids were kept) is no single call.
+        const unnamed = member.driver === "claude" && e["message_id"] === undefined;
+        count(when, e.run, e.model, e.usage, unnamed, !unnamed);
         for (const c of e.content) {
           if (c.type !== "tool_call") continue;
           const call = readCall(c.code);
           if (call !== null) calls.set(c.id, { ...call, at_ms, before });
         }
         break;
+      }
       case "compacted": {
         count(when, e.run, e.model, e.usage);
         const r = runs.get(e.run);
@@ -313,13 +326,16 @@ export function boardLedger(board: BoardId, members: readonly LedgerMember[], no
   countRepeats(read.flatMap((m) => m.shell)); // over the whole board: one member repeating another's command counts
   const runs = read.flatMap((m) => m.runs).sort((a, b) => a.started_ms - b.started_ms || a.handle.localeCompare(b.handle) || a.run - b.run);
   const total = { ...emptyTotals(), errors: 0, interrupted: 0, held: 0, running: 0, resumed: 0 };
-  const perMember = new Map<Handle, LedgerTotals & { handle: Handle; driver: string | null; model: string | null }>();
-  for (const m of members) perMember.set(m.handle, { handle: m.handle, driver: m.driver, model: null, ...emptyTotals() });
+  const perMember = new Map<Handle, LedgerTotals & { handle: Handle; driver: string | null; model: string | null; prompt_last: number; prompt_max: number }>();
+  for (const m of members) perMember.set(m.handle, { handle: m.handle, driver: m.driver, model: null, ...emptyTotals(), prompt_last: 0, prompt_max: 0 });
   for (const r of runs) {
     addRun(total, r, now);
     const m = perMember.get(r.handle)!;
     addRun(m, r, now);
     if (r.model !== null) m.model = r.model;
+    // The runs come oldest first, so the last one that says a prompt's size says how full the member's context is now.
+    if (r.prompt_last > 0) m.prompt_last = r.prompt_last;
+    m.prompt_max = Math.max(m.prompt_max, r.prompt_max);
     if (r.outcome === "error") total.errors += 1;
     if (r.outcome === "interrupted") total.interrupted += 1;
     if (r.outcome === "held") total.held += 1;
