@@ -728,6 +728,8 @@ export const AttentionItemSchema = z.looseObject({
   text: z.string(),
   /** For a hold: when the member goes on by itself (ms); null: only a post that wakes it does, or it is a post. */
   resumes_ms: Count.nullable(),
+  /** The post's author has been retired since it wrote: an answer cannot wake it. False for a hold. */
+  from_retired: z.boolean().default(false),
 });
 export type AttentionItem = z.infer<typeof AttentionItemSchema>;
 

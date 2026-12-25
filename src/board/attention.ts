@@ -5,14 +5,15 @@
  *
  * Two things wait for the human:
  * - a post that woke them and that they have not answered: no post of theirs (or of a client, their
- *   own session) is newer in its thread. It is the rule a topic thread is kept open by
- *   (`threadSettled`);
- * - a member on hold at a usage limit, which no post says.
+ *   own session) is newer in its thread. A topic thread is kept open by the same test
+ *   (`threadSettled`), but only by that one: a post the human has marked seen, or one that was
+ *   superseded, leaves this list and still keeps its thread open until the human posts in it;
+ * - a member on hold at a usage limit. The daemon says each hold in a `[health]` post, which wakes
+ *   nobody, so no post that woke the human says it.
  *
  * A post is a message: it leaves the list once answered, or once the human has seen it
- * (`human_seen`). A hold is a state and no event of the board, so no board seq says "seen" of it:
- * it is listed for as long as it lasts, until the member runs again, is retired, or its limit
- * resets.
+ * (`human_seen`). A hold is a state that ends by itself, so it cannot be marked seen: it is listed
+ * for as long as it lasts, until the member runs again, is retired, or its limit resets.
  */
 import { HUMAN, type BoardSeq, type Handle, type AttentionItem, type PostView, type TraceEvent } from "../proto/board.js";
 import type { BoardFold } from "./fold.js";
@@ -59,12 +60,13 @@ export function boardAttention(fold: BoardFold, settleOf: (handle: Handle) => La
     at_ms: p.at_ms,
     text: p.body,
     resumes_ms: null,
+    from_retired: fold.members.get(p.author)?.retired != null,
   }));
   for (const m of fold.activeMembers()) {
     if (m.permission === "client" || working(m.handle)) continue;
     const hold = openHold(settleOf(m.handle), now);
     if (hold === null) continue;
-    items.push({ board: fold.id, title: fold.title, kind: "hold", from: m.handle, thread: null, seq: hold.through, at_ms: hold.since_ms, text: hold.error, resumes_ms: hold.until_ms });
+    items.push({ board: fold.id, title: fold.title, kind: "hold", from: m.handle, thread: null, seq: hold.through, at_ms: hold.since_ms, text: hold.error, resumes_ms: hold.until_ms, from_retired: false });
   }
   return items.sort((a, b) => a.at_ms - b.at_ms || a.seq - b.seq);
 }
