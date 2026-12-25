@@ -21,6 +21,7 @@ import { notifyTest } from "./notify.js";
 import { attentionClear, attentionList } from "./attention.js";
 import { BACKUP_KEEP, backup, backupList, backupVerify } from "./backup.js";
 import { doctor, realFacts } from "./doctor.js";
+import { bashCompletion, completeBoards } from "./completion.js";
 
 const USAGE = `usage:
   daemon daemon run
@@ -75,7 +76,8 @@ set up for this user:
   daemon setup claude [--remove]     (the plugin that puts your own Claude Code sessions on boards)
   daemon setup service [--remove]     (a systemd user service: the daemon starts when you log in)
   daemon notify test     (runs \`[notify] command\` once with a made-up notice, and shows what it prints and how it ends)
-  daemon doctor [--json]     (checks this install, one line a check, and says how to fix what is wrong; changes nothing)`;
+  daemon doctor [--json]     (checks this install, one line a check, and says how to fix what is wrong; changes nothing)
+  daemon completion bash     (prints the tab completion script for bash; the README says where to put it)`;
 
 /** Set by the commands that stay attached: when their reader goes away (`| head`) they stop quietly. */
 let exitOnClosedStdout = false;
@@ -122,7 +124,9 @@ type Parsed =
   | { kind: "job-stop"; board: BoardId; job: number; reason?: string }
   | { kind: "backup"; dir?: string; keep: number; json: boolean }
   | { kind: "backup-list"; dir?: string; json: boolean }
-  | { kind: "backup-verify"; file: string };
+  | { kind: "backup-verify"; file: string }
+  | { kind: "completion" }
+  | { kind: "complete"; what: string };
 
 type FlagKind = "bool" | "value";
 
@@ -272,13 +276,15 @@ function parseMonitor(rest: readonly string[]): Parsed {
 }
 
 function parseThread(rest: readonly string[]): Parsed {
-  const [idText, verb, ...tail] = rest;
+  // The flags are read first, as every other command reads them. Completion offers --json from
+  // `daemon thread` on, so `daemon thread --json t1 show` must be taken.
+  const { flags, positionals } = scanArgs(rest, new Map([["--json", "bool"]]));
+  const [idText, verb, ...more] = positionals;
   if (idText === undefined) throw new UsageError("thread needs an id, then show");
   const id = parseThreadId(idText);
   if (id === null) throw new UsageError(`not a thread id: ${idText}`);
   if (verb !== "show") throw new UsageError(`thread ${idText} needs the command show`);
-  const { flags, positionals } = scanArgs(tail, new Map([["--json", "bool"]]));
-  expectNoArgs(positionals);
+  expectNoArgs(more);
   return { kind: "thread-show", id, json: flags.has("--json") };
 }
 
@@ -779,6 +785,15 @@ function parseNotify(rest: readonly string[]): Parsed {
   return { kind: "notify-test" };
 }
 
+function parseCompletion(rest: readonly string[]): Parsed {
+  const { positionals } = scanArgs(rest, new Map());
+  const [shell, ...more] = positionals;
+  if (shell === undefined) throw new UsageError("completion needs a shell: bash");
+  if (shell !== "bash") throw new UsageError(`unknown completion shell ${shell}: the only one is bash`);
+  expectNoArgs(more);
+  return { kind: "completion" };
+}
+
 function parse(argv: readonly string[]): Parsed {
   const [command, ...rest] = argv;
   switch (command) {
@@ -817,6 +832,12 @@ function parse(argv: readonly string[]): Parsed {
       return parseAttention(rest);
     case "backup":
       return parseBackup(rest);
+    case "completion":
+      return parseCompletion(rest);
+    // Hidden: the completion script calls it at Tab. No command line of it is a usage error,
+    // since an error would be printed into the line the user is typing.
+    case "__complete":
+      return { kind: "complete", what: rest[0] ?? "" };
     case "member-tool": {
       const [name, args, ...more] = rest;
       if (name === undefined || name.startsWith("-")) throw new UsageError("member-tool needs a tool name, e.g. member-tool board_read '{}'");
@@ -966,6 +987,11 @@ export async function main(argv: string[], output: Output): Promise<number> {
       return backupList(paths, { json: parsed.json, ...(parsed.dir !== undefined ? { dir: parsed.dir } : {}) }, output);
     case "backup-verify":
       return backupVerify({ file: parsed.file }, output);
+    case "completion":
+      output.out(bashCompletion());
+      return 0;
+    case "complete":
+      return parsed.what === "boards" ? completeBoards(paths, output) : 0;
     case "setup": {
       const setup = claudeSetup(paths);
       if (parsed.target === null) {

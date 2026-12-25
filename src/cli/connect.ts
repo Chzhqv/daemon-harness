@@ -43,6 +43,14 @@ export async function connectDaemon(
     if (code === "ENOENT" || code === "ECONNREFUSED") throw new NoDaemon(NO_DAEMON_MESSAGE);
     throw err;
   }
+  return openSession(socket, onNotification);
+}
+
+/**
+ * Runs the `initialize` handshake on a socket that is connected to the daemon. When it fails, the
+ * client is closed before the error goes out.
+ */
+export async function openSession(socket: Socket, onNotification?: (method: string, params: unknown) => void): Promise<Session> {
   const client = new RpcClient(socket, onNotification);
   try {
     const reply = await client.call("initialize", {
