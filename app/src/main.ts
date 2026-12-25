@@ -705,7 +705,12 @@ function openTab(tab: Tab): void {
     }, 10_000);
   }
   if (tab === "jobs") void readJobs();
-  if (tab === "branches") void readBranches(true);
+  if (tab === "branches") {
+    // A member may have been retired just before, from the Members tab, and its clean worktree
+    // not be removed yet: the reads go on as after a retire seen here, while one awaits removal.
+    tabs.branchesSettle = BRANCH_SETTLE_READS;
+    void readBranches(true);
+  }
   renderTabs();
 }
 

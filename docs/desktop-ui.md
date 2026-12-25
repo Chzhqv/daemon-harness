@@ -88,7 +88,8 @@ and stop its jobs, without a terminal.
   worktree for `board.branches`, so the tab reads it when it opens, on **Refresh**, and when a
   member is added or retired while it is open, one read at a time. What a member commits meanwhile
   shows at the next of these. A retire's event comes before the daemon has stopped the member's
-  runs and jobs and removed its clean worktree, and no event follows the removal: after a retire
+  runs and jobs and removed its clean worktree, and no event follows the removal: after a retire,
+  and after the tab is opened (the retire may have been made in the Members tab just before),
   the tab reads again every 3 s, five times at most, while a retired member's merged and clean
   branch is still listed. One that goes later than that shows at **Refresh**. An open list of
   changes is read when it is opened and again with each of these reads, and closes when its branch
