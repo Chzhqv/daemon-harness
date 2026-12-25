@@ -1179,15 +1179,18 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     fallback model, or compacted. Then each member's sum and the board's.
   - How full a member's context was: `prompt_last` and `prompt_max` of a run are what its last
     call, and its largest, gave the model to read (that one call's input, cache-read and
-    cache-write tokens together). A member's `prompt_last` is that of its last run that made a
-    call, so it says how large its history is now; a call that compacts counts, and the call after
-    it is small again. The table's `prompt` column shows `prompt_last`; a line under it names each
-    member whose largest prompt was more (`largest prompt: @lead 212,345`). It is the measurement
-    rule 9 asks for before the daemon gets a compaction pass of its own. Only a row that is one
-    model call says a prompt's size: a Claude Code row without a message id (the calls of a turn
-    that had no line of their own, written as one row with their tokens together) is left out, so
-    a run that has only such rows shows 0. A Claude Code member's sub-agent calls are calls of its
-    run, with prompts of their own.
+    cache-write tokens together). A member's `prompt_last` is that of its last run that says one,
+    which for a daemon member is how large its history is now; a call that compacts counts, and
+    the call after it is small again. The table's `prompt` column shows `prompt_last`; a line under
+    it names each member whose largest prompt was more (`largest prompt: @lead 212,345`). It is the
+    measurement rule 9 asks for before the daemon gets a compaction pass of its own.
+  - Only a row that is one model call says a prompt's size. A Claude Code row without a message id
+    is left out: it is the calls of a turn that had no line of their own, written as one row with
+    their tokens together, or a row of a trace from before message ids were kept. So a run that
+    has only such rows shows 0, a member whose latest run is such a run shows an older run's size,
+    and a Claude Code board recorded before message ids shows 0 throughout. A sub-agent's steps
+    have no row at all, so they say no prompt size. Both fields are 0 in a ledger from a daemon
+    that does not count them yet (a new CLI beside a daemon that was not restarted).
   - Failed tool calls are split in three, which add up to `failed_calls`: `failed_exit`, a shell
     command (`shell`, or Claude Code's `Bash`) that exited non-zero, 126 and 127 included (its
     result starts with `exit N` or `Exit code N`); `failed_killed`, a shell command that was

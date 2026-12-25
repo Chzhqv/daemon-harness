@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import type { TraceEnvelope, TraceEvent } from "../proto/board.js";
+import { BoardLedgerSchema, type TraceEnvelope, type TraceEvent } from "../proto/board.js";
 import type { Usage } from "../proto/events.js";
 import { renderLedger } from "../cli/board.js";
 import { boardLedger, failureKind, memberRuns, onlyReads, startsWithCd } from "./ledger.js";
@@ -224,7 +224,7 @@ describe("the board ledger", () => {
       ["lead", 2, 300, 950],
       ["lead", 3, 0, 0],
     ]);
-    // A member: its last run that made a call, and the largest of all its runs.
+    // A member: its last run that says a prompt's size, and the largest of all its runs.
     expect(l.members.map((m) => [m.handle, m.prompt_last, m.prompt_max])).toEqual([
       ["lead", 300, 950],
       ["w1", 50, 50],
@@ -269,6 +269,23 @@ describe("the board ledger", () => {
       [1, 3000, 3000],
       [2, 4000, 4000],
     ]);
+  });
+
+  it("reads a ledger from a daemon that does not count prompt sizes yet, as zeros", () => {
+    const t = trace("lead", [
+      [1000, started(1)],
+      [1100, said(1, usage(100, 400, 0, 10))],
+    ]);
+    const counted = boardLedger(1, [{ handle: "lead", driver: "daemon", trace: t }]);
+    expect(counted.runs[0]).toMatchObject({ prompt_last: 500, prompt_max: 500 });
+    // As an older daemon sends it: the same ledger without the two fields.
+    const without = (o: object): object => Object.fromEntries(Object.entries(o).filter(([k]) => k !== "prompt_last" && k !== "prompt_max"));
+    const read = BoardLedgerSchema.parse({ ...counted, runs: counted.runs.map(without), members: counted.members.map(without) });
+    expect(read.runs[0]).toMatchObject({ calls: 1, input: 100, prompt_last: 0, prompt_max: 0 });
+    expect(read.members[0]).toMatchObject({ prompt_last: 0, prompt_max: 0 });
+    const table = renderLedger(read);
+    expect(table[0]).toMatch(/\soutput\s+prompt\s+cost\s/);
+    expect(table.some((line) => line.startsWith("largest prompt"))).toBe(false);
   });
 
   it("has no line of largest prompts when no member's context was ever larger than it is now", () => {
