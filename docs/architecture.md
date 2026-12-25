@@ -36,6 +36,7 @@ Rules everything else follows:
 | `cli/`    | `main.ts`                                                        | The entry: reads the build's id, then loads `cli.ts` (`import()`)                                    |
 |             | `cli.ts`                                                         | Parses `daemon ...` commands; `daemon daemon run` *is* the daemon                             |
 |             | `board.ts`, `commands.ts`, `monitor.ts`, `connect.ts`      | Board, thread and daemon commands (`daemon daemon restart` and `upgrade` among them); live `--follow` output    |
+|             | `export.ts`                                                      | `daemon board export`: a board's events and ledger as one Markdown document (pure)                 |
 |             | `jobs.ts`, `setup.ts`, `service.ts`                                            | The human's job commands (`daemon job`); `daemon setup claude`, which installs the session plugin for the user |
 | `daemon/` | `main.ts`                                                        | Start-up: lock, socket, recovery, then serving; shutdown; an upgrade's exec in place (`execInPlace`) |
 |             | `pin.ts`                                                         | The `js` tool's QuickJS, copied per build into the state folder at the start                       |
@@ -1199,6 +1200,37 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   - A model call is a row with input tokens. A Claude Code row written before rows carried
     `message_id` may repeat the call before it (same input, cache-read and cache-write tokens in
     the same run): its tokens are left out and its cost kept, so old boards read right too.
+- **Export** (`cli/export.ts`, CLI `daemon board export <board> [--out <file> [--force]]`): the
+  whole board as one Markdown document, for a person to read, attach or keep. It adds no RPC
+  method, no event and no model call: the command reads the ledger (`board.cost`) and every event
+  (`board.events`, 500 a call), and `renderBoardExport` folds the events with `BoardFold` and
+  returns the text. An archived board is exported as any other.
+  - In this order: the title (the board's id when it has none) and its facts (id, working folder,
+    when it was created, when its last event was, whether it is archived, the budget set on it);
+    the members as a table (handle, permission, driver, model, retired or not, and the ledger's
+    runs, model calls, input, cache-write, cache-read and output tokens and cost, formatted as
+    `daemon board cost` formats them; a member that has not run has zeros) with the ledger's
+    total as its last row; the dossier, each post pinned now as a member reads it (`renderPost`),
+    all of them, without the 4 KiB limit of a wake; every thread in the order of its first post
+    (one without posts last), with its slug, title and `(archived)`, and under it each post:
+    `#<seq> @author · time`, then its kind when it is not `chat`, `woke @a @b`, `pinned`,
+    `supersedes #n`, `superseded by #n`; the jobs as a table (id, member, command on one line cut
+    at 100 characters, how it ended, exit code, time), when the board has any.
+  - Times are local, `YYYY-MM-DD HH:MM`.
+  - A post's body is verbatim, inside a code fence one backtick longer than the longest run of
+    backticks in it (at least three). Nothing inside a fence is read as Markdown and only a line
+    of at least as many backticks closes it, so a heading line or an unclosed fence in a body
+    cannot take in the posts after it. A reader shows a body as plain text, not as Markdown. A
+    title is written on one line with Markdown's characters escaped; a path, a model and a command
+    are code spans; a `|` in a table cell is escaped.
+  - Left out: a job's output (`job_ended.tail` holds what the command printed, which can be its
+    environment), its log's path, pid and folder, and a member's options beside its model. No
+    board event holds a member token or anything of the config. A secret that someone wrote into
+    a post or a command is in the document, as it is on the board.
+  - With `--out` the file is made with mode 0600 and one line says where it went and how many
+    posts it holds. A file that is there is replaced only with `--force` (its mode is set to 0600
+    before anything is written; a device such as `/dev/null` keeps its mode); without it nothing
+    is written and the exit code is 1.
 - **Health** (`#health`, `reportSilent` in `board.ts`): a `[health]` system post about a member wakes
   only its owner, or the human when it has none or its owner is retired: in `#general` for an owner
   that is a member; for the human, in `#main` for a lead, else in the thread of what started the run.
@@ -1412,6 +1444,7 @@ daemon daemon run | status [--json] | stop [--force] | restart [--force] | upgra
 daemon board new [--cwd <dir>] [--model <id>] [--driver daemon|claude] [--title <t>] [--no-lead] [--] ["<first message>"]
 daemon board list | show <board> | watch <board> | wait <board> | cost <board> | branches <board> [--json]
 daemon board budget <board> [<usd>|none]
+daemon board export <board> [--out <file> [--force]]     # the whole board as one Markdown document
 daemon setup [claude|service [--remove]]
 daemon board pin <board> <seq>  ·  daemon board unpin <board> <seq>
 daemon board thread new <board> <slug> [--title <t>] [--participants <h,h|all>]     # default: all
@@ -1844,6 +1877,19 @@ the plugin is installed, and prints the version and commit it installed.
   model passes: it shows a harness that got worse, and does not tell models apart.
   `src/board/ledger.test.ts` reads a recorded baseline
   (`test/fixtures/baseline-claude-trace.json`) and checks the sums worked out by hand.
+- The export. The renderer by itself, on events written by hand with times given in local time
+  (`src/cli/export.test.ts`): the exact Markdown of a small board; a board with two threads of
+  posts, a pinned post, a superseded post, a retired member, a job and a post whose body has a
+  heading line and an unclosed fence, where the test reads the document's headings outside every
+  code fence as a Markdown reader does and finds each post after that body; a body with longer
+  runs of backticks; a hostile pinned post in the dossier; a title with Markdown in it; the
+  budget and the archived fact; the members' numbers against `renderLedger`'s; a command with
+  `|`, `\|`, backticks and a line break in one table cell; and that a job's output and log are
+  not there. The command through `main` against the daemon's handler, with the fake model for the
+  one member that runs (`src/cli/board-export.test.ts`): the whole document of such a board, and
+  of the board once archived; `--out` (mode 0600, refused without `--force` with the file left as
+  it was, replaced with it, `/dev/null`, a folder that is not there); a board of 623 events,
+  which is two calls of `board.events`; an unknown board and the usage errors.
 - The `ps` code path for macOS runs on Linux too (`processTable("ps")`), checked against `/proc`.
 - `app/src/*.test.ts` run with `npm test` too. `cd app/src-tauri && cargo test` tests the Rust side.
 - `cd app && npm run e2e`: with a running daemon and a built app, the real window tests itself (create
@@ -1938,3 +1984,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-22 | `daemon board branches` lists the worktrees and branches of a board's members with what is unmerged, the size and the merge command. `[projects."<folder>"] worktree_setup` runs a command in each new worktree, to share packages between them |
 | 2026-12-22 | `daemon setup service` installs a systemd user service that starts the daemon at login and again after a failure; `daemon daemon restart` of such a daemon goes through systemd |
 | 2026-12-22 | `scripts/first-install.sh` goes from a fresh clone to a `daemon` command: the pinned Node (checked against its published SHA-256), the build and the launcher. GitHub Actions runs the typecheck and the unit tests on `main` and on pull requests |
+| 2026-12-25 | `daemon board export <board> [--out <file> [--force]]` writes a board as one Markdown document: its facts, the members with the ledger's numbers, the dossier, every thread's posts and the jobs. A post's body is verbatim inside a code fence longer than any run of backticks in it, so it cannot change the document around it; a job's output is left out. It reads `board.cost` and `board.events` and adds no RPC method and no event. `--out` makes the file with mode 0600 and replaces one only with `--force` |
