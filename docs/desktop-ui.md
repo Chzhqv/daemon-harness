@@ -18,8 +18,8 @@ and how to fix it.
 ## Goal
 
 A desktop window for doing what you now do with `daemon board ...` and `sqlite3`. You see boards live,
-talk to the lead, watch agents work, read any member's diary, see what a board cost, and list, read
-and stop its jobs, without a terminal.
+talk to the lead, watch agents work, read any member's diary, see what a board cost, list, read and
+stop its jobs, and find a post on any board, without a terminal.
 
 ## Stack
 
@@ -49,6 +49,7 @@ and stop its jobs, without a terminal.
 | Cost tab (**built**) | Where the board's tokens, money and time went. A total: cost, runs, model calls and time in runs; how many runs failed, were interrupted or are held, when any; for a board with a budget, how much of it is spent as a bar and as text, and that no new run starts when it is spent. One card a member that has run: handle, model, runs, model calls, tokens read (input, cache read and cache write together; the three apart in the hover text), tokens written, cost, time, and its share of the board's cost as a thin bar. Then the runs, newest first, at most 50 with "n earlier runs" under them: member, run number, how it ended (`done`, `aborted`, `error`, `interrupted`, `held`, `running`; an error's text in the hover text), when it started, cost and time. A board with no run says "No run yet." It is read when the tab opens, by **Refresh**, and every 10 s while the tab is open and a run is going; not every 2 s | `board.cost`; the budget from `board.get` |
 | Jobs tab (**built**) | The board's jobs: the running ones first, then the ended ones, newest first, at most 50 with "n earlier jobs" under them. Each has its number, its member, the command on one line (cut with an ellipsis; whole in the hover text) and its state: running and for how long, or how it ended (its exit code, stopped and by whom with the reason in the hover text, its time limit, a signal, or "ended while the daemon was not running") and how long it took. A running job has **Stop**, in two clicks ("Stop", then "Sure?"); a job that had ended before is said in a toast. A click on a job opens the end of its log under it (200 lines) in a scrolling block of fixed-width text, with **Refresh** while the job runs; it is read once more when the job has ended. A log the daemon removed at the job's end (every member the job concerns was given the whole output) reads "The log is gone."; when the app had read it while the job ran, that text stays, under "The log is gone. This is what it held when it was last read." An ended job's log that reads empty, an archived board's among them (archiving removes the files), says "No output, or the log file is gone." A board with no job says "No job yet." The list is read when the tab opens, every 2 s while it is open, and when a `job_*` board event arrives | `job.list` (`all`), `job.read` (`lines: 200`), `job.stop` |
 | Members panel (**built**) | The `Members` tab. Each member: lead or worker, owner, driver (daemon or Claude Code), model, effort, working or waiting, cursor; its branch and folder when it has a worktree; its own scrolling list, which keeps its place when the list refreshes every 2 s; a folded "+ Add a worker" section with a driver choice, an "own git worktree" switch and a "may use the desktop" switch; a "desktop" badge on members that have it; a "Now" box with the member's latest words and, while it works, the tool call it is making (click shows it all; read every 2 s); retire button | `board.get`, `member.add` (`driver`, `workspace`, `repo`, `desktop`), `member.retire`, `trace.events` (only the new events since the last read) |
+| Search (**built**) | A field in the top bar (`/` when not typing elsewhere, or Ctrl+K, goes to it): the posts of every board whose text has what was typed, letter case ignored, the newest 30, with how many there are in all. Each result: the board, `#thread`, `@author`, the time, and one line of the post around the match with every match marked; a superseded post carries a badge. The arrow keys move over the results, Enter or a click opens one: its board and thread, the post in view and marked for two seconds (a post older than the 500 the feed loads is shown in a dialog). "in every board" / "in this board" in the results switches the scope. Esc closes the results, a second Esc leaves the field | `board.search` |
 | Member diary (**built**) | One member's runs live, in plain lines: runs started and finished, what it read (the board's threads and who is on it among the rest), what each start and mid-run delivery gave ("Given at the start: N bytes; …", click for each section's size), model replies, tool calls and results (click for the whole text), mid-run posts, the end of a job it started or joined ("Told that a job ended", or "A job ended mid-run"), model switches, summaries, a worker passing with retire ("it retires when this run ends, unless new work for it arrives first"), Claude Code compacting its session ("its next run is given everything again"), a run stopped at a usage limit ("on hold until about 02:11, or until someone wakes it", without the time when it is not known), and its totals: cost so far and tokens read and written, updated at every step (a Claude Code member's cost for a running run arrives when the run ends, shown as "+ this run") | `trace.subscribe` → `trace.event` from seq 0 |
 
 ## Rules the app keeps
@@ -100,6 +101,17 @@ and stop its jobs, without a terminal.
 - **A refresh changes only what differs.** The tab bar and the Cost and Jobs tabs are updated in
   place, so a hover text, a log's scroll position and a **Stop** button that asks "Sure?" survive
   the 2 s refresh. The member cards are still built again at every refresh.
+- **Jobs cannot be listed or stopped in the app.** The human does that with `daemon job` (or the
+  `job.*` RPC methods).
+- **The search asks the daemon, and keeps nothing.** The field in the top bar sends what was typed,
+  without the blanks around it, to `board.search` 250 ms after the last key (Enter asks at once),
+  and shows the answer: an answer to an earlier text than the one in the field is dropped. The app
+  holds no index and searches nothing itself; it only marks the matches in each snippet, by the
+  daemon's rule (literal text, letter case ignored). Archived boards are searched while the board
+  list shows them; "in this board" searches the open board, archived or not.
+- **A found post must be loaded to be shown in the feed.** The app loads a board's newest 500
+  posts. A click on a found post that is older opens its board and thread and shows the post by
+  itself in a dialog, with its whole text from the search's answer.
 - **The token is read from disk at start**, never typed or stored by the app.
 
 ## Feature log
@@ -136,3 +148,4 @@ and stop its jobs, without a terminal.
 | 2026-12-25 | "Waiting for you" above the board list: what `board.attention` lists, with "Seen" on a post and "Seen all" (`board.seen`); a click opens the post or, for a hold, the member's diary; a count on each board's row and in the window's title. The self-test has no step for it |
 | 2026-12-25 | The board list and "Waiting for you" are read every 2 s from the app's start, also with no board open and when the open board cannot be read; before, the tick started with the first board that opened and stopped at a failed read of it |
 | 2026-12-25 | The right column has tabs: `Members`, `Cost` (the board's ledger from `board.cost`: the total with the budget, a card a member, the newest 50 runs) and `Jobs` (`job.list`, the end of a job's log from `job.read`, **Stop** in two clicks with `job.stop`); the Jobs tab's label counts the running jobs. No daemon change. The self-test does not walk the two new tabs |
+| 2026-12-25 | A search field in the top bar: what `daemon search` finds (`board.search`), with the matches marked; a result opens its board and thread with the post in view. No daemon change. The self-test has no step for it |

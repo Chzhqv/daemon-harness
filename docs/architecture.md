@@ -87,15 +87,11 @@ methods as the CLI, over the network door.
 | --- | --- |
 | `app/src-tauri/src/main.rs` | Tauri 2 shell: opens the window; `connection` (reads `[server] http` and the token file), `list_dirs` (folders for the picker) and `e2e_report` (self-test only) |
 | `app/src/api.ts` | `Daemon`: calls over `POST /rpc`; live views over one WebSocket, each resuming from its last seq after a reconnect |
-| `app/src/main.ts`, `style.css` | The screens: what waits for the human ("Waiting for you", with its count in the window's title), boards, threads, feed, composer with wake chips, members (add, retire), a member's live diary |
-| `app/src/folders.ts` | The folder picker: walk folders, filter, choose |
-| `app/src/dom.ts` | The tiny `h()` element helper the screens share |
-| `app/src/view.ts` | Pure helpers: trace events as plain lines, cost, model labels, default wake, breadcrumbs, list multi-select, and for what waits for the human: an item's line, "ago", the count per board, the `through` per board of "Seen all", who an answer to a waiting post wakes, the window title (unit-tested) |
-| `app/src/main.ts`, `style.css` | The screens: boards, threads, feed, composer with wake chips, members (add, retire), a member's live diary; the right column's open tab, and the calls and timers that read the Cost and Jobs tabs |
+| `app/src/main.ts`, `style.css` | The screens: what waits for the human ("Waiting for you", with its count in the window's title), boards, threads, feed, composer with wake chips, members (add, retire), a member's live diary; the right column's open tab, and the calls and timers that read the Cost and Jobs tabs; the search field and its results |
 | `app/src/panels.ts` | The right column's tab bar and its Cost and Jobs tabs, built from what `board.cost`, `job.list` and `job.read` returned; `put` brings the column up to date in place, changing only what differs (unit-tested against a stand-in for the DOM) |
 | `app/src/folders.ts` | The folder picker: walk folders, filter, choose |
 | `app/src/dom.ts` | The tiny `h()` element helper the screens share |
-| `app/src/view.ts` | Pure helpers: trace events as plain lines, cost, model labels, default wake, breadcrumbs, list multi-select; a board's ledger and jobs as the Cost and Jobs tabs word them: durations, shares, the order, the cut at 50, a job's state, a log's end (unit-tested) |
+| `app/src/view.ts` | Pure helpers: trace events as plain lines, cost, model labels, default wake, breadcrumbs, list multi-select; for what waits for the human: an item's line, "ago", the count per board, the `through` per board of "Seen all", who an answer to a waiting post wakes, the window title; a board's ledger and jobs as the Cost and Jobs tabs word them: durations, shares, the order, the cut at 50, a job's state, a log's end; the search's marks in a snippet and its arrow keys (unit-tested) |
 | `app/scripts/start.sh` | `npm start`: starts the daemon if needed, then the window |
 | `app/src/e2e.ts`, `app/scripts/e2e.sh` | The self-test that drives the real window against the real daemon (`DAEMON_APP_E2E=1`) |
 
@@ -2494,3 +2490,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-25 | `daemon attention`: the `answer:` line leaves `--wake` out when the member that asked has been retired since (`from_retired` on each item), and `daemon attention clear <board>` says `not found` with exit 1 for a board that is not there |
 | 2026-12-25 | `daemon recap` no longer says `finished` of a board that has a run to come: one with a job that still runs is `working`, and one whose spent budget holds a run back is `on hold`. The daemon's `[budget]` post stops counting as `waits for you` once a budget has been set since |
 | 2026-12-25 | The desktop app's right column has tabs: `Members`, `Cost` (the ledger of `board.cost`: the total with the budget, a card a member, the newest 50 runs; read when the tab opens, on Refresh and every 10 s while a run is going) and `Jobs` (`job.list`, the end of a job's log with `job.read`, Stop in two clicks with `job.stop`; read every 2 s and at a `job_*` event while the tab is open, else only the count of running jobs). The tabs are in the new `app/src/panels.ts`, their wording in `app/src/view.ts`. No daemon change |
+| 2026-12-25 | The desktop app has a search field in its top bar (`/` or Ctrl+K): it asks `board.search` 250 ms after the last key, marks the matches in each snippet, and opens a result's board and thread with the post in view. The app holds no index; the daemon is unchanged |

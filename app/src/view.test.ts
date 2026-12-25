@@ -45,6 +45,7 @@ import {
   traceLines,
   windowTitle,
 } from "./view.ts";
+import { foundNote, foundWhere, highlight, moveChoice, SEARCH_SHOWN, searchText, slashSearches } from "./view.ts";
 
 describe("traceLines", () => {
   it("tells a run's story in plain words", () => {
@@ -436,5 +437,89 @@ describe("jobs tab", () => {
 
   it("says that a job to stop had ended before", () => {
     expect(alreadyEnded(job({ id: 9, end: end({ exit_code: 1, ms: 400 }) }), now)).toBe("j9 had already ended: exited 1 after 0.4s");
+  });
+});
+
+describe("search", () => {
+  const hits = (line: string, text: string): string[] => highlight(line, text).filter((p) => p.hit).map((p) => p.text);
+
+  it("asks for what was typed without the blanks around it", () => {
+    expect([searchText("  rate limit \n"), searchText("x"), searchText("   "), searchText("")]).toEqual(["rate limit", "x", "", ""]);
+  });
+
+  it("marks each match in a line, whatever its letter case, and keeps the rest", () => {
+    expect(highlight("Done on the branch `rate-limit`: the Rate is 60.", "rate")).toEqual([
+      { text: "Done on the branch `", hit: false },
+      { text: "rate", hit: true },
+      { text: "-limit`: the ", hit: false },
+      { text: "Rate", hit: true },
+      { text: " is 60.", hit: false },
+    ]);
+    // The parts are the line, whole and in order.
+    for (const [line, text] of [["Done on the branch", "o"], ["…ÄÖ ärger…", "ä"], ["a.b a+b", "a.b"]] as const) {
+      expect(highlight(line, text).map((p) => p.text).join("")).toBe(line);
+    }
+    expect(highlight("rate", "rate")).toEqual([{ text: "rate", hit: true }]);
+    expect(highlight("ratelimit rate", "RATE")).toEqual([{ text: "rate", hit: true }, { text: "limit ", hit: false }, { text: "rate", hit: true }]);
+  });
+
+  it("matches as the daemon does: literal text, a letter in both its cases, also outside ASCII", () => {
+    // The characters a pattern would read are text here.
+    expect(hits("is a.b or axb? cost: $5 (list) [x] a+b a\\b 50% a-b {n} a|b ^ a/b", "a.b")).toEqual(["a.b"]);
+    for (const text of ["$5", "(list)", "[x]", "a+b", "a\\b", "50%", "a-b", "{n}", "a|b", "^", "b?", "a/b"]) {
+      expect(hits("is a.b or axb? cost: $5 (list) [x] a+b a\\b 50% a-b {n} a|b ^ a/b", text), text).toEqual([text]);
+    }
+    expect(hits("Ärger mit ÄRGER und ärger", "ärger")).toEqual(["Ärger", "ÄRGER", "ärger"]);
+    expect(hits("Привет, привет", "ПРИВЕТ")).toEqual(["Привет", "привет"]);
+    // A character whose other case is two characters is matched as it is: ß is not SS.
+    expect(hits("Straße STRASSE", "straße")).toEqual(["Straße"]);
+    expect(hits("an emoji 🙂 here 🙂", "🙂")).toEqual(["🙂", "🙂"]);
+  });
+
+  it("takes a run of blanks in the query for any run in the line, and marks nothing for an empty query", () => {
+    expect(hits("the rate limit and the rate  limit", "rate   limit")).toEqual(["rate limit", "rate  limit"]);
+    expect(hits("the rate limit", "  rate limit  ")).toEqual(["rate limit"]);
+    expect(highlight("the rate limit", "   ")).toEqual([{ text: "the rate limit", hit: false }]);
+    expect(highlight("the rate limit", "")).toEqual([{ text: "the rate limit", hit: false }]);
+    expect(highlight("", "rate")).toEqual([]);
+    // A snippet that does not hold the text (the daemon cut it elsewhere) is shown unmarked.
+    expect(highlight("…something else…", "rate")).toEqual([{ text: "…something else…", hit: false }]);
+  });
+
+  it("says where a found post is and how many were found", () => {
+    const now = new Date(2026, 11, 25, 15, 0).getTime();
+    const at = new Date(2026, 11, 25, 12, 58).getTime();
+    expect(foundWhere({ thread_slug: "main", author: "lead", at_ms: at }, now)).toBe(`#main · @lead · ${clock(at, now)}`);
+    expect(foundWhere({ thread_slug: "auth", author: "human", at_ms: at }, now)).toMatch(/^#auth · @human · /);
+    expect([foundNote(0, 0), foundNote(1, 1), foundNote(7, 7), foundNote(30, 31), foundNote(30, 214)]).toEqual([
+      "No post has this text.",
+      "1 post",
+      "7 posts",
+      "The newest 30 of 31 posts",
+      "The newest 30 of 214 posts",
+    ]);
+    expect(SEARCH_SHOWN).toBe(30);
+  });
+
+  it("moves the choice with the arrow keys, from the field and no further than the ends", () => {
+    expect(moveChoice(null, 3, "ArrowDown")).toBe(0);
+    expect(moveChoice(null, 3, "ArrowUp")).toBe(2);
+    expect(moveChoice(0, 3, "ArrowDown")).toBe(1);
+    expect(moveChoice(2, 3, "ArrowDown")).toBe(2);
+    expect(moveChoice(0, 3, "ArrowUp")).toBe(0);
+    expect(moveChoice(1, 3, "ArrowUp")).toBe(0);
+    expect(moveChoice(null, 0, "ArrowDown")).toBeNull();
+    expect(moveChoice(2, 0, "ArrowUp")).toBeNull();
+    // A list that got shorter under the choice: it is brought back inside.
+    expect(moveChoice(9, 3, "ArrowDown")).toBe(2);
+  });
+
+  it("takes / for the search box only when the human is not typing and no dialog is open", () => {
+    expect(slashSearches({ tagName: "BODY" }, false)).toBe(true);
+    expect(slashSearches({ tagName: "button" }, false)).toBe(true);
+    expect(slashSearches(null, false)).toBe(true);
+    for (const tagName of ["INPUT", "textarea", "SELECT"]) expect(slashSearches({ tagName }, false), tagName).toBe(false);
+    expect(slashSearches({ tagName: "DIV", isContentEditable: true }, false)).toBe(false);
+    expect(slashSearches({ tagName: "BODY" }, true)).toBe(false);
   });
 });
