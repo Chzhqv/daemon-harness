@@ -194,6 +194,9 @@ export class BoardStore {
       traceHead: p("SELECT COALESCE(MAX(seq), 0) AS head FROM trace_events WHERE board = ? AND handle = ?"),
       insertTrace: p("INSERT INTO trace_events(board, handle, seq, at_ms, type, json) VALUES (?, ?, ?, ?, ?, ?)"),
       readTrace: p("SELECT seq, at_ms, json FROM trace_events WHERE board = ? AND handle = ? AND seq > ? ORDER BY seq LIMIT ?"),
+      readReplies: p(
+        "SELECT seq, at_ms, json FROM trace_events WHERE board = ? AND handle = ? AND seq > ? AND type IN ('run_started', 'assistant_message', 'compacted') ORDER BY seq LIMIT ?",
+      ),
     };
   }
 
@@ -466,6 +469,24 @@ export class BoardStore {
         after = raw["seq"] as number;
         const parsed = TraceEventSchema.safeParse(raw["event"]);
         if (parsed.success) out.push({ board, handle, seq: after, at_ms: raw["at_ms"] as number, event: parsed.data });
+      }
+    }
+  }
+
+  /**
+   * The rows of a member's trace that say what its model calls cost: its runs' starts and its
+   * model's replies, in order. The tool results, which are most of a trace, are not read.
+   */
+  replyEnvelopes(board: BoardId, handle: Handle): TraceEnvelope[] {
+    const out: TraceEnvelope[] = [];
+    let after = 0;
+    for (;;) {
+      const page = this.#stmt["readReplies"]!.all(board, handle, after, 1000) as { seq: number; at_ms: number; json: string }[];
+      if (page.length === 0) return out;
+      for (const row of page) {
+        after = row.seq;
+        const parsed = TraceEventSchema.safeParse(JSON.parse(row.json));
+        if (parsed.success) out.push({ board, handle, seq: row.seq, at_ms: row.at_ms, event: parsed.data });
       }
     }
   }

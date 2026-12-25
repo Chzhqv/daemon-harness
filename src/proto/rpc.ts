@@ -5,7 +5,7 @@
  * this build does not know is accepted too, so a client can receive what a newer daemon wrote.
  */
 import { z } from "zod";
-import { BoardLedgerSchema } from "./board.js";
+import { BoardLedgerSchema, UsageReportSchema } from "./board.js";
 import { SnapshotSchema, ThreadInfoSchema } from "./events.js";
 
 export const PROTOCOL = 1;
@@ -206,6 +206,14 @@ function boardMethods() {
     "board.cost": {
       params: z.looseObject({ board: BoardIdSchema }),
       result: z.looseObject({ ledger: BoardLedgerSchema }),
+    },
+    /** Usage over every board: tokens, cost and how much the prompt cache gave, by driver, model, board and day. */
+    "board.usage": {
+      params: z.looseObject({
+        /** Count only model replies recorded at or after this time. Omitted: all of them. */
+        since_ms: MillisSchema.nonnegative().optional(),
+      }),
+      result: z.looseObject({ usage: UsageReportSchema }),
     },
     /** The worktrees and branches of the board's members, retired ones included, that are still there. */
     "board.branches": {
