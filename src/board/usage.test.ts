@@ -1,9 +1,9 @@
 /** The usage report: a pure reading of traces, counted as the ledger counts. */
 import { describe, expect, it } from "vitest";
-import type { TraceEnvelope, TraceEvent } from "../proto/board.js";
+import type { TraceEvent } from "../proto/board.js";
 import type { Usage } from "../proto/events.js";
 import { renderUsage, sinceDays } from "../cli/board.js";
-import { boardLedger } from "./ledger.js";
+import { boardLedger, type LedgerRow } from "./ledger.js";
 import { localDay, usageReport, type UsageMember } from "./usage.js";
 
 const usage = (input: number, cache_write: number, cache_read: number, output: number, cost = 0): Usage => ({ input, output, cache_read, cache_write, reasoning: 0, cost_usd_micros: cost });
@@ -11,10 +11,12 @@ const started = (run: number, from = "human", kind: "notified" | "resumed" = "no
 const said = (run: number, u: Usage, model = "claude/haiku"): TraceEvent => ({ type: "assistant_message", run, model, content: [], usage: u, stop: "end_turn" });
 const settled = (run: number): TraceEvent => ({ type: "run_settled", run, reason: "done", cursor: 1 });
 
-function member(board: number, handle: string, driver: string | null, events: [number, TraceEvent][], title: string | null = null): UsageMember {
-  const trace: TraceEnvelope[] = events.map(([at_ms, event], i) => ({ board, handle, seq: i + 1, at_ms, event }));
+/** A member with these rows: `[written at, event]`, or `[written at, event, when the row before it was written]` as the store's reduced read gives it. */
+function member(board: number, handle: string, driver: string | null, events: ([number, TraceEvent] | [number, TraceEvent, number])[], title: string | null = null): UsageMember {
+  const trace: LedgerRow[] = events.map(([at_ms, event, before_ms], i) => ({ board, handle, seq: i + 1, at_ms, event, ...(before_ms !== undefined ? { before_ms } : {}) }));
   return { board, title, handle, driver, trace };
 }
+const result = (id: string): TraceEvent => ({ type: "tool_result", call_id: id, cell: 0, content: [], is_error: false, ms: 0 });
 
 /** Noon of a day in December 2026, local time, plus minutes. */
 const at = (day: number, minutes = 0): number => new Date(2026, 11, day, 12, minutes).getTime();
@@ -52,24 +54,30 @@ describe("the usage report", () => {
       [at(24, 2), said(1, usage(0, 0, 0, 3, 7))], // no input side: no call, but its output and cost count
       [at(24, 3), { type: "compacted", run: 1, summary: "s", model: "claude/haiku", usage: usage(9, 0, 0, 4, 11), tokens_before: 5 }],
     ]);
-    const u = usageReport([doubled]);
-    const ledger = boardLedger(1, [doubled]).total;
+    // A run that ended before any reply: a run in the board's ledger, none here, where a run is one with a reply.
+    const silent = member(1, "w1", "daemon", [[at(24), started(1)], [at(24, 1), { type: "run_settled", run: 1, reason: "error", cursor: 0, error: "no route" }]]);
+    const u = usageReport([doubled, silent]);
+    const ledger = boardLedger(1, [doubled, silent]).total;
     expect(u.total).toEqual({ runs: 1, calls: 2, input: 11, cache_write: 100, cache_read: 1000, output: 12, cost_usd_micros: 418 });
-    for (const k of ["runs", "calls", "input", "cache_write", "cache_read", "output", "cost_usd_micros"] as const) expect(u.total[k], k).toBe(ledger[k]);
+    for (const k of ["calls", "input", "cache_write", "cache_read", "output", "cost_usd_micros"] as const) expect(u.total[k], k).toBe(ledger[k]);
+    expect(ledger.runs).toBe(2);
   });
 
-  it("sorts the calls by the time since the member's call before, at the two cache lifetimes", () => {
+  it("sorts the calls by the time from one request to the next, at the two cache lifetimes", () => {
+    // Each reply's row says when the row before it was written, which is about when its request
+    // went out; the row itself is written a second later here.
+    const asked = (ms: number, run: number, u: Usage): [number, TraceEvent, number] => [ms + 1000, said(run, u), ms];
     const u = usageReport([
       member(1, "lead", "claude", [
         [at(24), started(1)],
-        [at(24, 0), said(1, usage(10, 90, 0, 1))], // its first call
-        [at(24, 5), said(1, usage(1, 9, 90, 1))], // 5 minutes: still within the short lifetime
-        [at(24, 5) + 5 * MIN + 1, said(1, usage(2, 8, 100, 1))], // a millisecond over it
-        [at(24, 70) + 1, said(1, usage(3, 7, 110, 1))], // an hour after the call before
+        asked(at(24, 0), 1, usage(10, 90, 0, 1)), // its first call
+        asked(at(24, 5), 1, usage(1, 9, 90, 1)), // 5 minutes: still within the short lifetime
+        asked(at(24, 5) + 5 * MIN + 1, 1, usage(2, 8, 100, 1)), // a millisecond over it
+        asked(at(24, 70) + 1, 1, usage(3, 7, 110, 1)), // an hour after the call before
         [at(24, 200), started(2)],
-        [at(24, 200), said(2, usage(120, 0, 0, 1))], // more than an hour: nothing came from the cache
+        asked(at(24, 200), 2, usage(120, 0, 0, 1)), // more than an hour: nothing came from the cache
       ]),
-      member(1, "w1", "claude", [[at(24, 1), started(1)], [at(24, 1), said(1, usage(50, 0, 0, 1))]]), // another member's first
+      member(1, "w1", "claude", [[at(24, 1), started(1)], asked(at(24, 1), 1, usage(50, 0, 0, 1))]), // another member's first
     ]);
     expect(u.idle).toEqual({
       first: { calls: 2, input_side: 150, cache_read: 0 },
@@ -77,6 +85,25 @@ describe("the usage report", () => {
       within_1h: { calls: 2, input_side: 230, cache_read: 210 },
       over_1h: { calls: 1, input_side: 120, cache_read: 0 },
     });
+  });
+
+  it("times a Claude Code call at its request, not at its row, which is written when its tool has ended", () => {
+    const S = 1000;
+    const t = at(24);
+    // Call A is asked 10 s after the call before it and starts a tool that takes 12 minutes; its
+    // row is written when the tool ends. Call B, asked then, is the one that waited 12 minutes.
+    const u = usageReport([
+      member(1, "lead", "claude", [
+        [t, started(1)],
+        [t + 10 * S, said(1, usage(100, 0, 0, 1))], // the first call's row, written at its tool's result
+        [t + 10 * S, result("first")],
+        [t + 10 * S + 12 * MIN, said(1, usage(1, 0, 99, 1))], // A's row: read from the cache
+        [t + 10 * S + 12 * MIN, result("a")],
+        [t + 15 * S + 12 * MIN, said(1, usage(100, 0, 0, 1))], // B's row: nothing in the cache any more
+      ]),
+    ]);
+    expect(u.idle.within_5m).toEqual({ calls: 1, input_side: 100, cache_read: 99 });
+    expect(u.idle.within_1h).toEqual({ calls: 1, input_side: 100, cache_read: 0 });
   });
 
   it("sorts the runs by what started them", () => {
@@ -104,6 +131,19 @@ describe("the usage report", () => {
     expect(u.by_cause.reduce((n, r) => n + r.cost_usd_micros, 0)).toBe(u.total.cost_usd_micros);
   });
 
+  it("books what the human asked for through a session of their own to the human", () => {
+    const rows: [number, TraceEvent][] = [
+      [at(24), started(1, "claude")], // the human's Claude Code session, a client of this board
+      [at(24, 1), said(1, usage(10, 0, 0, 1, 5))],
+      [at(24, 2), started(2, "w1")],
+      [at(24, 3), said(2, usage(20, 0, 0, 1, 7))],
+    ];
+    const withClient = usageReport([{ ...member(1, "lead", "claude", rows), clients: new Set(["claude"]) }]);
+    expect(withClient.by_cause.map((r) => [r.cause, r.runs, r.cost_usd_micros])).toEqual([["member", 1, 7], ["human", 1, 5]]);
+    // The same handle on a board where it is no client is a member like any other.
+    expect(usageReport([member(1, "lead", "claude", rows)]).by_cause.map((r) => [r.cause, r.runs])).toEqual([["member", 2]]);
+  });
+
   it("counts only the replies since a time, and still knows the call before it", () => {
     const m = member(1, "lead", "claude", [
       [at(24), started(1)],
@@ -126,6 +166,9 @@ describe("the usage report", () => {
     expect(sinceDays(1, at(25))).toBe(new Date(2026, 11, 25).getTime());
     expect(sinceDays(7, at(25))).toBe(new Date(2026, 11, 19).getTime());
     expect(sinceDays(30, new Date(2026, 0, 10, 8).getTime())).toBe(new Date(2025, 11, 12).getTime());
+    // So many days that it is before 1970, or no date at all: everything.
+    expect(sinceDays(99_999, at(25))).toBe(0);
+    expect(sinceDays(1e15, at(25))).toBe(0);
   });
 });
 

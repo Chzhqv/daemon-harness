@@ -86,8 +86,16 @@ it("adds up the runs of every board, an archived one too", async () => {
   expect(text[0]).toBe("usage of all time: 2 boards, 2 runs, 3 model calls, $0.8750");
   expect(text.some((l) => /^b1 Shop +1 +2 /.test(l))).toBe(true);
 
+  // A run that the human's own session started (a client of the board) is the human's, like the other two.
+  const me = b1.ensureClient("me");
+  fake.enqueue({ text: "done", usage: { prompt_tokens: 10, completion_tokens: 1, cost: 0 } });
+  b1.post({ author: me, thread: "general", body: "and this", wake: ["w1"] });
+  expect((await cli("board", "wait", "b1")).code).toBe(0);
+  const again = UsageReportSchema.parse(JSON.parse((await cli("board", "usage", "--json")).out));
+  expect(again.by_cause.map((r) => [r.cause, r.runs])).toEqual([["human", 3]]);
+
   // Today is in it; nothing is older than today.
-  expect((await cli("board", "usage", "--days", "1")).out.split("\n")[0]).toMatch(/^usage since \d{4}-\d\d-\d\d: 2 boards, 2 runs, 3 model calls, \$0\.8750$/);
+  expect((await cli("board", "usage", "--days", "1")).out.split("\n")[0]).toMatch(/^usage since \d{4}-\d\d-\d\d: 2 boards, 3 runs, 4 model calls, \$0\.8750$/);
 });
 
 it("refuses a wrong command line", async () => {

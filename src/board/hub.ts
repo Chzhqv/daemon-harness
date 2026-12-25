@@ -472,8 +472,9 @@ export class BoardHub {
   async usage(sinceMs: number | null = null): Promise<UsageReport> {
     const members: UsageMember[] = [];
     for (const b of this.#boards.values()) {
+      const clients = new Set([...b.fold.members.values()].filter((m) => m.permission === "client").map((m) => m.handle));
       for (const m of b.fold.members.values()) {
-        members.push({ board: b.id, title: b.fold.title, handle: m.handle, driver: m.driver, trace: this.#store.replyEnvelopes(b.id, m.handle) });
+        members.push({ board: b.id, title: b.fold.title, handle: m.handle, driver: m.driver, trace: this.#store.replyEnvelopes(b.id, m.handle), clients });
       }
       await new Promise<void>((next) => setImmediate(next));
     }

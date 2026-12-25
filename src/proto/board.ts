@@ -731,12 +731,14 @@ export const UsageReportSchema = z.looseObject({
   /** The daemon's local days (`YYYY-MM-DD`), oldest first. */
   by_day: z.array(z.looseObject({ day: z.string(), ...UsageTotalsShape })),
   /**
-   * By what started the run: a post of the human, of another member or of the daemon (a job's end,
-   * a health note, a restart), or the daemon picking up a run that was interrupted. Costliest first.
+   * By what started the run: a post of the human (a client of the board, their own session,
+   * included), of another member or of the daemon (a job's end, a health note, a restart), or the
+   * daemon picking up a run that was interrupted. Costliest first.
    */
   by_cause: z.array(z.looseObject({ cause: z.enum(["human", "member", "system", "resumed"]), ...UsageTotalsShape })),
   /**
-   * The model calls by the time since the same member's call before. A provider keeps a cached
+   * The model calls by the time from the same member's request before to this one (a request is
+   * timed at the trace row before its reply's). A provider keeps a cached
    * prompt for 5 minutes or for an hour after its last use, so these are the calls that either
    * lifetime covers, and the ones no cache covers.
    */

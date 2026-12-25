@@ -1203,7 +1203,9 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
 - **Usage** (`usage.ts`, RPC `board.usage`, CLI `daemon board usage [--days <n>] [--json]`): the
   same over every board, archived ones too: where the tokens and the money went, and how much of
   the input the provider's prompt cache gave. It is a pure reading of the traces as well, and a
-  model call is counted by the ledger's rules (`memberCalls`), so its sums are the ledgers' sums.
+  model call is counted by the ledger's rules (`memberCalls`), so its sums of calls, tokens and
+  cost are the ledgers' sums. Its runs are the runs with a reply: a run that ended before its
+  model answered is a run in the board's ledger and none here.
   - It gives the total and a row per driver, per model, per board, per cause (costliest first) and
     per local day: runs with a reply in that row, model calls, input, cache-write, cache-read and output
     tokens, and cost. The text shows the share of the input side (input, cache-write and
@@ -1211,18 +1213,26 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     the last fourteen days with a run; `--json` has every row.
   - `by_cause` sorts the runs by what started them (the `trigger` of `run_started`): a post of the
     human, of another member or of the daemon (a job's end, a health note, a restart), or the
-    daemon picking up an interrupted run. It shows what the members' talk among themselves costs
-    beside the work the human asked for.
-  - `idle` sorts the model calls by the time since the same member's call before: a member's
-    first call, up to 5 minutes, up to an hour, and longer. A provider keeps a cached prompt for 5
-    minutes or for an hour after its last use, so the last group is the calls that read their
-    whole prompt again, and the group before it the calls that only the longer lifetime covers.
+    daemon picking up an interrupted run. A post by a client of the board, the human's own Claude
+    Code session, is the human's. It shows what the members' talk among themselves costs beside
+    the work the human asked for.
+  - `idle` sorts the model calls by the time from the same member's request before to this one: a
+    member's first call, up to 5 minutes, up to an hour, and longer. A provider keeps a cached
+    prompt for 5 minutes or for an hour after its last use, so the last group is the calls that
+    no lifetime covers, and the group before it the calls that only the longer one covers.
+    - A request's time is not recorded, so it is taken as the time of the row before the reply's
+      in the member's trace (`LedgerCall.asked_ms`): the run's start, the context, or the result of
+      the last tool, after which the next request goes out. The reply's own row will not do: the
+      Claude Code driver writes it when the reply's first tool has ended, which can be long after.
+    - It is an estimate: a provider's cache is shared by everything that sends the same prefix, and
+      a request that waited in a queue went out later than the row before it.
   - `since_ms` (`--days <n>`: from the start of the local day `n - 1` days ago, so `--days 1` is
-    today) counts only the replies recorded since then; the time since the call before is still
-    measured from an older call.
+    today; so many days that it is before 1970 is everything) counts only the replies recorded
+    since then; the time since the call before is still measured from an older call.
   - Only the rows it needs are read: `BoardStore.replyEnvelopes` takes a trace's `run_started`,
-    `assistant_message` and `compacted` rows and leaves out the tool results, which are most of a
-    trace. The hub yields to other work between two boards.
+    `assistant_message` and `compacted` rows, each with the time of the row before it, and leaves
+    out the tool results, which are most of a trace. The hub yields to other work between two
+    boards.
 - **Health** (`#health`, `reportSilent` in `board.ts`): a `[health]` system post about a member wakes
   only its owner, or the human when it has none or its owner is retired: in `#general` for an owner
   that is a member; for the human, in `#main` for a lead, else in the thread of what started the run.

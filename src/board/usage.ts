@@ -5,8 +5,8 @@
  * Like the ledger it is built on, it is a pure reading of the members' traces: it holds nothing of
  * its own, and a model call is counted by the ledger's rules (`memberCalls`).
  */
-import { HUMAN, SYSTEM, type BoardId, type Handle, type TraceEnvelope, type UsageReport, type UsageTotals } from "../proto/board.js";
-import { memberCalls } from "./ledger.js";
+import { HUMAN, SYSTEM, type BoardId, type Handle, type UsageReport, type UsageTotals } from "../proto/board.js";
+import { memberCalls, type LedgerRow } from "./ledger.js";
 
 type Cause = UsageReport["by_cause"][number]["cause"];
 
@@ -15,8 +15,13 @@ export interface UsageMember {
   title: string | null;
   handle: Handle;
   driver: string | null;
-  /** The member's trace, or at least its runs' starts and its model's replies. */
-  trace: readonly TraceEnvelope[];
+  /**
+   * The member's trace, or at least its runs' starts and its model's replies, each of which then
+   * says when the row before it was written (`BoardStore.replyEnvelopes`).
+   */
+  trace: readonly LedgerRow[];
+  /** The board's clients: a person's own tool (their Claude Code session), which posts under its own handle. */
+  clients?: ReadonlySet<Handle>;
 }
 
 /** The two lifetimes a provider keeps a cached prompt for after its last use. */
@@ -63,17 +68,21 @@ export function usageReport(members: readonly UsageMember[], options: { since_ms
 
   for (const m of members) {
     // What started each run. The run that redoes an interrupted one is a run of its own, started
-    // as `resumed`.
+    // as `resumed`. What the human writes through a session of their own is the human's.
     const causes = new Map<number, Cause>();
     for (const { event } of m.trace) {
       if (event.type !== "run_started") continue;
       const { kind, from } = event.trigger;
-      causes.set(event.run, kind === "resumed" ? "resumed" : from === HUMAN ? "human" : from === SYSTEM ? "system" : "member");
+      const person = from === HUMAN || m.clients?.has(from) === true;
+      causes.set(event.run, kind === "resumed" ? "resumed" : person ? "human" : from === SYSTEM ? "system" : "member");
     }
-    let lastCallAt: number | null = null;
+    // A cached prompt lives from one request to the next, so the time since the call before is
+    // measured between the two requests, not between the rows of their replies: Claude Code's
+    // driver writes a reply's row only when the reply's first tool has ended.
+    let lastAskedAt: number | null = null;
     for (const reply of memberCalls({ handle: m.handle, driver: m.driver, trace: m.trace })) {
-      const before = lastCallAt;
-      if (reply.call) lastCallAt = reply.at_ms;
+      const before = lastAskedAt;
+      if (reply.call) lastAskedAt = reply.asked_ms;
       if (since !== null && reply.at_ms < since) continue;
 
       let ofBoard = byBoard.get(m.board);
@@ -98,7 +107,7 @@ export function usageReport(members: readonly UsageMember[], options: { since_ms
       }
 
       if (!reply.call) continue;
-      const gap = before === null ? null : reply.at_ms - before;
+      const gap = before === null ? null : reply.asked_ms - before;
       const kind = gap === null ? idle.first : gap <= CACHE_SHORT_MS ? idle.within_5m : gap <= CACHE_LONG_MS ? idle.within_1h : idle.over_1h;
       kind.calls += 1;
       kind.input_side += reply.input + reply.cache_read + reply.cache_write;

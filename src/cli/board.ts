@@ -297,12 +297,13 @@ function localDay(ms: number): string {
   return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
 }
 
-/** The start of the local day `days - 1` days before today: `--days 1` is today. */
+/** The start of the local day `days - 1` days before today: `--days 1` is today. So many days that it is before 1970: 0, everything. */
 export function sinceDays(days: number, now = Date.now()): number {
   const d = new Date(now);
   d.setHours(0, 0, 0, 0);
   d.setDate(d.getDate() - (days - 1));
-  return d.getTime();
+  const at = d.getTime();
+  return Number.isFinite(at) && at > 0 ? at : 0;
 }
 
 /** The share of `part` in `whole` as `12.3%`; `-` of nothing. */

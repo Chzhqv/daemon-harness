@@ -21,10 +21,17 @@ export interface LedgerJob {
   ms: number | null;
 }
 
+/**
+ * A row of a member's trace. A reader that leaves rows out (`BoardStore.replyEnvelopes`) says in
+ * `before_ms` when the row before it in the whole trace was written; with the whole trace given,
+ * the ledger sees that itself.
+ */
+export type LedgerRow = TraceEnvelope & { before_ms?: number | null };
+
 export interface LedgerMember {
   handle: Handle;
   driver: string | null;
-  trace: readonly TraceEnvelope[];
+  trace: readonly LedgerRow[];
   /** The jobs this member started. Without them a command's time is read from the trace alone. */
   jobs?: readonly LedgerJob[];
 }
@@ -138,7 +145,13 @@ function countRepeats(shell: ShellUse[]): void {
  * only what the ledger adds for it, its cost and, when it is not a repeat, its output.
  */
 export interface LedgerCall {
+  /** When the reply's row was written. Claude Code's driver writes a reply at the event after it, a tool's result as a rule, so this can be long after the reply. */
   at_ms: number;
+  /**
+   * About when the call's request went out: when the row before the reply's was written (the run's
+   * start, the context, the result of the last tool). The reply's own time for a trace's first row.
+   */
+  asked_ms: number;
   run: number;
   model: string;
   call: boolean;
@@ -173,7 +186,7 @@ function readMember(member: LedgerMember, now: number): { runs: LedgerRun[]; she
   /** The input side of the last counted call of each run, to spot a call recorded twice. */
   const lastCall = new Map<number, string>();
   const count = (
-    at_ms: number,
+    { at_ms, asked_ms }: { at_ms: number; asked_ms: number },
     run: number,
     model: string,
     usage: { input: number; cache_read: number; cache_write: number; output: number; cost_usd_micros: number },
@@ -185,7 +198,7 @@ function readMember(member: LedgerMember, now: number): { runs: LedgerRun[]; she
     r.model = model;
     const inputSide = usage.input + usage.cache_read + usage.cache_write;
     const key = `${usage.input}/${usage.cache_read}/${usage.cache_write}`;
-    const reply = { at_ms, run, model, call: false, input: 0, cache_read: 0, cache_write: 0, output: 0, cost_usd_micros: usage.cost_usd_micros };
+    const reply = { at_ms, asked_ms, run, model, call: false, input: 0, cache_read: 0, cache_write: 0, output: 0, cost_usd_micros: usage.cost_usd_micros };
     replies.push(reply);
     if (old && inputSide > 0 && lastCall.get(run) === key) return; // the same call, recorded twice
     if (inputSide > 0) {
@@ -200,9 +213,11 @@ function readMember(member: LedgerMember, now: number): { runs: LedgerRun[]; she
     Object.assign(reply, { input: usage.input, cache_read: usage.cache_read, cache_write: usage.cache_write, output: usage.output });
   };
   let open: LedgerRun | undefined; // a tool result names no run: it belongs to the one that is open
-  for (const { at_ms, event: e } of member.trace) {
+  for (const row of member.trace) {
+    const { at_ms, event: e } = row;
     const before = lastAt;
     lastAt = at_ms;
+    const when = { at_ms, asked_ms: row.before_ms ?? (before > 0 ? before : at_ms) };
     switch (e.type) {
       case "tool_result":
         if (open !== undefined) {
@@ -258,7 +273,7 @@ function readMember(member: LedgerMember, now: number): { runs: LedgerRun[]; she
         open = runs.get(e.run);
         break;
       case "assistant_message":
-        count(at_ms, e.run, e.model, e.usage, member.driver === "claude" && e["message_id"] === undefined);
+        count(when, e.run, e.model, e.usage, member.driver === "claude" && e["message_id"] === undefined);
         for (const c of e.content) {
           if (c.type !== "tool_call") continue;
           const call = readCall(c.code);
@@ -266,7 +281,7 @@ function readMember(member: LedgerMember, now: number): { runs: LedgerRun[]; she
         }
         break;
       case "compacted": {
-        count(at_ms, e.run, e.model, e.usage);
+        count(when, e.run, e.model, e.usage);
         const r = runs.get(e.run);
         if (r !== undefined) r.compactions += 1;
         break;

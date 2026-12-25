@@ -195,7 +195,11 @@ export class BoardStore {
       insertTrace: p("INSERT INTO trace_events(board, handle, seq, at_ms, type, json) VALUES (?, ?, ?, ?, ?, ?)"),
       readTrace: p("SELECT seq, at_ms, json FROM trace_events WHERE board = ? AND handle = ? AND seq > ? ORDER BY seq LIMIT ?"),
       readReplies: p(
-        "SELECT seq, at_ms, json FROM trace_events WHERE board = ? AND handle = ? AND seq > ? AND type IN ('run_started', 'assistant_message', 'compacted') ORDER BY seq LIMIT ?",
+        // `before_ms`: when the row before it was written, whatever its type (a seek in the primary key).
+        `SELECT t.seq, t.at_ms, t.json,
+           (SELECT p.at_ms FROM trace_events p WHERE p.board = t.board AND p.handle = t.handle AND p.seq < t.seq ORDER BY p.seq DESC LIMIT 1) AS before_ms
+         FROM trace_events t
+         WHERE t.board = ? AND t.handle = ? AND t.seq > ? AND t.type IN ('run_started', 'assistant_message', 'compacted') ORDER BY t.seq LIMIT ?`,
       ),
     };
   }
@@ -475,18 +479,20 @@ export class BoardStore {
 
   /**
    * The rows of a member's trace that say what its model calls cost: its runs' starts and its
-   * model's replies, in order. The tool results, which are most of a trace, are not read.
+   * model's replies, in order. The tool results, which are most of a trace, are not read. Each row
+   * says when the row before it in the whole trace was written (`before_ms`; null for the first):
+   * about then the reply's request went out.
    */
-  replyEnvelopes(board: BoardId, handle: Handle): TraceEnvelope[] {
-    const out: TraceEnvelope[] = [];
+  replyEnvelopes(board: BoardId, handle: Handle): (TraceEnvelope & { before_ms: number | null })[] {
+    const out: (TraceEnvelope & { before_ms: number | null })[] = [];
     let after = 0;
     for (;;) {
-      const page = this.#stmt["readReplies"]!.all(board, handle, after, 1000) as { seq: number; at_ms: number; json: string }[];
+      const page = this.#stmt["readReplies"]!.all(board, handle, after, 1000) as { seq: number; at_ms: number; json: string; before_ms: number | null }[];
       if (page.length === 0) return out;
       for (const row of page) {
         after = row.seq;
         const parsed = TraceEventSchema.safeParse(JSON.parse(row.json));
-        if (parsed.success) out.push({ board, handle, seq: row.seq, at_ms: row.at_ms, event: parsed.data });
+        if (parsed.success) out.push({ board, handle, seq: row.seq, at_ms: row.at_ms, before_ms: row.before_ms, event: parsed.data });
       }
     }
   }

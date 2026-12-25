@@ -149,6 +149,37 @@ describe("BoardStore", () => {
     expect(store.traceHead(a, "lead")).toBe(2);
   });
 
+  it("reads a trace's run starts and replies alone, each with the time of the row before it", () => {
+    let clock = 1000;
+    const timed = BoardStore.open(join(root, "timed.db"), { now: () => clock });
+    try {
+      const a = timed.createBoard({ cwd: "/w", project_root: "/w" }).board;
+      timed.appendBoard(a, [{ type: "member_added", handle: "lead", permission: "orchestrator", cwd: "/w", options: {} }]);
+      const usage = { input: 1, output: 1, cache_read: 0, cache_write: 0, reasoning: 0, cost_usd_micros: 0 };
+      const rows: [number, Parameters<BoardStore["appendTrace"]>[2]][] = [
+        [1000, { type: "run_started", run: 1, from_board_seq: 2, to_board_seq: 2, trigger: { kind: "notified", seq: 2, from: "human" } }],
+        [1100, { type: "context", kind: "wake", text: "go" }],
+        [1500, { type: "assistant_message", run: 1, model: "m", content: [], usage, stop: "tool_use" }],
+        [1600, { type: "tool_result", call_id: "c", cell: 0, content: [{ type: "text", text: "x".repeat(5000) }], is_error: false, ms: 1 }],
+        [9000, { type: "tool_result", call_id: "d", cell: 0, content: [], is_error: false, ms: 1 }],
+        [9500, { type: "assistant_message", run: 1, model: "m", content: [], usage, stop: "end_turn" }],
+        [9600, { type: "run_settled", run: 1, reason: "done", cursor: 2 }],
+      ];
+      for (const [at, event] of rows) {
+        clock = at;
+        timed.appendTrace(a, "lead", event);
+      }
+      expect(timed.replyEnvelopes(a, "lead").map((e) => [e.seq, e.event.type, e.at_ms, e.before_ms])).toEqual([
+        [1, "run_started", 1000, null],
+        [3, "assistant_message", 1500, 1100],
+        [6, "assistant_message", 9500, 9000],
+      ]);
+      expect(timed.replyEnvelopes(a, "nobody")).toEqual([]);
+    } finally {
+      timed.close();
+    }
+  });
+
   it("keeps an event of a type this build does not know in the raw read, and skips it in the fold input", () => {
     const a = newBoard();
     store.close();
