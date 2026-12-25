@@ -1,6 +1,6 @@
 /**
  * Pure helpers for a post's marks (pinned, the post it answers, the post it replaces, the post
- * that replaced it) and for the dossier: the posts pinned now, which every member is given.
+ * that replaced it) and for the dossier: the posts pinned now, which members are given.
  *
  * The app holds no truth of its own here. The marks are the posts' own fields as `board.get` gives
  * them, and they are kept up to date from the board's live events by the rules of the daemon's
