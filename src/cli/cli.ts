@@ -10,7 +10,7 @@ import { parseThreadId, type ThreadId } from "../proto/ids.js";
 import { CLI_MAIN, createThread, daemonRestart, daemonStatus, daemonStop, daemonUpgrade, describeError, threadShow, UPGRADE_WAIT_S, type Output } from "./commands.js";
 import { monitor } from "./monitor.js";
 import { parseBoardId, type BoardId } from "../proto/board.js";
-import { boardArchive, boardBranches, boardBudget, boardCost, boardList, boardNew, boardPin, boardPost, boardShow, boardThread, boardWait, followLog, memberAdd, memberRetire, memberTool, type ThreadCommand } from "./board.js";
+import { boardArchive, boardBranches, boardBudget, boardCost, boardList, boardNew, boardPin, boardPost, boardShow, boardThread, boardUsage, boardWait, followLog, memberAdd, memberRetire, memberTool, type ThreadCommand } from "./board.js";
 import { claudeSetup, claudeStatusLine, installClaude, removeClaude, SETUP_TARGET, SetupError } from "./setup.js";
 import { installService, removeService, serviceStatusLine } from "./service.js";
 import { connectDaemon } from "./connect.js";
@@ -35,6 +35,7 @@ boards (a lead and workers that talk through posts):
   daemon board watch <board> [--after <seq>] [--json] [--no-follow]
   daemon board wait <board> [--timeout <seconds>]
   daemon board cost <board> [--json]     (tokens, cost and time of every run)
+  daemon board usage [--days <n>] [--json]     (tokens, cost and prompt-cache use over every board, by driver, model, board and day; --days 1: today only)
   daemon board branches <board> [--json]     (its members' worktrees and branches: merged or not, size, and the merge command)
   daemon board budget <board> [<usd>|none]     (shows it, or sets it: once the board's runs have cost that much, no new run starts)
   daemon board pin <board> <seq>     (into the board's dossier, which every member is given)
@@ -78,6 +79,7 @@ type Parsed =
   | { kind: "board-list"; json: boolean; all: boolean }
   | { kind: "board-archive"; board: BoardId; restore: boolean }
   | { kind: "board-cost"; board: BoardId; json: boolean }
+  | { kind: "board-usage"; days?: number; json: boolean }
   | { kind: "board-branches"; board: BoardId; json: boolean }
   | { kind: "board-budget"; board: BoardId; usdMicros?: number | null }
   | { kind: "board-show"; board: BoardId; posts: number; json: boolean }
@@ -366,6 +368,19 @@ function parseBoard(rest: readonly string[]): Parsed {
       const board = boardArg(positionals[0], "board cost");
       expectNoArgs(positionals.slice(1));
       return { kind: "board-cost", board, json: flags.has("--json") };
+    }
+    case "usage": {
+      const { flags, positionals } = scanArgs(
+        tail,
+        new Map<string, FlagKind>([
+          ["--json", "bool"],
+          ["--days", "value"],
+        ]),
+      );
+      expectNoArgs(positionals);
+      const days = flags.has("--days") ? countFlag(flags, "--days", 0) : undefined;
+      if (days === 0) throw new UsageError("--days must be 1 or more");
+      return { kind: "board-usage", json: flags.has("--json"), ...(days !== undefined ? { days } : {}) };
     }
     case "branches": {
       const { flags, positionals } = scanArgs(tail, new Map<string, FlagKind>([["--json", "bool"]]));
@@ -732,6 +747,8 @@ export async function main(argv: string[], output: Output): Promise<number> {
       return boardArchive(paths, { board: parsed.board, restore: parsed.restore }, output);
     case "board-cost":
       return boardCost(paths, { board: parsed.board, json: parsed.json }, output);
+    case "board-usage":
+      return boardUsage(paths, { json: parsed.json, ...(parsed.days !== undefined ? { days: parsed.days } : {}) }, output);
     case "board-branches":
       return boardBranches(paths, { board: parsed.board, json: parsed.json }, output);
     case "board-budget":

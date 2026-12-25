@@ -54,6 +54,7 @@ Rules everything else follows:
 |             | `hub.ts`                                                         | **BoardHub**: every loaded board; model resolution from config; the drain before a restart or an upgrade, its note and the `[restart]` posts after it |
 |             | `slots.ts` | **RunSlots**: the cap on runs at once over every board, and the queue for a slot |
 |             | `ledger.ts`                                                      | **The ledger**: each run's calls, tokens, cost and time, read from the traces                 |
+|             | `usage.ts`                                                       | **Usage**: tokens, cost and prompt-cache use over every board, by driver, model, board and day |
 | | `sql.ts` | **board_sql**: read-only SQL over one board, in a worker thread with a time limit |
 |             | `subscription.ts`                                                | **LogPump**: gapless live streaming of events to clients                                      |
 | `agent/`  | `loop.ts`                                                        | **runLoop**: model call, tool calls, repeat; retries, fallback, compaction                    |
@@ -1199,6 +1200,39 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   - A model call is a row with input tokens. A Claude Code row written before rows carried
     `message_id` may repeat the call before it (same input, cache-read and cache-write tokens in
     the same run): its tokens are left out and its cost kept, so old boards read right too.
+- **Usage** (`usage.ts`, RPC `board.usage`, CLI `daemon board usage [--days <n>] [--json]`): the
+  same over every board, archived ones too: where the tokens and the money went, and how much of
+  the input the provider's prompt cache gave. It is a pure reading of the traces as well, and a
+  model call is counted by the ledger's rules (`memberCalls`), so its sums of calls, tokens and
+  cost are the ledgers' sums. Its runs are the runs with a reply: a run that ended before its
+  model answered is a run in the board's ledger and none here.
+  - It gives the total and a row per driver, per model, per board, per cause (costliest first) and
+    per local day: runs with a reply in that row, model calls, input, cache-write, cache-read and output
+    tokens, and cost. The text shows the share of the input side (input, cache-write and
+    cache-read tokens together) that was read from the cache, the ten boards that cost most and
+    the last fourteen days with a run; `--json` has every row.
+  - `by_cause` sorts the runs by what started them (the `trigger` of `run_started`): a post of the
+    human, of another member or of the daemon (a job's end, a health note, a restart), or the
+    daemon picking up an interrupted run. A post by a client of the board, the human's own Claude
+    Code session, is the human's. It shows what the members' talk among themselves costs beside
+    the work the human asked for.
+  - `idle` sorts the model calls by the time from the same member's request before to this one: a
+    member's first call, up to 5 minutes, up to an hour, and longer. A provider keeps a cached
+    prompt for 5 minutes or for an hour after its last use, so the last group is the calls that
+    no lifetime covers, and the group before it the calls that only the longer one covers.
+    - A request's time is not recorded, so it is taken as the time of the row before the reply's
+      in the member's trace (`LedgerCall.asked_ms`): the run's start, the context, or the result of
+      the last tool, after which the next request goes out. The reply's own row will not do: the
+      Claude Code driver writes it when the reply's first tool has ended, which can be long after.
+    - It is an estimate: a provider's cache is shared by everything that sends the same prefix, and
+      a request that waited in a queue went out later than the row before it.
+  - `since_ms` (`--days <n>`: from the start of the local day `n - 1` days ago, so `--days 1` is
+    today; so many days that it is before 1970 is everything) counts only the replies recorded
+    since then; the time since the call before is still measured from an older call.
+  - Only the rows it needs are read: `BoardStore.replyEnvelopes` takes a trace's `run_started`,
+    `assistant_message` and `compacted` rows, each with the time of the row before it, and leaves
+    out the tool results, which are most of a trace. The hub yields to other work between two
+    boards.
 - **Health** (`#health`, `reportSilent` in `board.ts`): a `[health]` system post about a member wakes
   only its owner, or the human when it has none or its owner is retired: in `#general` for an owner
   that is a member; for the human, in `#main` for a lead, else in the thread of what started the run.
@@ -1365,7 +1399,7 @@ neither waits for nor tries again. With no `DBUS_SESSION_BUS_ADDRESS` in its env
 | ------- | ----------------------------------------------------------------------------------------------------------------------------- |
 | Daemon  | `initialize`, `daemon.status`, `daemon.shutdown`                                                                        |
 | Threads | `thread.create`, `thread.get`, `thread.events`, `thread.subscribe`, `thread.unsubscribe`                            |
-| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.budget`, `board.branches` |
+| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.usage`, `board.budget`, `board.branches` |
 | Members | `member.add`, `member.retire`, `member.tool` (member token only)                                                          |
 | Jobs    | `job.list`, `job.read`, `job.stop` (the human's job control, section 7)                                                   |
 | Traces  | `trace.events`, `trace.subscribe`                                                                                         |
@@ -1441,6 +1475,7 @@ daemon daemon run | status [--json] | stop [--force] | restart [--force] | upgra
 daemon board new [--cwd <dir>] [--model <id>] [--driver daemon|claude] [--title <t>] [--no-lead] [--] ["<first message>"]
 daemon board list | show <board> | watch <board> | wait <board> | cost <board> | branches <board> [--json]
 daemon board budget <board> [<usd>|none]
+daemon board usage [--days <n>] [--json]     # tokens and cost over every board: by driver, model, board, day and what started the run
 daemon setup [claude|service [--remove]]
 daemon board pin <board> <seq>  ·  daemon board unpin <board> <seq>
 daemon board thread new <board> <slug> [--title <t>] [--participants <h,h|all>]     # default: all
@@ -1969,3 +2004,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-22 | `scripts/first-install.sh` goes from a fresh clone to a `daemon` command: the pinned Node (checked against its published SHA-256), the build and the launcher. GitHub Actions runs the typecheck and the unit tests on `main` and on pull requests |
 | 2026-12-25 | The notice that a board has finished quotes the newest post made since its runs began, and no older one: not a post from work before, not one older than the human's (or a client's) last post, not one they replaced. It passes over a system note that wakes nobody (a retire, a hold), quotes one that woke a member (the `[health]` note of a failed run), and has no text when the newest post is the human's or a client's or there is none |
 | 2026-12-25 | The daemon's own driver asks for prompt caching where it is needed: a request for an Anthropic model through OpenRouter carries `cache_control`, a provider's `prompt_cache` turns it on or off elsewhere, and tokens written to the cache are counted (`usage.cache_write`). A test holds that a member's every model call starts with the whole call before it |
+| 2026-12-25 | `daemon board usage` (`board.usage`): tokens, cost and prompt-cache use over every board, by driver, model, board, day and what started the run (the human, a member, the daemon, a resume), and the model calls by the time since the member's call before, which shows what a cache lifetime covered. Counted by the ledger's rules; only the traces' run starts and model replies are read |

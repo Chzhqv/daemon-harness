@@ -697,6 +697,61 @@ export const BoardLedgerSchema = z.looseObject({
 });
 export type BoardLedger = z.infer<typeof BoardLedgerSchema>;
 
+// ---------------------------------------------------------------- usage over every board
+
+const UsageTotalsShape = {
+  /** Runs with a model reply in this row's part of the report. */
+  runs: Count,
+  /** Model calls. */
+  calls: Count,
+  /** Input tokens that were neither read from nor written to the cache. */
+  input: Count,
+  cache_read: Count,
+  cache_write: Count,
+  output: Count,
+  cost_usd_micros: Count,
+};
+export const UsageTotalsSchema = z.looseObject(UsageTotalsShape);
+export type UsageTotals = z.infer<typeof UsageTotalsSchema>;
+
+/** Some model calls: how many, their whole input (plain, read from the cache and written to it), and the part read from the cache. */
+const UsageIdleSchema = z.looseObject({ calls: Count, input_side: Count, cache_read: Count });
+
+/** Where the tokens and the money went over every board, read from the members' traces. */
+export const UsageReportSchema = z.looseObject({
+  /** Only model replies recorded at or after this time are counted; null: all of them. */
+  since_ms: Count.nullable(),
+  /** Boards with a model reply in the report. */
+  boards: Count,
+  total: UsageTotalsSchema,
+  /** Costliest first, like `by_model` and `by_board`. */
+  by_driver: z.array(z.looseObject({ driver: z.string(), ...UsageTotalsShape })),
+  by_model: z.array(z.looseObject({ model: z.string(), ...UsageTotalsShape })),
+  by_board: z.array(z.looseObject({ board: z.number().int().positive(), title: z.string().nullable(), ...UsageTotalsShape })),
+  /** The daemon's local days (`YYYY-MM-DD`), oldest first. */
+  by_day: z.array(z.looseObject({ day: z.string(), ...UsageTotalsShape })),
+  /**
+   * By what started the run: a post of the human (a client of the board, their own session,
+   * included), of another member or of the daemon (a job's end, a health note, a restart), or the
+   * daemon picking up a run that was interrupted. Costliest first.
+   */
+  by_cause: z.array(z.looseObject({ cause: z.enum(["human", "member", "system", "resumed"]), ...UsageTotalsShape })),
+  /**
+   * The model calls by the time from the same member's request before to this one (a request is
+   * timed at the trace row before its reply's). A provider keeps a cached
+   * prompt for 5 minutes or for an hour after its last use, so these are the calls that either
+   * lifetime covers, and the ones no cache covers.
+   */
+  idle: z.looseObject({
+    /** A member's first call: there is nothing of its own to read. */
+    first: UsageIdleSchema,
+    within_5m: UsageIdleSchema,
+    within_1h: UsageIdleSchema,
+    over_1h: UsageIdleSchema,
+  }),
+});
+export type UsageReport = z.infer<typeof UsageReportSchema>;
+
 /** `@handle` and `@all` in prose, deduplicated, in order of first use. Never a wake. */
 export function parseMentions(body: string): Handle[] {
   const out: Handle[] = [];

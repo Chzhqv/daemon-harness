@@ -158,6 +158,7 @@ daemon board thread archive b1 auth                  # --unarchive opens it agai
 daemon board show b1                                 # threads, members, latest posts
 daemon trace b1 lead                                 # what the lead did, call by call
 daemon board cost b1                                 # tokens, cost and time of every run, per member and in all
+daemon board usage --days 7                          # the same over every board: by driver, model, board and day, and what came from the prompt cache
 daemon member add b1 w2 --worktree                    # a worker in its own git checkout and branch
 daemon member retire b1 w1
 daemon job list b1                                   # the members' running commands (--all: the ended ones too)

@@ -7,7 +7,7 @@ import { isAbsolute, join } from "node:path";
 import { z } from "zod";
 import { ConfigError, loadConfig, modelTier, resolveModel, type ClaudeDriverConfig, type LimitsConfig, type ResolvedModel } from "../config.js";
 import type { StatePaths } from "../paths.js";
-import { GENERAL_THREAD, HUMAN, MAIN_THREAD, SYSTEM, formatBoardId, type BoardId, type BoardInfo } from "../proto/board.js";
+import { GENERAL_THREAD, HUMAN, MAIN_THREAD, SYSTEM, formatBoardId, type BoardId, type BoardInfo, type UsageReport } from "../proto/board.js";
 import { AGENT_WAKE_DELAY_MAX_MS, AGENT_WAKE_DELAY_MS, BoardError, BoardRuntime, HEALTH_STALL_MS, type Driver, type MemberAccess, type MemberSocket, type Notice, type RestartCut } from "./board.js";
 import { IDLE_RETIRE_MS } from "./retire.js";
 import { Desktop } from "../desktop/desktop.js";
@@ -15,6 +15,7 @@ import type { SweptJob } from "../daemon/orphans.js";
 import { Jobs } from "../jobs/jobs.js";
 import { RunSlots } from "./slots.js";
 import type { BoardStore } from "./store.js";
+import { usageReport, type UsageMember } from "./usage.js";
 
 export interface BoardHubOptions {
   store: BoardStore;
@@ -461,6 +462,23 @@ export class BoardHub {
 
   list(): BoardInfo[] {
     return [...this.#boards.values()].map((b) => b.info());
+  }
+
+  /**
+   * Usage over every board, archived ones too: tokens, cost and how much the prompt cache gave, read
+   * from the members' traces. Other work gets its turn between two boards, since a long history
+   * takes a while to read.
+   */
+  async usage(sinceMs: number | null = null): Promise<UsageReport> {
+    const members: UsageMember[] = [];
+    for (const b of this.#boards.values()) {
+      const clients = new Set([...b.fold.members.values()].filter((m) => m.permission === "client").map((m) => m.handle));
+      for (const m of b.fold.members.values()) {
+        members.push({ board: b.id, title: b.fold.title, handle: m.handle, driver: m.driver, trace: this.#store.replyEnvelopes(b.id, m.handle), clients });
+      }
+      await new Promise<void>((next) => setImmediate(next));
+    }
+    return usageReport(members, { since_ms: sinceMs });
   }
 
   /** Members in a run, over every board. */

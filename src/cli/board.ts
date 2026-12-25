@@ -3,7 +3,7 @@
  * Exit codes: 0 fine, 1 refused or failed, 2 usage or the daemon cannot be reached.
  */
 import type { StatePaths } from "../paths.js";
-import { formatBoardId, type BoardId, type BoardLedger } from "../proto/board.js";
+import { formatBoardId, type BoardId, type BoardLedger, type UsageReport } from "../proto/board.js";
 import { nativeParts } from "../proto/events.js";
 import { notify } from "../proto/rpc.js";
 import { NO_DAEMON_MESSAGE, NoDaemon, connectDaemon } from "./connect.js";
@@ -282,6 +282,101 @@ export async function boardCost(paths: StatePaths, opts: { board: BoardId; json:
     const { ledger } = await client.call("board.cost", { board: opts.board });
     if (opts.json) output.out(JSON.stringify(ledger));
     else for (const line of renderLedger(ledger)) output.out(line);
+    return 0;
+  });
+}
+
+/** How many boards and days the usage report prints; `--json` has them all. */
+const USAGE_BOARDS = 10;
+const USAGE_DAYS = 14;
+
+/** `YYYY-MM-DD` in local time. */
+function localDay(ms: number): string {
+  const d = new Date(ms);
+  const two = (n: number): string => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
+}
+
+/** The start of the local day `days - 1` days before today: `--days 1` is today. So many days that it is before 1970: 0, everything. */
+export function sinceDays(days: number, now = Date.now()): number {
+  const d = new Date(now);
+  d.setHours(0, 0, 0, 0);
+  d.setDate(d.getDate() - (days - 1));
+  const at = d.getTime();
+  return Number.isFinite(at) && at > 0 ? at : 0;
+}
+
+/** The share of `part` in `whole` as `12.3%`; `-` of nothing. */
+const share = (part: number, whole: number): string => (whole === 0 ? "-" : `${((100 * part) / whole).toFixed(1)}%`);
+
+/** Rows as a table: the first column to the left, the rest to the right. */
+function columns(rows: string[][]): string[] {
+  const width = rows[0]!.map((_, i) => Math.max(...rows.map((r) => r[i]!.length)));
+  return rows.map((r) => r.map((c, i) => (i === 0 ? c.padEnd(width[i]!) : c.padStart(width[i]!))).join("  ").trimEnd());
+}
+
+/**
+ * The usage report as text: one line that sums it up, then a table by driver, by model, by board
+ * (the costliest) and by day (the newest), and how much of the input the prompt cache gave by the
+ * time since the member's call before.
+ */
+export function renderUsage(u: UsageReport): string[] {
+  const t = u.total;
+  const span = u.since_ms === null ? "of all time" : `since ${localDay(u.since_ms)}`;
+  const s = (n: number, word: string): string => `${thousands(n)} ${word}${n === 1 ? "" : "s"}`;
+  const out = [`usage ${span}: ${s(u.boards, "board")}, ${s(t.runs, "run")}, ${s(t.calls, "model call")}, ${dollars(t.cost_usd_micros)}`];
+  if (t.runs === 0) return out;
+
+  type Totals = UsageReport["total"];
+  const cells = (r: Totals): string[] => [
+    thousands(r.runs),
+    thousands(r.calls),
+    thousands(r.input),
+    thousands(r.cache_write),
+    thousands(r.cache_read),
+    thousands(r.output),
+    dollars(r.cost_usd_micros),
+    share(r.cache_read, r.input + r.cache_write + r.cache_read),
+  ];
+  const table = (name: string, rows: [string, Totals][]): void => {
+    out.push("", ...columns([[name, "runs", "calls", "input", "cache write", "cache read", "output", "cost", "from cache"], ...rows.map(([label, r]) => [label, ...cells(r)])]));
+  };
+  table("driver", u.by_driver.map((r) => [r.driver, r]));
+  table("model", u.by_model.map((r) => [r.model, r]));
+  table("board", u.by_board.slice(0, USAGE_BOARDS).map((r) => [oneLine(`${formatBoardId(r.board)} ${r.title ?? ""}`, 40), r]));
+  if (u.by_board.length > USAGE_BOARDS) out.push(`(the ${USAGE_BOARDS} boards that cost most, of ${u.by_board.length})`);
+  table("day", u.by_day.slice(-USAGE_DAYS).map((r) => [r.day, r]));
+  if (u.by_day.length > USAGE_DAYS) out.push(`(the last ${USAGE_DAYS} days with a run, of ${u.by_day.length})`);
+  const causes: Record<UsageReport["by_cause"][number]["cause"], string> = {
+    human: "a post of the human",
+    member: "a post of a member",
+    system: "a post of the daemon",
+    resumed: "an interrupted run",
+  };
+  table("run started by", u.by_cause.map((r) => [causes[r.cause], r]));
+
+  const idle: [string, UsageReport["idle"]["first"]][] = [
+    ["a member's first call", u.idle.first],
+    ["up to 5 minutes", u.idle.within_5m],
+    ["5 to 60 minutes", u.idle.within_1h],
+    ["over 60 minutes", u.idle.over_1h],
+  ];
+  out.push(
+    "",
+    ...columns([
+      ["time since the member's call before", "calls", "read", "from cache"],
+      ...idle.map(([label, i]) => [label, thousands(i.calls), thousands(i.input_side), share(i.cache_read, i.input_side)]),
+    ]),
+  );
+  return out;
+}
+
+/** `daemon board usage`: where the tokens and the money went over every board. */
+export async function boardUsage(paths: StatePaths, opts: { days?: number; json: boolean }, output: Output): Promise<number> {
+  return withDaemon(paths, output, 2, async ({ client }) => {
+    const { usage } = await client.call("board.usage", opts.days !== undefined ? { since_ms: sinceDays(opts.days) } : {});
+    if (opts.json) output.out(JSON.stringify(usage));
+    else for (const line of renderUsage(usage)) output.out(line);
     return 0;
   });
 }
