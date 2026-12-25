@@ -622,6 +622,22 @@ export interface BoardInfo {
   budget: { limit_usd_micros: number; spent_usd_micros: number; held: boolean; waiting: number } | null;
 }
 
+/** A post that `board.search` found. */
+export interface SearchResult {
+  board: BoardId;
+  board_title: string | null;
+  seq: BoardSeq;
+  thread: number;
+  thread_slug: string;
+  author: Handle;
+  at_ms: number;
+  /** The later post that replaced this one. */
+  superseded_by: BoardSeq | null;
+  /** The body as one line around the first match, cut to about 160 characters. */
+  snippet: string;
+  body: string;
+}
+
 // ---------------------------------------------------------------- ledger
 
 const Count = z.number().int().nonnegative();

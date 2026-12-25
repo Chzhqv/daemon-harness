@@ -23,6 +23,7 @@ const specMethods = [
   "thread.events",
   "board.create",
   "board.list",
+  "board.search",
   "board.archive",
   "board.cost",
   "board.usage",
@@ -143,6 +144,19 @@ describe("params", () => {
   it("fail thread.events over a limit of 500 and accept 500", () => {
     expect(methods["thread.events"].params.safeParse({ thread: 3, limit: 501 }).success).toBe(false);
     expect(methods["thread.events"].params.safeParse({ thread: 3, limit: 500 }).success).toBe(true);
+  });
+
+  it("bound board.search: a text of 1 to 1,000 characters, at most 200 results, 20 by default", () => {
+    const search = methods["board.search"].params;
+    expect(search.parse({ text: "x" })).toEqual({ text: "x", limit: 20, all: false });
+    expect(search.safeParse({ text: "x".repeat(1000), limit: 200 }).success).toBe(true);
+    expect(search.safeParse({ text: "" }).success).toBe(false);
+    expect(search.safeParse({ text: "x".repeat(1001) }).success).toBe(false);
+    expect(search.safeParse({ text: "x", limit: 0 }).success).toBe(false);
+    expect(search.safeParse({ text: "x", limit: 201 }).success).toBe(false);
+    // SQLite would read the pattern up to the NUL only, and match every post that holds "foo".
+    expect(search.safeParse({ text: "foo\u0000bar" }).success).toBe(false);
+    expect(search.safeParse({ text: "\u0000" }).success).toBe(false);
   });
 
   it("default force to false in daemon.shutdown and accept a nullable reason", () => {

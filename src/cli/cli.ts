@@ -11,7 +11,8 @@ import { parseThreadId, type ThreadId } from "../proto/ids.js";
 import { CLI_MAIN, createThread, daemonRestart, daemonStatus, daemonStop, daemonUpgrade, describeError, threadShow, UPGRADE_WAIT_S, type Output } from "./commands.js";
 import { monitor } from "./monitor.js";
 import { parseBoardId, type BoardId } from "../proto/board.js";
-import { boardArchive, boardBranches, boardBudget, boardCost, boardExport, boardList, boardNew, boardPin, boardPost, boardShow, boardThread, boardUsage, boardWait, followLog, memberAdd, memberRetire, memberTool, type ThreadCommand } from "./board.js";
+import { SEARCH_LIMIT_MAX, SEARCH_TEXT_MAX } from "../proto/rpc.js";
+import { boardArchive, boardBranches, boardBudget, boardCost, boardExport, boardList, boardNew, boardPin, boardPost, boardSearch, boardShow, boardThread, boardUsage, boardWait, followLog, memberAdd, memberRetire, memberTool, type ThreadCommand } from "./board.js";
 import { claudeSetup, claudeStatusLine, installClaude, removeClaude, SETUP_TARGET, SetupError } from "./setup.js";
 import { installService, removeService, serviceStatusLine } from "./service.js";
 import { connectDaemon } from "./connect.js";
@@ -51,6 +52,7 @@ boards (a lead and workers that talk through posts):
   daemon attention [--json]     (what waits for you on every board: posts that woke you and have no answer of yours, members on hold)
   daemon attention clear [<board>]     (you have seen them: they are listed no more)
   daemon post <board> [--thread <slug>] [--wake <h,h|none>] [--pin] [--supersedes <seq>] [--] "<text>"
+  daemon search [--board <board>] [--author <handle>] [--since <days>] [--limit <n>] [--all] [--json] [--] "<text>"     (the posts that contain the text, on every board, newest first; --since 1: today's; --limit: default 20, at most 200; --all: archived boards too)
   daemon member add <board> <handle> [--model <id>] [--driver daemon|claude] [--lead] [--owner <handle>] [--worktree [--repo <dir>]] [--desktop]
   daemon member-tool <tool> ['<json>'|-]     (inside a member's run: one board tool, as that member)
   daemon member retire <board> <handle>
@@ -102,6 +104,7 @@ type Parsed =
   | { kind: "board-pin"; board: BoardId; seq: number; pinned: boolean }
   | ({ kind: "board-thread"; board: BoardId } & ThreadCommand)
   | { kind: "post"; board: BoardId; thread: string; wake?: string[]; text: string; pinned?: boolean; supersedes?: number }
+  | { kind: "search"; text: string; board?: BoardId; author?: string; sinceDays?: number; limit: number; all: boolean; json: boolean }
   | { kind: "member-add"; board: BoardId; handle: string; lead: boolean; model?: string; owner?: string; worktree: boolean; repo?: string; driver?: "daemon" | "claude"; desktop?: boolean }
   | { kind: "member-retire"; board: BoardId; handle: string }
   | { kind: "trace"; board: BoardId; handle: string; after: number; json: boolean; follow: boolean }
@@ -539,6 +542,43 @@ function parsePost(rest: readonly string[]): Parsed {
   };
 }
 
+function parseSearch(rest: readonly string[]): Parsed {
+  const { flags, positionals } = scanArgs(
+    rest,
+    new Map<string, FlagKind>([
+      ["--board", "value"],
+      ["--author", "value"],
+      ["--since", "value"],
+      ["--limit", "value"],
+      ["--all", "bool"],
+      ["--json", "bool"],
+    ]),
+  );
+  const text = positionals[0];
+  if (positionals.length !== 1 || text === undefined) {
+    throw new UsageError("search needs exactly one text to look for (put it after -- if it starts with -)");
+  }
+  if (text.trim() === "") throw new UsageError("the text to search for is empty");
+  if (text.length > SEARCH_TEXT_MAX) throw new UsageError(`the text to search for is longer than ${SEARCH_TEXT_MAX} characters`);
+  const board = flags.has("--board") ? boardArg(stringFlag(flags, "--board"), "--board") : undefined;
+  const author = stringFlag(flags, "--author")?.replace(/^@/, "");
+  if (author === "") throw new UsageError("--author needs a handle, such as lead or human");
+  const sinceDays = flags.has("--since") ? countFlag(flags, "--since", 0) : undefined;
+  if (sinceDays === 0) throw new UsageError("--since must be 1 or more: 1 is today, 2 is since yesterday");
+  const limit = countFlag(flags, "--limit", 20);
+  if (limit === 0) throw new UsageError("--limit must be 1 or more");
+  return {
+    kind: "search",
+    text,
+    limit: Math.min(limit, SEARCH_LIMIT_MAX),
+    all: flags.has("--all"),
+    json: flags.has("--json"),
+    ...(board !== undefined ? { board } : {}),
+    ...(author !== undefined ? { author } : {}),
+    ...(sinceDays !== undefined ? { sinceDays } : {}),
+  };
+}
+
 function driverFlag(value: string | undefined): "daemon" | "claude" | undefined {
   if (value === undefined) return undefined;
   if (value !== "daemon" && value !== "claude") throw new UsageError(`--driver is daemon or claude, not ${value}`);
@@ -727,6 +767,8 @@ function parse(argv: readonly string[]): Parsed {
       return parseBoard(rest);
     case "post":
       return parsePost(rest);
+    case "search":
+      return parseSearch(rest);
     case "member":
       return parseMember(rest);
     case "trace":
@@ -857,6 +899,10 @@ export async function main(argv: string[], output: Output): Promise<number> {
     case "post": {
       const { kind: _k, ...opts } = parsed;
       return boardPost(paths, opts, output);
+    }
+    case "search": {
+      const { kind: _k, ...opts } = parsed;
+      return boardSearch(paths, opts, output);
     }
     case "member-add": {
       const { kind: _k, ...opts } = parsed;

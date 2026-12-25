@@ -158,6 +158,25 @@ export const PostViewSchema = z.looseObject({
   superseded_by: SeqSchema.nullable().default(null),
 });
 
+/** The longest text `board.search` takes, in UTF-16 units: SQLite refuses a pattern of more than 50,000 bytes, and a unit makes at most 16. */
+export const SEARCH_TEXT_MAX = 1000;
+/** The most posts one `board.search` returns. */
+export const SEARCH_LIMIT_MAX = 200;
+
+/** A post that `board.search` found: see `SearchResult` in `proto/board.ts`. */
+export const SearchResultSchema = z.looseObject({
+  board: BoardIdSchema,
+  board_title: z.string().nullable(),
+  seq: SeqSchema,
+  thread: z.number().int().positive(),
+  thread_slug: z.string(),
+  author: HandleSchema,
+  at_ms: MillisSchema,
+  superseded_by: SeqSchema.nullable(),
+  snippet: z.string(),
+  body: z.string(),
+});
+
 const WireBoardEnvelopeSchema = z.looseObject({ board: BoardIdSchema, seq: SeqSchema, at_ms: MillisSchema, event: WireEventSchema });
 const WireTraceEnvelopeSchema = z.looseObject({
   board: BoardIdSchema,
@@ -257,6 +276,24 @@ function boardMethods() {
     "board.list": {
       params: z.looseObject({}).prefault({}),
       result: z.looseObject({ boards: z.array(BoardInfoSchema) }),
+    },
+    /**
+     * The posts whose body contains `text`, letter case ignored, newest first: the first `limit`,
+     * and how many match in all (`total`). Over one board (`board`, archived or not), or over every
+     * board that is not archived (`all`: those too). It reads only.
+     */
+    "board.search": {
+      params: z.looseObject({
+        // SQLite reads a pattern up to its first NUL, so a text with one would match as its start alone.
+        text: z.string().min(1).max(SEARCH_TEXT_MAX).regex(/^[^\0]*$/, "the text holds a NUL character"),
+        board: BoardIdSchema.optional(),
+        author: HandleSchema.optional(),
+        /** Only posts from this time on. */
+        since_ms: MillisSchema.optional(),
+        limit: z.number().int().positive().max(SEARCH_LIMIT_MAX).default(20),
+        all: z.boolean().default(false),
+      }),
+      result: z.looseObject({ results: z.array(SearchResultSchema), total: CountSchema }),
     },
     "board.get": {
       params: z.looseObject({ board: BoardIdSchema, posts: CountSchema.max(500).default(50) }),

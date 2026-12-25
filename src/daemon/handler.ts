@@ -205,6 +205,17 @@ export class DaemonHandler implements RpcHandler {
       }
       case "board.list":
         return { boards: this.#hub.list() };
+      case "board.search": {
+        const p = params as { text: string; board?: number; author?: string; since_ms?: number; limit: number; all: boolean };
+        return this.#hub.search({
+          text: p.text,
+          limit: p.limit,
+          all: p.all,
+          ...(p.board !== undefined ? { board: p.board } : {}),
+          ...(p.author !== undefined ? { author: p.author } : {}),
+          ...(p.since_ms !== undefined ? { sinceMs: p.since_ms } : {}),
+        });
+      }
       case "board.cost":
         return { ledger: this.#hub.get(params["board"] as number).ledger() };
       case "board.usage":

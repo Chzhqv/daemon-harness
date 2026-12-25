@@ -6,7 +6,7 @@ import { closeSync, fchmodSync, fstatSync, openSync, writeFileSync } from "node:
 import type { StatePaths } from "../paths.js";
 import { BoardEventSchema, formatBoardId, type BoardEnvelope, type BoardId, type BoardLedger, type UsageReport } from "../proto/board.js";
 import { nativeParts } from "../proto/events.js";
-import { notify } from "../proto/rpc.js";
+import { SEARCH_LIMIT_MAX, notify } from "../proto/rpc.js";
 import { NO_DAEMON_MESSAGE, NoDaemon, connectDaemon } from "./connect.js";
 import { describeError, withDaemon, type Output } from "./commands.js";
 import { renderBoardExport } from "./export.js";
@@ -536,6 +536,56 @@ export async function boardPost(
     const pinned = opts.pinned === true ? ", pinned" : "";
     const replaces = opts.supersedes !== undefined ? `; #${opts.supersedes} is superseded` : "";
     output.out(`#${r.seq} posted in t${r.thread}${pinned}${replaces}; woke ${woke}`);
+    return 0;
+  });
+}
+
+/** A time as a search result says it: local, "2026-12-11 02:11". */
+function localTime(ms: number): string {
+  const d = new Date(ms);
+  const two = (n: number): string => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
+}
+
+/** What `--since <days>` starts at: the start of the local day `days - 1` days ago, so 1 is today. Undefined: before any date. */
+function sinceMs(days: number): number | undefined {
+  const d = new Date();
+  d.setHours(0, 0, 0, 0);
+  d.setDate(d.getDate() - (days - 1));
+  return Number.isNaN(d.getTime()) ? undefined : d.getTime();
+}
+
+/**
+ * `daemon search`: the posts whose body contains the text, newest first, one line each: the board
+ * and its title, the post's seq, thread and author, when it was posted, and the body around the
+ * first match. A last line says how many more match than were asked for.
+ */
+export async function boardSearch(
+  paths: StatePaths,
+  opts: { text: string; board?: BoardId; author?: string; sinceDays?: number; limit: number; all: boolean; json: boolean },
+  output: Output,
+): Promise<number> {
+  return withDaemon(paths, output, 2, async ({ client }) => {
+    const since = opts.sinceDays !== undefined ? sinceMs(opts.sinceDays) : undefined;
+    const { results, total } = await client.call("board.search", {
+      text: opts.text,
+      limit: opts.limit,
+      all: opts.all,
+      ...(opts.board !== undefined ? { board: opts.board } : {}),
+      ...(opts.author !== undefined ? { author: opts.author } : {}),
+      ...(since !== undefined ? { since_ms: since } : {}),
+    });
+    if (opts.json) {
+      output.out(JSON.stringify(results));
+      return 0;
+    }
+    if (results.length === 0) output.out("no post matches");
+    for (const r of results) {
+      const mark = r.superseded_by !== null ? ` · superseded by #${r.superseded_by}` : "";
+      output.out(`${`${formatBoardId(r.board)} ${r.board_title ?? ""}`.trim()}  #${r.seq} [#${r.thread_slug}] @${r.author}${mark}  ${localTime(r.at_ms)}  ${r.snippet}`);
+    }
+    const more = total - results.length;
+    if (more > 0) output.out(`(${more} more match: narrow the search, or raise --limit up to ${SEARCH_LIMIT_MAX})`);
     return 0;
   });
 }
