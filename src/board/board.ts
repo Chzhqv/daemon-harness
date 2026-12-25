@@ -51,6 +51,7 @@ import {
   type Handle,
   type JobEndedEvent,
   type JobSpawnedEvent,
+  type LaterView,
   type MemberInfo,
   type MemberState,
   type Participants,
@@ -66,7 +67,7 @@ import {
 } from "../proto/board.js";
 import { BoardError } from "./errors.js";
 import { Holds, LIMIT_RESUME_MARGIN_MS } from "./holds.js";
-import { BoardFold, deliverable, heldBy, immediate, postWakes, type Deliverable, type FoldJob, type FoldMember, type FoldThread, type FoldWait } from "./fold.js";
+import { BoardFold, deliverable, heldBy, immediate, laterSlot, postWakes, type Deliverable, type FoldJob, type FoldLater, type FoldMember, type FoldThread, type FoldWait } from "./fold.js";
 import { IDLE_RETIRE_MS, isIdle, nextFreeHandle, retireNote, successor, threadSettled, windowText, type IdleFacts } from "./retire.js";
 import { boardLedger, rowCost, type LedgerJob } from "./ledger.js";
 import type { RunSlots } from "./slots.js";
@@ -218,6 +219,16 @@ function localTime(ms: number): string {
   const two = (n: number): string => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
 }
+
+/** The most later posts a board holds open at once. */
+export const LATER_MAX = 50;
+/** The shortest interval of a later post that repeats. */
+export const LATER_EVERY_MIN_MS = 60_000;
+/**
+ * A later post that is still due after a pass (its write failed, or the clock reached its time
+ * between the look and the setting of the timer) is looked at again after this long, not at once.
+ */
+export const LATER_RETRY_MS = 1_000;
 
 /** What the board's timer is set for when it is set for nothing (`#timerAt`). */
 const NO_TIMER: Readonly<{ wall: number; mono: number }> = { wall: Infinity, mono: Infinity };
@@ -371,6 +382,19 @@ export interface PostParams {
   supersedes?: BoardSeq | null;
 }
 
+/** A post that passed the rules (`#checkPost`), its thread and its wake list settled: what `#writePost` writes. */
+interface CheckedPost {
+  author: Handle;
+  authorMember: FoldMember | null;
+  thread: FoldThread;
+  body: string;
+  wake: Handle[];
+  kind: PostKind;
+  replyTo: BoardSeq | null;
+  pinned: boolean;
+  supersedes: BoardSeq | null;
+}
+
 /**
  * Why a post is the human's to supersede or unpin, as a refusal says it: the human wrote it or
  * pinned it (rule B). `ask` is whom the refused member asks.
@@ -460,12 +484,12 @@ export class BoardRuntime {
   readonly #jobBook: JobBook;
   #scheduled = false;
   #stopping = false;
-  /** The board's one timer: set for the next time limit of a wait, or the next end of a delay. */
+  /** The board's one timer: set for the next time limit of a wait, end of a hold or slot of a later post, or the next end of a delay. */
   #timer: NodeJS.Timeout | undefined;
   /**
-   * What the timer is set for, each on its own clock: the next time limit of a wait on the wall
-   * clock (`Date.now()`), as the log stores it, and the next end of a delay on the monotonic clock
-   * (`performance.now()`). Infinity: none.
+   * What the timer is set for, each on its own clock: the next time limit of a wait, end of a hold
+   * or slot of a later post on the wall clock (`Date.now()`), as the log stores it, and the next
+   * end of a delay on the monotonic clock (`performance.now()`). Infinity: none.
    */
   #timerAt = NO_TIMER;
   /**
@@ -1414,6 +1438,14 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
   }
 
   post(params: PostParams): PostReply {
+    return this.#writePost(this.#checkPost(params));
+  }
+
+  /**
+   * Checks a post against the rules and settles its thread and its wake list (trimmed, without
+   * repeats and without the author). It throws what `post` refuses and writes nothing.
+   */
+  #checkPost(params: PostParams): CheckedPost {
     const { author } = params;
     this.#notArchived();
     const authorMember = author === HUMAN || author === SYSTEM ? null : this.#activeMember(author);
@@ -1454,28 +1486,41 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
     }
     const supersedes = params.supersedes ?? null;
     if (supersedes !== null) this.#checkSupersede(author, authorMember, supersedes);
+    return { author, authorMember, thread, body, wake, kind: params.kind ?? (author === SYSTEM ? "system" : "chat"), replyTo: params.replyTo ?? null, pinned, supersedes };
+  }
 
+  /**
+   * Writes a checked post, then does what follows a post. `also` gives more events for the same
+   * transaction, after the `posted` event and from its seq: the `later_fired` of a later post.
+   */
+  #writePost(post: CheckedPost, also?: (seq: BoardSeq) => readonly BoardEvent[]): PostReply {
+    const { author, authorMember, thread, body, wake, pinned, supersedes } = post;
     const added = wake.filter((h) => h !== ALL && h !== HUMAN && !this.fold.participates(thread.id, h));
     // A post into an archived thread opens it again first. A post of the human's (or a client's)
     // into a thread that is open and not settled may be the answer that settles it: checked after.
     const reopens = thread.archived;
     const recheck = !reopens && (author === HUMAN || authorMember?.permission === "client") && !threadSettled(this.fold, thread.id);
-    const env = this.#commit([
+    const events: BoardEvent[] = [
       ...(reopens ? [{ type: "thread_reopened", thread: thread.id } as const] : []),
       {
         type: "posted",
         thread: thread.id,
         author,
-        kind: params.kind ?? (author === SYSTEM ? "system" : "chat"),
+        kind: post.kind,
         body,
         wake,
         refs: parseMentions(body),
-        reply_to: params.replyTo ?? null,
+        reply_to: post.replyTo,
         origin: author === SYSTEM ? "system" : "explicit",
         ...(pinned ? { pinned: true } : {}),
         ...(supersedes !== null ? { supersedes } : {}),
       },
-    ]).at(-1)!;
+    ];
+    const at = events.length - 1;
+    // The seq the post gets is counted from the store's head: the fold's is behind it when the
+    // log holds an event of a type this build does not know.
+    if (also !== undefined) events.push(...also((this.#store.board(this.id)?.head_seq ?? this.fold.head) + events.length));
+    const env = this.#commit(events)[at]!;
     this.#acted(author);
     if (recheck) this.#archiveIfSettled(thread.id);
     if (authorMember?.permission === "worker" && wake.length > 0) this.#wakeGuard(thread.id, author);
@@ -1534,6 +1579,63 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
     if (!pinned && !this.fold.isHumanLike(by)) this.#ruleB(post);
     const env = this.#commit([{ type: "pin_changed", target, pinned, by }]).at(-1)!;
     return { seq: env.seq, target, pinned };
+  }
+
+  /**
+   * Sets a later post, as `by` (the human): `body` is posted in `thread`, waking `wake`, at `dueMs`
+   * (ms since the epoch), and with `everyMs` again at every interval after that. The thread and the
+   * wake list are checked now, by the rules of a post made now, and stored as settled; the post is
+   * checked again when it is made (`#fireLaters`). A board holds at most `LATER_MAX` open ones, and
+   * one repeats at most once a minute. Returns its number and its first slot.
+   */
+  later(params: { by: Handle; thread: number | string; body: string; wake?: readonly string[]; dueMs: number; everyMs?: number | null }): { later: number; due_ms: number } {
+    const post = this.#checkPost({ author: params.by, thread: params.thread, body: params.body, wake: params.wake ?? [] });
+    const everyMs = params.everyMs ?? null;
+    if (!Number.isSafeInteger(params.dueMs) || params.dueMs < 0) {
+      throw new BoardError("EINVALID", "`due_ms` is a time in ms since the epoch: a whole number, 0 or above");
+    }
+    if (everyMs !== null && (!Number.isSafeInteger(everyMs) || everyMs < LATER_EVERY_MIN_MS)) {
+      throw new BoardError("EINVALID", `a later post repeats at most once a minute: \`every_ms\` is a whole number, ${LATER_EVERY_MIN_MS} or above`);
+    }
+    const board = formatBoardId(this.id);
+    if (this.fold.laters.size >= LATER_MAX) {
+      throw new BoardError("EINVALID", `${board} has ${LATER_MAX} open later posts, the most a board holds; cancel one first (daemon later cancel ${board} <n>)`);
+    }
+    const later = this.fold.lastLater + 1;
+    this.#commit([{ type: "later_set", later, thread: post.thread.id, body: post.body, wake: post.wake, due_ms: params.dueMs, every_ms: everyMs, by: params.by }]);
+    return { later, due_ms: params.dueMs };
+  }
+
+  /** The open later posts, soonest first: each with the slot it is due at next. */
+  laters(): LaterView[] {
+    return [...this.fold.laters.values()]
+      .sort((a, b) => a.next_ms - b.next_ms || a.id - b.id)
+      .map((l) => ({
+        board: this.id,
+        later: l.id,
+        thread: l.thread,
+        slug: this.fold.threads.get(l.thread)?.slug ?? `t${l.thread}`,
+        body: l.body,
+        wake: [...l.wake],
+        due_ms: l.next_ms,
+        every_ms: l.every_ms,
+        by: l.by,
+      }));
+  }
+
+  /**
+   * Cancels open later post `later`, as `by`. On an archived board too: there it is the only way to
+   * keep one from being posted at the restore. A number that was never given, or whose later post
+   * is over, is refused, and the refusal says which.
+   */
+  cancelLater(by: Handle, later: number): void {
+    if (!this.fold.laters.has(later)) {
+      const board = formatBoardId(this.id);
+      const ended = this.fold.endedLaters.get(later);
+      if (ended === undefined) throw new BoardError("ENOTFOUND", `no later post ${later} on ${board}; daemon later ${board} lists the open ones`);
+      throw new BoardError("EINVALID", ended === "posted" ? `later post ${later} on ${board} is finished: it was posted` : `later post ${later} on ${board} was cancelled already`);
+    }
+    this.#commit([{ type: "later_cancelled", later, by }]);
   }
 
   /**
@@ -2083,8 +2185,8 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
 
   /**
    * Ends each armed wait whose members have all stopped (`met`) or whose time limit has passed
-   * (`timed_out`), each once: its end is a board event, which the fold drops the wait for. Then sets
-   * the timer for the next limit.
+   * (`timed_out`), each once: its end is a board event, which the fold drops the wait for. Then
+   * makes the later posts that are due, and sets the timer for the next limit or slot.
    */
   #checkWaits(): void {
     const now = Date.now();
@@ -2093,6 +2195,7 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
       if (working.length === 0) this.#endWait(handle, "met", wait);
       else if (wait.deadline !== null && now >= wait.deadline) this.#endWait(handle, "timed_out", wait, working);
     }
+    this.#fireLaters();
     this.#setTimer();
   }
 
@@ -2101,10 +2204,54 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
   }
 
   /**
-   * Sets the board's timer for the earliest time limit of a wait, end of a timed hold or end of a
-   * delay: each ends at its time even when nothing else happens. Each is measured on its own clock:
-   * a wait's time limit and a hold's end, which the log stores so that they hold across a restart,
-   * against the wall clock; a delay's end,
+   * Makes each open later post whose slot has come, soonest first: the post a human would make now
+   * with the stored thread, text and wake list, by the same checks and the same path
+   * (`#checkPost`, `#writePost`), so it wakes and reopens a thread as any post does. The `posted`
+   * event and its `later_fired` are one write. It is made once, for the latest slot that has passed
+   * (`laterSlot`): the slots missed while no daemon ran or the board was archived are skipped. The
+   * wall clock is read here, so a timer that a change of the clock brought early makes nothing.
+   *
+   * One the rules refuse now (a member it wakes has retired) is cancelled, and the human is told
+   * why (`#cancelUnposted`). One whose write fails stays open and is tried again (`LATER_RETRY_MS`).
+   */
+  #fireLaters(): void {
+    const now = Date.now();
+    const due = [...this.fold.laters.values()].filter((l) => l.next_ms <= now).sort((a, b) => a.next_ms - b.next_ms || a.id - b.id);
+    for (const l of due) {
+      const slot = laterSlot(l, now);
+      if (slot === null) continue;
+      try {
+        try {
+          this.#writePost(this.#checkPost({ author: l.by, thread: l.thread, body: l.body, wake: l.wake }), (post) => [{ type: "later_fired", later: l.id, slot_ms: slot, post }]);
+        } catch (err) {
+          if (!(err instanceof BoardError)) throw err;
+          this.#cancelUnposted(l, err.message);
+        }
+      } catch (err) {
+        this.#deps.logMessage(`${formatBoardId(this.id)}: could not post later ${l.id}: ${describe(err)}`);
+      }
+    }
+  }
+
+  /**
+   * A later post that the rules refuse when its time comes: it is cancelled by the system, and a
+   * `[later]` post in #general tells the human which and why, in one transaction. The post does not
+   * carry its text, which may be of a thread that not everyone is in; the `later_set` event has it.
+   */
+  #cancelUnposted(l: FoldLater, why: string): void {
+    const slug = this.fold.threads.get(l.thread)?.slug ?? `t${l.thread}`;
+    const body = `[later] Later post ${l.id} for #${slug} could not be posted and was cancelled: ${why}\nTo have it again, set a new one with \`daemon post\`.`;
+    this.#commit([
+      { type: "later_cancelled", later: l.id, by: SYSTEM },
+      { type: "posted", thread: GENERAL_THREAD, author: SYSTEM, kind: "system", body, wake: [HUMAN], refs: parseMentions(body), reply_to: null, origin: "system" },
+    ]);
+  }
+
+  /**
+   * Sets the board's timer for the earliest time limit of a wait, end of a timed hold, slot of a
+   * later post or end of a delay: each ends at its time even when nothing else happens. Each is
+   * measured on its own clock: a wait's time limit, a hold's end and a later post's slot, which the
+   * log stores so that they hold across a restart, against the wall clock; a delay's end,
    * in memory only, against the monotonic clock. When the timer fires, `#checkWaits` and
    * `#delayOver` read their own clocks, so a time limit that a change of the wall clock made fire
    * early or late is checked again then, and the timer set again for what is left.
@@ -2115,6 +2262,9 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
     const holds = this.#holds.next(this.fold.activeMembers().map((m) => m.handle).filter((h) => !this.#working.has(h)));
     wall = Math.min(wall, holds.at);
     if (holds.lapsed) this.schedule();
+    // A later post that the pass just before this left due is looked at again after a pause.
+    const now = Date.now();
+    for (const l of this.fold.laters.values()) wall = Math.min(wall, l.next_ms > now ? l.next_ms : now + LATER_RETRY_MS);
     let mono = Infinity;
     for (const d of this.#delays.values()) mono = Math.min(mono, d.due);
     if (wall === this.#timerAt.wall && mono === this.#timerAt.mono) return;

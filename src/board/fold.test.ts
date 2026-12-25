@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { BoardEventSchema, parseMentions, type BoardEnvelope, type BoardEvent } from "../proto/board.js";
-import { BoardFold, deliverable, heldBy, immediate } from "./fold.js";
+import { BoardFold, deliverable, heldBy, immediate, laterSlot } from "./fold.js";
 
 function build(events: BoardEvent[]): { fold: BoardFold; envs: BoardEnvelope[] } {
   const fold = new BoardFold(1);
@@ -251,6 +251,86 @@ describe("waits", () => {
     expect([5, 6, 7, 8, 9, 10].map((i) => immediate(d(i), fold))).toEqual([false, false, true, true, true, true]);
     expect([5, 6, 7, 8, 9, 10].map((i) => heldBy(wait, d(i), fold))).toEqual([true, false, false, false, false, false]);
     expect(heldBy(undefined, d(5), fold)).toBe(false);
+  });
+});
+
+describe("later posts", () => {
+  const MIN = 60_000;
+  const set = (later: number, due_ms: number, every_ms: number | null = null): BoardEvent => ({ type: "later_set", later, thread: 2, body: "check the deploy", wake: ["w1"], due_ms, every_ms, by: "human" });
+  const fired = (later: number, slot_ms: number, post = 9): BoardEvent => ({ type: "later_fired", later, slot_ms, post });
+  const cancelled = (later: number, by = "human"): BoardEvent => ({ type: "later_cancelled", later, by });
+  const base = [created, member("w1", "worker")];
+
+  it("keeps a one-time later post open, due at its time, until it is posted once", () => {
+    const { fold } = build([...base, set(1, 5000)]);
+    expect([...fold.laters.values()]).toEqual([{ id: 1, thread: 2, body: "check the deploy", wake: ["w1"], due_ms: 5000, every_ms: null, by: "human", next_ms: 5000 }]);
+    expect(fold.endedLaters.size).toBe(0);
+
+    const after = build([...base, set(1, 5000), fired(1, 5000)]).fold;
+    expect(after.laters.size).toBe(0);
+    expect(after.endedLaters.get(1)).toBe("posted");
+    // A fire of a later post that is not open changes nothing.
+    expect(build([...base, set(1, 5000), fired(1, 5000), fired(1, 5000), fired(7, 5000)]).fold.endedLaters).toEqual(new Map([[1, "posted"]]));
+  });
+
+  it("a repeating one is due next at the first slot after its last fired slot: after zero, one and several fires, and after a fire that skipped slots", () => {
+    const next = (...fires: number[]): number | undefined => build([...base, set(1, 5000, 10 * MIN), ...fires.map((slot) => fired(1, slot))]).fold.laters.get(1)?.next_ms;
+    expect(next()).toBe(5000);
+    expect(next(5000)).toBe(5000 + 10 * MIN);
+    expect(next(5000, 5000 + 10 * MIN, 5000 + 20 * MIN)).toBe(5000 + 30 * MIN);
+    // One fire for the latest of four slots that passed while nothing could post: the next is one interval after it.
+    expect(next(5000 + 30 * MIN)).toBe(5000 + 40 * MIN);
+    // A slot between two of its own is followed by the next of its own.
+    expect(next(5000 + 25 * MIN)).toBe(5000 + 30 * MIN);
+    // It stays open, with what it posts.
+    expect(build([...base, set(1, 5000, 10 * MIN), fired(1, 5000)]).fold.laters.get(1)).toMatchObject({ id: 1, body: "check the deploy", wake: ["w1"], due_ms: 5000, every_ms: 10 * MIN });
+  });
+
+  it("the slot to post for at a time is the latest that has passed: none before the next slot, that slot at its time, and the last of those missed", () => {
+    expect(laterSlot({ next_ms: 5000, every_ms: null }, 4999)).toBeNull();
+    expect(laterSlot({ next_ms: 5000, every_ms: null }, 5000)).toBe(5000);
+    expect(laterSlot({ next_ms: 5000, every_ms: null }, 5000 + 90 * MIN)).toBe(5000);
+    const every = { next_ms: 5000, every_ms: 10 * MIN };
+    expect(laterSlot(every, 4999)).toBeNull();
+    expect(laterSlot(every, 5000)).toBe(5000);
+    expect(laterSlot(every, 5000 + 10 * MIN - 1)).toBe(5000);
+    expect(laterSlot(every, 5000 + 10 * MIN)).toBe(5000 + 10 * MIN);
+    expect(laterSlot(every, 5000 + 35 * MIN)).toBe(5000 + 30 * MIN);
+  });
+
+  it("a cancelled later post is open no more, whether it repeats or not, and one that is over is not cancelled again", () => {
+    const { fold } = build([...base, set(1, 5000), set(2, 6000, 10 * MIN), fired(2, 6000), cancelled(1), cancelled(2, "system")]);
+    expect(fold.laters.size).toBe(0);
+    expect(fold.endedLaters).toEqual(new Map([[1, "cancelled"], [2, "cancelled"]]));
+    // Posted for its one time, then a cancel: it stays posted.
+    expect(build([...base, set(1, 5000), fired(1, 5000), cancelled(1)]).fold.endedLaters.get(1)).toBe("posted");
+    expect(build([...base, cancelled(4)]).fold.endedLaters.size).toBe(0);
+  });
+
+  it("numbers count from 1 per board, and the open ones are counted without those posted or cancelled", () => {
+    const one = build([...base, set(1, 5000), set(2, 6000), set(3, 7000, 10 * MIN), fired(1, 5000), cancelled(2)]);
+    expect(one.fold.lastLater).toBe(3);
+    expect([...one.fold.laters.keys()]).toEqual([3]);
+    // Another board's fold has its own count.
+    const other = new BoardFold(2);
+    other.apply({ board: 2, seq: 1, at_ms: 1000, event: created });
+    expect(other.lastLater).toBe(0);
+    other.apply({ board: 2, seq: 2, at_ms: 1001, event: set(1, 5000) });
+    expect([other.lastLater, other.laters.size]).toEqual([1, 1]);
+  });
+
+  it("wakes nobody by itself: the post made of it does", () => {
+    const { fold, envs } = build([...base, set(1, 5000, 10 * MIN), post(2, "human", ["w1"]), fired(1, 5000, 4), cancelled(1)]);
+    for (const i of [2, 4, 5]) for (const h of ["w1", "human"]) expect(deliverable(h, envs[i]!, fold)).toBeNull();
+    expect(deliverable("w1", envs[3]!, fold)).toEqual({ kind: "notified", seq: 4, from: "human", thread: 2 });
+  });
+
+  it("the three events pass the schema, and a `later_set` without a wake list wakes nobody", () => {
+    for (const e of [set(1, 5000), set(2, 5000, MIN), fired(1, 5000), cancelled(1)]) expect(BoardEventSchema.parse(e)).toEqual(e);
+    const bare = BoardEventSchema.parse({ type: "later_set", later: 1, thread: 2, body: "x", due_ms: 5000, every_ms: null, by: "human" });
+    expect(bare.type === "later_set" && bare.wake).toEqual([]);
+    expect(BoardEventSchema.safeParse({ ...set(1, 5000), later: 0 }).success).toBe(false);
+    expect(BoardEventSchema.safeParse({ ...set(1, 5000), every_ms: 0 }).success).toBe(false);
   });
 });
 

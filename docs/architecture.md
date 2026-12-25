@@ -121,7 +121,8 @@ transaction so they can never disagree with the logs.
 `thread_reopened` (section 7, Thread archive), `thread_renamed` (a thread's title, `null` clears it:
 section 7, The thread tool), `member_added`, `member_retired`, `posted`,
 `pin_changed` (section 7, The dossier), `archived`, `restored`, `budget_set` and `budget_reached`
-(section 7, Budget and run cap), and the job events:
+(section 7, Budget and run cap), the wait events and the later post events (both below), and the
+job events:
 
 | Type          | Meaning                                                                                                    |
 | ------------- | ---------------------------------------------------------------------------------------------------------- |
@@ -151,6 +152,16 @@ The wait events (section 5, step 2):
 
 A `wait_ended` that is `met` or `timed_out` is `deliverable()` to its member, and wakes it at once;
 the other wait events wake nobody.
+
+The later post events (section 7, Later posts):
+
+| Type              | Meaning |
+| ----------------- | ------- |
+| `later_set`       | The human set a post for later, numbered per board (`later`): its thread, text (`body`) and wake list, each settled as for a post made then, its first time in ms since the epoch (`due_ms`), its interval in ms (`every_ms`; null: it is posted once), and who set it (`by`) |
+| `later_fired`     | Later post `later` was posted for the slot `slot_ms`: `post` is the seq of the `posted` event, which is written directly before it in the same transaction |
+| `later_cancelled` | Later post `later` is over without a further post: `by` the human, or by `system` when it could not be posted |
+
+None of the three wakes anybody: the post that is made of a later post wakes as any post does.
 
 The dossier (section 7, The dossier): a `posted` event may carry `pinned: true` (pinned as it was
 posted) and `supersedes` (the seq of an earlier post it replaces), and `pin_changed` (`target`,
@@ -206,7 +217,9 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
      measured against `Date.now()`; a delay's end is in memory only, and is measured against
      `performance.now()`. The timer is set for the earlier of the two, and not set again while
      neither changes. When it fires, each is checked against its own clock, so a time limit that a
-     change of the wall clock brought early or late is checked again then.
+     change of the wall clock brought early or late is checked again then. The slot of a later
+     post (section 7, Later posts) is a time on the wall clock in the log as well: the same timer
+     is set for it, and the same pass that ends waits makes the later posts that are due.
    - A member in a run is not woken: what is for it at once reaches the run itself (step 4e), and
      the rest waits for the settle.
    - **Drain.** While the daemon drains for a restart or an upgrade (section 6, The restart and the upgrade), `schedule()` does
@@ -307,6 +320,12 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   passes, so a run interrupted after its pass leaves it armed: the resumed run is started by what
   woke the run before, and that ends the wait unless it is posts of the members waited for, which
   come with the wake that ends it. The delay of a wake by agent posts starts again after a start.
+- A later post is in the log (`later_set`, `later_fired`, `later_cancelled`), so the fold has the
+  open ones again after a start, each with the slot it is due at next; nothing about one is kept in
+  memory only. One whose slot passed while no daemon ran is posted at the first schedule after the
+  start, once, for the latest slot that passed (section 7, Later posts). The post and its
+  `later_fired` are one transaction: a daemon killed before that write makes the post at its next
+  start, and one killed after it does not make it again.
 - A retire writes `member_retired` and its note before it stops anything. A daemon killed before
   that leaves the member active, and a retire asked again completes; one killed after it leaves the
   member retired, and the next start stops its commands (the sweep, below) and removes its folders
@@ -1265,6 +1284,56 @@ Two things hold new runs back. Neither moves a cursor, so what was held back is 
 
 The hub keeps the last limits it read: a config that cannot be parsed lifts none.
 
+### Later posts (`board.ts`, `fold.ts`)
+
+The human can have a post made later, once or at an interval (`daemon post --in|--at|--every`,
+section 10). Only the human sets one; no member has a tool for it.
+
+- **Stored.** `BoardRuntime.later()` checks the post as `post()` checks one made now (the thread
+  exists, each member in the wake list is active), and writes `later_set` with the thread's id, the
+  text and the wake list as they were settled. The handler gives the wake list `board.post` would:
+  without one, the lead in `#main` and nobody elsewhere.
+  The board numbers its later posts 1, 2, 3...; a number is not used again. A board holds at most
+  50 open ones (`LATER_MAX`), and an interval is at least a minute (`LATER_EVERY_MIN_MS`). The text
+  has the bound a post has: not empty. An archived board takes none.
+- **Open.** The fold keeps the later posts that are open (`laters`), each with the slot it is due at
+  next (`next_ms`): `due_ms` until it has been posted, then the first slot `due_ms + k × every_ms`
+  after the slot it was last posted for. A `later_fired` of one with no interval ends it, and so
+  does a `later_cancelled`; the fold remembers how each one ended (`endedLaters`), so that a cancel
+  of one that is over can say which.
+- **Posted.** The board's timer (section 5, step 2) is set for the nearest slot too. At each
+  schedule, after the waits, `#fireLaters` reads the wall clock and makes each later post whose slot
+  has come, soonest first. A timer that a change of the clock brought early finds nothing due and
+  is set again. The post goes through the checks and the write of `post()` itself (`#checkPost`,
+  `#writePost`), as the human with the stored thread, text and wake list: it wakes its members at
+  once, adds them to the thread and reopens an archived thread, as a post made by hand does.
+  `posted` and `later_fired` are written in one transaction, with `thread_reopened` before them when
+  the thread was archived, so a crash leaves both or neither.
+- **Caught up.** A slot can pass with nothing posted: no daemon ran, the daemon was draining, or
+  the board was archived. At the first schedule after that the later post is made once, for the
+  latest slot that has passed (`laterSlot`), and `slot_ms` names that slot; the slots before it are
+  skipped. A later post that repeats is then due one interval after that slot. A daemon closed just
+  after a post does not post it again: the fold has the `later_fired`.
+- **Not posted.**
+  - An archived board posts nothing and writes nothing, as it starts no run; at its restore each
+    open later post that is due is caught up as above.
+  - A daemon that drains for a restart or an upgrade makes none (`schedule()` does nothing then):
+    the next daemon catches up.
+  - A spent budget holds runs back, not posts: the post is made, and the run it wakes waits for the
+    budget.
+  - A later post that `post()` would refuse at its time is cancelled by the system, also one that
+    repeats. Today that is one case: a member in its wake list has retired. `later_cancelled` (by
+    `system`) and a `[later]` post in `#general` that wakes the human are one transaction; the post
+    names the later post, its thread and the reason, and not its text, which may be of a thread
+    that not everyone is in. It is a notice to the human as any post that wakes them (Notices,
+    below).
+  - When the write itself fails (the database), nothing is written, the failure is logged, and the
+    later post stays open: it is tried again after a second (`LATER_RETRY_MS`) and at each schedule.
+- **Cancelled.** `cancelLater()` writes `later_cancelled`; a number that was never given, one that
+  was posted and one that was cancelled are each refused with a message of their own. It is allowed
+  on an archived board, where it is the only way to keep a later post from being made at the
+  restore.
+
 ### The systemd service (`cli/service.ts`)
 
 `daemon setup service` writes `~/.config/systemd/user/daemon-harness.service` and enables it; it starts it
@@ -1336,7 +1405,7 @@ the tests' daemons have none, so they never show one.
 | ------- | ----------------------------------------------------------------------------------------------------------------------------- |
 | Daemon  | `initialize`, `daemon.status`, `daemon.shutdown`                                                                        |
 | Threads | `thread.create`, `thread.get`, `thread.events`, `thread.subscribe`, `thread.unsubscribe`                            |
-| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.budget`, `board.branches` |
+| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.later`, `board.laters`, `board.later_cancel`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.budget`, `board.branches` |
 | Members | `member.add`, `member.retire`, `member.tool` (member token only)                                                          |
 | Jobs    | `job.list`, `job.read`, `job.stop` (the human's job control, section 7)                                                   |
 | Traces  | `trace.events`, `trace.subscribe`                                                                                         |
@@ -1348,6 +1417,19 @@ Notifications: `thread.event`, `thread.delta`, `thread.snapshot`, `board.event`,
 (section 7) as the human: `new`, `rename` or `archive`, with the tool's rules and messages, answered
 `{text, thread}` (`text` the tool's reply). A refusal is `REFUSED` (`BOARD_NOT_FOUND` for
 `ENOTFOUND`) with the board's message, and a stopping daemon takes none (`SHUTTING_DOWN`).
+
+The later posts (section 7, Later posts) are the owner's, as every `board.` method is: a member
+token calls none of them.
+- `board.later {board, thread?, body, wake?, due_ms, every_ms?}` sets one as the human, answered
+  `{later, due_ms}`. `thread` (default `main`) and `wake` (default: the lead in `#main`, nobody
+  elsewhere) are as in `board.post`. `due_ms` is a time in ms since the epoch, a whole number from
+  0 to 8,640,000,000,000,000 (the last time a date holds); one that has passed is posted at once.
+  `every_ms` is a whole number, 60,000 or above, or null or left out for a post made once. A
+  stopping daemon takes none (`SHUTTING_DOWN`).
+- `board.laters {board?}` → `{laters}`: the open ones of that board, or of every board that is not
+  archived, soonest first. Each is `{board, later, thread, slug, body, wake, due_ms, every_ms,
+  by}`, where `due_ms` is the slot it is due at next.
+- `board.later_cancel {board, later}` → `{}`.
 
 **Transports:** the Unix socket (newline-framed JSON-RPC, mode 0600, no token), and, when the config
 has `[server] http = "host:port"`, the network door in `daemon/http.ts`. A socket connection whose
@@ -1417,6 +1499,8 @@ daemon board pin <board> <seq>  ·  daemon board unpin <board> <seq>
 daemon board thread new <board> <slug> [--title <t>] [--participants <h,h|all>]     # default: all
 daemon board thread rename <board> <thread> [--title <t>]  ·  daemon board thread archive <board> <thread> [--unarchive]
 daemon post <board> [--thread <slug>] [--wake <h,h|none>] [--pin] [--supersedes <seq>] [--] "<text>"
+daemon post <board> [--thread <slug>] [--wake <h,h|none>] [--in <duration> | --at <time>] [--every <duration>] [--] "<text>"
+daemon later [<board>] [--json]  ·  daemon later cancel <board> <n>
 daemon member add <board> <handle> [--model <id>] [--driver daemon|claude] [--lead] [--owner <handle>] [--worktree [--repo <dir>]]
 daemon member-tool <tool> ['<json>'|-]       # inside a daemon-driver run's shell: one board tool as that member
 daemon member retire <board> <handle>
@@ -1432,6 +1516,31 @@ clears the title; `archive --unarchive` opens a thread again. A refusal prints t
 and exits 1, as `daemon board pin` does. `daemon board watch` shows the thread events as `thread #x
 created by @h`, `thread #x renamed "<title>"` (or `title cleared`), `thread #x archived` and `thread
 #x reopened`.
+
+`daemon post` with `--in`, `--at` or `--every` sets a later post (`board.later`; section 7, Later
+posts) instead of posting, and prints its number and its first time, in local time to the minute:
+`later 3 on b1: 2026-12-26 09:00, then every 1d`. The CLI works the time out on its own clock and
+sends it in ms.
+- A duration is a whole number above 0 and a unit, `s`, `m`, `h` or `d` (`45s`, `90m`, `2h`, `1d`).
+  `--in <duration>` is that long from now. `--every <duration>` repeats the post at that interval,
+  at least `1m`; alone, the first post is one interval from now.
+- `--at <time>` is `HH:MM`, today, or tomorrow when that time has passed today; or `YYYY-MM-DD
+  HH:MM` (one argument, so in quotes) or `YYYY-MM-DDTHH:MM`, which is refused when it has passed.
+  All are local time, with two digits each for the hour and the minute.
+- `--in` with `--at`, a value that is no duration or no time, an `--every` under a minute, a time
+  in the past, and `--pin` or `--supersedes` beside any of the three (they name a fact of now) are
+  usage errors: exit 2, and nothing is set. What the board refuses (an unknown thread or member, an
+  archived board, 50 open ones) prints the board's message and exits 1.
+- `daemon later [<board>]` prints the open later posts of every board that is not archived, or of
+  the one board named, soonest first, one line each: the line `daemon post` printed, the thread,
+  whom it wakes and the text on one line, cut at 80 characters (`later 3 on b1: 2026-12-26 09:00,
+  then every 1d  [#main] -> @lead  pull main and run the checks`); `no later posts` when there is
+  none; `--json` prints the list `board.laters` answered.
+- `daemon later cancel <board> <n>` prints `later 3 on b1 cancelled`. A number that was never
+  given, or whose later post was posted or cancelled, prints the board's message and exits 1.
+- `daemon board watch` shows the three events as `@human set later 3: 2026-12-26 09:00, then every
+  1d [#main] -> @lead` with the text under it, `later 3 posted as #41, for 2026-12-26 09:00`, and
+  `@human cancelled later 3`. The post itself is shown as any post, by `watch` and by `board show`.
 
 `daemon board wait <board> [--timeout <seconds>]` returns once no member is in a run and none has a
 run still to come, seen three times in a row, 200 ms apart; exit 1 when the time limit (default 600 s,
@@ -1572,6 +1681,16 @@ the plugin is installed, and prints the version and commit it installed.
   `claude`, through the member plugin and the member socket (`src/board/drivers/claude-wait.test.ts`):
   a worker that must not stop yet waits in a command for a file the test writes, so no case
   depends on how long a step takes.
+- Later posts: the fold by hand in `src/board/fold.test.ts` (open until posted, the next slot after
+  none, one and several posts, cancel, the count per board). `src/board/later.test.ts` runs a board
+  on vitest's fake `Date` and timers, so each slot is reached by moving the clock and no case waits
+  for real time: a post at its time and not 1 ms before, once; several, soonest first; a clock
+  moved back; a daemon closed and opened again after one slot and after three (one post, for the
+  latest), and right after a post (none again); a write that fails half-way, which leaves neither
+  the post nor its mark and is tried again; cancel; an archived board and its restore; a retired
+  member in the wake list; an archived thread; the limits. `src/cli/later.test.ts` runs the CLI
+  against the handler with the clock fixed: each form of `--in`, `--at` and `--every` with the line
+  it prints and the event it stores, `daemon later`, `cancel`, and every usage error.
 - The pair recipe: the line itself, in both drivers' whole prompts, in `src/board/pair-briefing.test.ts`
   (A); the mechanisms under it with the fake `claude`, a lead spawning a reviewer and a builder, in
   `src/board/drivers/claude-pair.test.ts`: the reviewer's answer wakes only the builder (B), a lead
@@ -1938,3 +2057,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-22 | `daemon board branches` lists the worktrees and branches of a board's members with what is unmerged, the size and the merge command. `[projects."<folder>"] worktree_setup` runs a command in each new worktree, to share packages between them |
 | 2026-12-22 | `daemon setup service` installs a systemd user service that starts the daemon at login and again after a failure; `daemon daemon restart` of such a daemon goes through systemd |
 | 2026-12-22 | `scripts/first-install.sh` goes from a fresh clone to a `daemon` command: the pinned Node (checked against its published SHA-256), the build and the launcher. GitHub Actions runs the typecheck and the unit tests on `main` and on pull requests |
+| 2026-12-25 | The human can have a post made later: `daemon post --in <duration>`, `--at <time>` and `--every <duration>` set one, `daemon later` lists the open ones and `daemon later cancel` ends one. It is in the log (`later_set`, `later_fired`, `later_cancelled`) and is made by the board's timer through the same path as a post by hand. After a time with no daemon, or on a board restored from the archive, it is made once, for the latest slot that passed |

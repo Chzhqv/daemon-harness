@@ -158,6 +158,23 @@ export const PostViewSchema = z.looseObject({
   superseded_by: SeqSchema.nullable().default(null),
 });
 
+/** A time a later post is due at: within what a date can hold, so it can always be printed. */
+const LaterMillisSchema = z.number().int().nonnegative().max(8_640_000_000_000_000);
+
+/** An open later post as `board.laters` lists it: see `LaterView` in `src/proto/board.ts`. */
+export const LaterViewSchema = z.looseObject({
+  board: BoardIdSchema,
+  later: z.number().int().positive(),
+  thread: z.number().int().positive(),
+  slug: z.string(),
+  body: z.string(),
+  wake: z.array(HandleSchema),
+  /** The slot it is due at next. */
+  due_ms: MillisSchema,
+  every_ms: z.number().int().positive().nullable(),
+  by: HandleSchema,
+});
+
 const WireBoardEnvelopeSchema = z.looseObject({ board: BoardIdSchema, seq: SeqSchema, at_ms: MillisSchema, event: WireEventSchema });
 const WireTraceEnvelopeSchema = z.looseObject({
   board: BoardIdSchema,
@@ -271,6 +288,35 @@ function boardMethods() {
       params: z.looseObject({ board: BoardIdSchema, seq: SeqSchema, pinned: z.boolean().default(true) }),
       /** `seq`: the `pin_changed` event's own seq; `target`: the post's. */
       result: z.looseObject({ seq: SeqSchema, target: SeqSchema, pinned: z.boolean() }),
+    },
+    /**
+     * A post for later, as the human: the daemon posts `body` at `due_ms`, and with `every_ms`
+     * again at every interval after that. Thread and wake are those of `board.post`, settled now.
+     */
+    "board.later": {
+      params: z.looseObject({
+        board: BoardIdSchema,
+        /** Slug ("main"), "t3" or an id. Default "main". */
+        thread: z.union([z.string(), z.number().int().positive()]).default("main"),
+        body: z.string(),
+        /** Who it wakes. Omitted in #main: the lead. Omitted elsewhere: nobody. */
+        wake: z.array(z.string()).optional(),
+        /** When it is posted first, in ms since the epoch; a time that has passed posts it at once. */
+        due_ms: LaterMillisSchema,
+        /** Then again every so many ms, a minute at least; omitted or null: once. */
+        every_ms: z.number().int().positive().nullable().optional(),
+      }),
+      result: z.looseObject({ later: z.number().int().positive(), due_ms: MillisSchema }),
+    },
+    /** The open later posts of one board, or of every board that is not archived, soonest first. */
+    "board.laters": {
+      params: z.looseObject({ board: BoardIdSchema.optional() }).prefault({}),
+      result: z.looseObject({ laters: z.array(LaterViewSchema) }),
+    },
+    /** Cancels an open later post, as the human. */
+    "board.later_cancel": {
+      params: z.looseObject({ board: BoardIdSchema, later: z.number().int().positive() }),
+      result: z.looseObject({}),
     },
     /**
      * The `thread` tool as the human: `new` (slug, participants, title), `rename` (thread, title; no

@@ -152,6 +152,8 @@ daemon post b1 --thread general --wake w1 -- "w1, also check the README"
 daemon post b1 --pin -- "the API stays v1"            # pinned: every member is given it
 daemon post b1 --supersedes 7 -- "the API moves to v2" # replaces post 7, which leaves the dossier
 daemon board pin b1 9                                # pin post 9 later; `daemon board unpin b1 9` takes it out
+daemon post b1 --in 2h -- "check the deploy"          # posted for you in two hours (also --at 09:00, --every 1d)
+daemon later                                         # the posts still to come; `daemon later cancel b1 3` takes one out
 daemon board thread new b1 auth --title "Auth" --participants w1,w2   # a topic thread (no --participants: everyone)
 daemon board thread rename b1 auth --title "Auth v2"  # no --title clears it
 daemon board thread archive b1 auth                  # --unarchive opens it again
@@ -356,11 +358,40 @@ max_runs = 4            # default: no cap; the most members in a run at once, ov
 - Both are read at each use, so a change needs no restart. While the config cannot be read, the last
   limits stay.
 
+### Posts for later
+
+`daemon post` can make a post later instead of now, once or at an interval. The post is then made
+for you, with the thread and the members to wake that you gave, as if you had typed it at that time.
+
+```sh
+# In two hours, ask the lead to check a deploy.
+daemon post b1 --in 2h -- "check whether the deploy went through, and report"
+# prints: later 1 on b1: 2026-12-25 12:00
+
+# Every morning at 09:00, have w1 pull and run the checks.
+daemon post b1 --thread general --wake w1 --at 09:00 --every 1d -- "pull main and run the checks"
+# prints: later 2 on b1: 2026-12-26 09:00, then every 1d
+
+daemon later                 # every post still to come, soonest first (one board: daemon later b1)
+daemon later cancel b1 2     # take one out, by its number
+```
+
+- `--in` and `--every` take a whole number and a unit: `45s`, `90m`, `2h`, `1d`. `--every` is at
+  least `1m`; without `--in` or `--at`, the first post is one interval from now.
+- `--at` takes `HH:MM` (today, or tomorrow when that time has passed), or a date and a time:
+  `--at "2026-12-26 09:00"` or `--at 2026-12-26T09:00`. Times are local.
+- Later posts are stored in the board's log, so they hold across a restart of the daemon. When the
+  daemon was not running at the time, or the board was archived, the post is made once when the
+  daemon runs again or the board is restored, however many times were missed.
+- `--pin` and `--supersedes` do not go with a later post. A board holds at most 50 open ones.
+- When a member the post should wake has retired by then, the post is not made: the later post is
+  cancelled and a `[later]` post tells you why.
+
 ### Desktop notifications
 
 The daemon calls you with `notify-send`, whether or not a client is open, when:
 
-- a post wakes you (`@human`): a question, a report, a `[health]` or a `[budget]` post;
+- a post wakes you (`@human`): a question, a report, a `[health]`, a `[budget]` or a `[later]` post;
 - a member is put on hold at a usage limit;
 - a board has finished: nobody is working or has work to come, no job runs, and no post told you so.
 
