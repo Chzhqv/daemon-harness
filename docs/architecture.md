@@ -1446,6 +1446,7 @@ daemon daemon run | status [--json] | stop [--force] | restart [--force] | upgra
 daemon board new [--cwd <dir>] [--model <id>] [--driver daemon|claude] [--title <t>] [--no-lead] [--] ["<first message>"]
 daemon board list | show <board> | watch <board> | wait <board> | cost <board> | branches <board> [--json]
 daemon board budget <board> [<usd>|none]
+daemon board usage [--days <n>] [--json]     # tokens and cost over every board: by driver, model, board, day and what started the run
 daemon setup [claude|service [--remove]]
 daemon board pin <board> <seq>  ·  daemon board unpin <board> <seq>
 daemon board thread new <board> <slug> [--title <t>] [--participants <h,h|all>]     # default: all
