@@ -37,6 +37,7 @@ Rules everything else follows:
 |             | `cli.ts`                                                         | Parses `daemon ...` commands; `daemon daemon run` *is* the daemon                             |
 |             | `board.ts`, `commands.ts`, `monitor.ts`, `connect.ts`      | Board, thread and daemon commands (`daemon daemon restart` and `upgrade` among them); live `--follow` output    |
 |             | `jobs.ts`, `setup.ts`, `service.ts`                                            | The human's job commands (`daemon job`); `daemon setup claude`, which installs the session plugin for the user |
+|             | `completion.ts`                                                  | Tab completion: the table of every command line, the bash script written from it (`daemon completion bash`), and the board ids it asks for (`daemon __complete boards`) |
 | `daemon/` | `main.ts`                                                        | Start-up: lock, socket, recovery, then serving; shutdown; an upgrade's exec in place (`execInPlace`) |
 |             | `pin.ts`                                                         | The `js` tool's QuickJS, copied per build into the state folder at the start                       |
 |             | `handler.ts`                                                     | Maps each JSON-RPC method to the hub/registry                                                       |
@@ -1423,8 +1424,30 @@ daemon member retire <board> <handle>
 daemon trace <board> <handle> [--follow] [--json]
 daemon job list <board> [--all] [--json]  ·  daemon job read <board> <job> [--lines <n>]  ·  daemon job stop <board> <job> [--reason <text>]
 daemon setup  ·  daemon setup claude [--remove]     # the session plugin, for this user
+daemon completion bash                       # prints the tab completion script for bash
 daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     (milestone-1 threads)
 ```
+
+`daemon completion bash` prints a completion script for bash (`cli/completion.ts`); any other
+shell, or none, is a usage error that names `bash`. One table, `COMMAND_LINES`, has every command
+line of the usage text: its words, its flags (which take a value, the closed set of values
+`--driver` has, and which take a folder: `--cwd` and `--repo`), and which positional is a board id.
+The script is written from the table. It is plain bash for 4.4 and later, works under `set -u`, and
+runs no program but `daemon`. It completes the commands and their subcommands, the flags of the
+command line being typed (only once `--` is typed, and never after a bare `--`), the values of a
+closed set, folder names where a flag takes a folder (bash's own `compgen -d`), and a board id. For
+a board id it runs the hidden `daemon __complete boards`, which prints the ids of the boards that
+are not archived, one a line, from one `board.list` call after the handshake; with no daemon, when
+the call fails, or when the daemon has not answered after 2 seconds (`COMPLETE_LIMIT_MS`: the
+command then closes the connection), it prints nothing and exits 0, so no error lands in the line
+being typed and a press of Tab does not hang. The hidden
+commands (`member-tool`, `__complete`) are not in the table. `completion.test.ts` holds the table
+to the usage text (each `daemon ...` line: its words, its flags and their kind, its `<board>`) and
+to the parser (each command line with an unknown flag is answered `unknown flag`, each flag is
+taken as its kind, each board position is checked as a board id), so a command or a flag added to
+one of the three fails the test until it is in all. It also drives the script in a real bash with a
+fake `daemon` on the `PATH`. For this, `daemon thread <id> show` reads its flags before its id, as
+every other command does: `daemon thread --json t1 show` is taken.
 
 `daemon board thread` calls `board.thread` and prints the tool's reply, such as `created #auth (t3) ·
 everyone`. `new` without `--participants` makes a thread of everyone; `rename` without `--title`
@@ -1938,3 +1961,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-22 | `daemon board branches` lists the worktrees and branches of a board's members with what is unmerged, the size and the merge command. `[projects."<folder>"] worktree_setup` runs a command in each new worktree, to share packages between them |
 | 2026-12-22 | `daemon setup service` installs a systemd user service that starts the daemon at login and again after a failure; `daemon daemon restart` of such a daemon goes through systemd |
 | 2026-12-22 | `scripts/first-install.sh` goes from a fresh clone to a `daemon` command: the pinned Node (checked against its published SHA-256), the build and the launcher. GitHub Actions runs the typecheck and the unit tests on `main` and on pull requests |
+| 2026-12-25 | `daemon completion bash` prints a tab completion script for bash, written from one table of every command line (`cli/completion.ts`): commands and subcommands, a command line's flags once `--` is typed, the values of `--driver`, a folder after `--cwd` and `--repo`, and the ids of the open boards, read at Tab through the hidden `daemon __complete boards` (which waits 2 seconds at most for the daemon). A test holds the table to the usage text and the parser. `daemon thread <id> show` reads its flags before its id, as the other commands do |

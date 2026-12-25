@@ -489,6 +489,30 @@ it works. The diary shows the whole story; its header counts the cost and tokens
   context = 200000                                 # caps the context window (used by compaction)
   ```
 
+### Tab completion
+
+`daemon completion bash` prints a completion script for bash (4.4 or later). With it, Tab completes
+the commands and their subcommands, a command's flags once `--` is typed, the values of `--driver`,
+a folder after `--cwd` and `--repo`, and a board id where a command takes one: the boards that are
+not archived, asked of the running daemon (which gets two seconds to answer).
+
+```sh
+mkdir -p ~/.local/share/bash-completion/completions
+daemon completion bash > ~/.local/share/bash-completion/completions/daemon
+```
+
+The `bash-completion` package reads the file from there when you first press Tab after `daemon`.
+Without that package, source the file from `~/.bashrc`. Write it again after an update that changes
+the commands. In zsh, load the same script through `bashcompinit`, with these two lines in
+`~/.zshrc` after `compinit`:
+
+```sh
+autoload -U +X bashcompinit && bashcompinit
+source <(daemon completion bash)
+```
+
+Only bash is tested.
+
 ### Network access (HTTP and WebSocket)
 
 Off by default. To reach the daemon over the network (the desktop app, scripts, outside agents), add
