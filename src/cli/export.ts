@@ -112,6 +112,7 @@ function postHead(p: PostView): string {
     `#${p.seq} ${at(p.author)}`,
     localTime(p.at_ms),
     ...(p.kind !== "chat" ? [p.kind] : []),
+    ...(p.reply_to !== null ? [`reply to #${p.reply_to}`] : []),
     ...(p.wake.length > 0 ? [`woke ${p.wake.map(at).join(" ")}`] : []),
     ...(p.pinned ? ["pinned"] : []),
     ...(p.supersedes !== null ? [`supersedes #${p.supersedes}`] : []),
@@ -156,7 +157,8 @@ export function renderBoardExport(data: BoardExport): string {
   const members = [...fold.members.values()].map((m) => [
     at(m.handle),
     m.permission,
-    m.driver ?? "daemon",
+    // A client is the human's own session: no driver of the board runs it.
+    m.permission === "client" ? "-" : (m.driver ?? "daemon"),
     typeof m.options["model"] === "string" ? code(m.options["model"]) : "-",
     m.retired !== null ? "yes" : "no",
     ...sums(data.ledger.members.find((l) => l.handle === m.handle) ?? none),

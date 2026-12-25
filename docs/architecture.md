@@ -1207,13 +1207,13 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   returns the text. An archived board is exported as any other.
   - In this order: the title (the board's id when it has none) and its facts (id, working folder,
     when it was created, when its last event was, whether it is archived, the budget set on it);
-    the members as a table (handle, permission, driver, model, retired or not, and the ledger's
+    the members as a table (handle, permission, driver (`-` for a client, which no driver runs), model, retired or not, and the ledger's
     runs, model calls, input, cache-write, cache-read and output tokens and cost, formatted as
     `daemon board cost` formats them; a member that has not run has zeros) with the ledger's
     total as its last row; the dossier, each post pinned now as a member reads it (`renderPost`),
     all of them, without the 4 KiB limit of a wake; every thread in the order of its first post
     (one without posts last), with its slug, title and `(archived)`, and under it each post:
-    `#<seq> @author · time`, then its kind when it is not `chat`, `woke @a @b`, `pinned`,
+    `#<seq> @author · time`, then its kind when it is not `chat`, `reply to #n`, `woke @a @b`, `pinned`,
     `supersedes #n`, `superseded by #n`; the jobs as a table (id, member, command on one line cut
     at 100 characters, how it ended, exit code, time), when the board has any.
   - Times are local, `YYYY-MM-DD HH:MM`.
@@ -1224,7 +1224,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     title is written on one line with Markdown's characters escaped; a path, a model and a command
     are code spans; a `|` in a table cell is escaped.
   - Left out: a job's output (`job_ended.tail` holds what the command printed, which can be its
-    environment), its log's path, pid and folder, and a member's options beside its model. No
+    environment), its log's path, pid and folder and the reason given for stopping it, and a
+    member's owner, folder and options beside its model. No
     board event holds a member token or anything of the config. A secret that someone wrote into
     a post or a command is in the document, as it is on the board.
   - With `--out` the file is made with mode 0600 and one line says where it went and how many
@@ -1889,7 +1890,7 @@ the plugin is installed, and prints the version and commit it installed.
   one member that runs (`src/cli/board-export.test.ts`): the whole document of such a board, and
   of the board once archived; `--out` (mode 0600, refused without `--force` with the file left as
   it was, replaced with it, `/dev/null`, a folder that is not there); a board of 623 events,
-  which is two calls of `board.events`; an unknown board and the usage errors.
+  which is more than one call of `board.events`; an unknown board and the usage errors.
 - The `ps` code path for macOS runs on Linux too (`processTable("ps")`), checked against `/proc`.
 - `app/src/*.test.ts` run with `npm test` too. `cd app/src-tauri && cargo test` tests the Rust side.
 - `cd app && npm run e2e`: with a running daemon and a built app, the real window tests itself (create

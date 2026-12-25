@@ -179,7 +179,7 @@ describe("renderBoardExport", () => {
       [clock(10, 7), post(3, "w1", hostile, { kind: "finding", wake: ["lead"] })],
       [clock(10, 8), spawned(1, "w1", "npm test")],
       [clock(10, 9), ended(1, "w1", "npm test")],
-      [clock(10, 10), post(3, "lead", "Thanks.")],
+      [clock(10, 10), post(3, "lead", "Thanks.", { reply_to: 10 })],
       [clock(10, 11), { type: "member_retired", handle: "w1", by: "lead", reason: "done" }],
       [clock(10, 12), { type: "thread_archived", thread: 3 }],
       [clock(10, 13), { type: "thread_created", thread: 4, slug: "later", title: null, created_by: "lead", participants: "all" }],
@@ -199,7 +199,7 @@ describe("renderBoardExport", () => {
       "## Thread #auth: Auth work (archived)",
       "### #7 @lead · 2026-12-25 10:04 · woke @w1",
       "### #10 @w1 · 2026-12-25 10:07 · finding · woke @lead",
-      "### #13 @lead · 2026-12-25 10:10",
+      "### #13 @lead · 2026-12-25 10:10 · reply to #10",
       "## Thread #general",
       "### #8 @human · 2026-12-25 10:05 · superseded by #9",
       "### #9 @human · 2026-12-25 10:06 · pinned · supersedes #8",
@@ -209,7 +209,7 @@ describe("renderBoardExport", () => {
     expect(open).toBe(false);
 
     // The hostile body is there as it was written, and the post after it starts outside its fence.
-    expect(text).toContain(`### #10 @w1 · 2026-12-25 10:07 · finding · woke @lead\n\n\`\`\`\`text\n${hostile}\n\`\`\`\`\n\n### #13 @lead · 2026-12-25 10:10\n\n\`\`\`text\nThanks.\n\`\`\``);
+    expect(text).toContain(`### #10 @w1 · 2026-12-25 10:07 · finding · woke @lead\n\n\`\`\`\`text\n${hostile}\n\`\`\`\`\n\n### #13 @lead · 2026-12-25 10:10 · reply to #10\n\n\`\`\`text\nThanks.\n\`\`\``);
 
     // The retired member, with the ledger's numbers.
     expect(cells(text, "@lead")).toEqual(["@lead", "orchestrator", "daemon", "`fake/big`", "no", "1", "1", "10", "0", "0", "5", "$0.0000"]);
@@ -305,16 +305,17 @@ describe("renderBoardExport", () => {
     const text = renderBoardExport({ events, ledger });
     // `daemon board cost`: member, run, model, calls, tools, exit, killed, refused, input, cache write, cache read, output, cost.
     const cost = renderLedger(ledger).map((l) => l.trim().split(/ {2,}/));
+    // A member's row has a value in every column, so its cells stand under the head's names.
     const shown = (first: string): string[] => {
       const r = cost.find((c) => c[0] === first && c[1] === "all")!;
-      return [r[3]!, r[8]!, r[9]!, r[10]!, r[11]!, r[12]!];
+      return ["calls", "input", "cache write", "cache read", "output", "cost"].map((name) => r[cost[0]!.indexOf(name)]!);
     };
     expect(cells(text, "@lead").slice(6)).toEqual(shown("@lead"));
     expect(cells(text, "@lead").slice(5)).toEqual(["1", "1", "1,234,567", "2,345", "34,567,890", "4,321", "$12.3457"]);
     expect(cells(text, "@w1").slice(6)).toEqual(shown("@w1"));
     expect(cells(text, "@idle")).toEqual(["@idle", "worker", "daemon", "`fake/small`", "no", "0", "0", "0", "0", "0", "0", "$0.0000"]);
-    // The human's own session has no model of the board's.
-    expect(cells(text, "@me")).toEqual(["@me", "client", "daemon", "-", "no", "0", "0", "0", "0", "0", "0", "$0.0000"]);
+    // The human's own session has no driver and no model of the board's.
+    expect(cells(text, "@me")).toEqual(["@me", "client", "-", "-", "no", "0", "0", "0", "0", "0", "0", "$0.0000"]);
     // The total has no member's name in `board cost`: it is the row with the model column empty.
     const total = renderLedger(ledger).find((l) => l.startsWith("b1 "))!.trim().split(/ {2,}/);
     expect(cells(text, "Total").slice(5)).toEqual(["2", total[2]!, total[7]!, total[8]!, total[9]!, total[10]!, total[11]!]);
