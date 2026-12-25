@@ -149,6 +149,9 @@ describe("member tokens", () => {
     const g = tokens.mint(b.id, "w1");
     const refused = await rpc(g.token, "board.list");
     expect(refused.body.error.message).toMatch(/EPERM: a member token can only call member.tool/);
+    // The search reads every board, so it is the owner's alone.
+    expect((await rpc(g.token, "board.search", { text: "hi" })).body.error.message).toBe("EPERM: a member token can only call member.tool, not board.search");
+    expect((await rpc(owner, "board.search", { text: "hi" })).body.result).toEqual({ results: [], total: 0 });
     const posted = await rpc(g.token, "member.tool", { name: "board_post", args: { thread: "general", body: "hi from outside", wake: [] } });
     expect(posted.body.result).toMatchObject({ is_error: false, text: expect.stringMatching(/^posted #\d+/) });
     expect(b.posts({}).at(-1)).toMatchObject({ author: "w1", body: "hi from outside" });

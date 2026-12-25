@@ -7,12 +7,13 @@ import { isAbsolute, join } from "node:path";
 import { z } from "zod";
 import { ConfigError, loadConfig, modelTier, resolveModel, type ClaudeDriverConfig, type LimitsConfig, type ResolvedModel } from "../config.js";
 import type { StatePaths } from "../paths.js";
-import { GENERAL_THREAD, HUMAN, MAIN_THREAD, SYSTEM, formatBoardId, type BoardId, type BoardInfo } from "../proto/board.js";
+import { GENERAL_THREAD, HUMAN, MAIN_THREAD, SYSTEM, formatBoardId, type BoardId, type BoardInfo, type Handle, type SearchResult } from "../proto/board.js";
 import { AGENT_WAKE_DELAY_MAX_MS, AGENT_WAKE_DELAY_MS, BoardError, BoardRuntime, HEALTH_STALL_MS, type Driver, type MemberAccess, type MemberSocket, type Notice, type RestartCut } from "./board.js";
 import { IDLE_RETIRE_MS } from "./retire.js";
 import { Desktop } from "../desktop/desktop.js";
 import type { SweptJob } from "../daemon/orphans.js";
 import { Jobs } from "../jobs/jobs.js";
+import { snippet } from "./search.js";
 import { RunSlots } from "./slots.js";
 import type { BoardStore } from "./store.js";
 
@@ -461,6 +462,39 @@ export class BoardHub {
 
   list(): BoardInfo[] {
     return [...this.#boards.values()].map((b) => b.info());
+  }
+
+  /**
+   * `board.search`: the posts whose body contains `text`, newest first, over one board (`board`,
+   * archived or not) or over every board that is not archived (`all`: those too). A query over the
+   * `posts` table and nothing kept: which boards are archived and which posts are superseded come
+   * from the folds.
+   */
+  search(params: { text: string; board?: BoardId; author?: Handle; sinceMs?: number; limit: number; all?: boolean }): { results: SearchResult[]; total: number } {
+    const boards = params.board !== undefined ? [this.get(params.board)] : [...this.#boards.values()].filter((b) => params.all === true || !b.fold.archived);
+    const { posts, total } = this.#store.searchPosts({
+      text: params.text,
+      boards: boards.map((b) => b.id),
+      limit: params.limit,
+      ...(params.author !== undefined ? { author: params.author } : {}),
+      ...(params.sinceMs !== undefined ? { sinceMs: params.sinceMs } : {}),
+    });
+    const results = posts.map((p): SearchResult => {
+      const fold = this.get(p.board_id).fold;
+      return {
+        board: p.board_id,
+        board_title: fold.title,
+        seq: p.seq,
+        thread: p.thread_id,
+        thread_slug: fold.threads.get(p.thread_id)?.slug ?? `t${p.thread_id}`,
+        author: p.author,
+        at_ms: p.at_ms,
+        superseded_by: fold.superseded.get(p.seq) ?? null,
+        snippet: snippet(p.body, params.text),
+        body: p.body,
+      };
+    });
+    return { results, total };
   }
 
   /** Members in a run, over every board. */

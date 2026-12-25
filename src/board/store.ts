@@ -27,6 +27,7 @@ import {
   type TraceEnvelope,
   type TraceEvent,
 } from "../proto/board.js";
+import { searchPattern } from "./search.js";
 
 export const SCHEMA_VERSION = 1;
 
@@ -125,6 +126,16 @@ export interface BoardRow {
   updated_ms: number;
 }
 
+/** A row of `posts` as `searchPosts` returns it. */
+export interface FoundPost {
+  board_id: BoardId;
+  seq: BoardSeq;
+  thread_id: number;
+  at_ms: number;
+  author: Handle;
+  body: string;
+}
+
 type BoardListener = (env: BoardEnvelope) => void;
 type TraceListener = (env: TraceEnvelope) => void;
 
@@ -166,6 +177,11 @@ export class BoardStore {
     this.#db = db;
     this.#now = now;
     const p = (sql: string): StatementSync => db.prepare(sql);
+    // The keys of the posts that match, newest first. The match is the last term: it reads the whole body.
+    const found = (match: string): StatementSync =>
+      p(
+        `SELECT board_id, seq FROM posts WHERE board_id IN (SELECT value FROM json_each($boards)) AND ($author IS NULL OR author = $author) AND ($since IS NULL OR at_ms >= $since) AND ${match} ORDER BY at_ms DESC, board_id DESC, seq DESC`,
+      );
     this.#stmt = {
       board: p("SELECT id, cwd, project_root, title, head_seq, created_ms, updated_ms FROM boards WHERE id = ?"),
       boards: p("SELECT id, cwd, project_root, title, head_seq, created_ms, updated_ms FROM boards ORDER BY id"),
@@ -191,6 +207,9 @@ export class BoardStore {
         "INSERT INTO posts(board_id, seq, thread_id, at_ms, author, kind, body, wake_json, refs_json, reply_to, origin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       ),
       insertWake: p("INSERT OR IGNORE INTO post_wakes(board_id, seq, handle) VALUES (?, ?, ?)"),
+      searchLike: found("body LIKE $pattern ESCAPE '\\'"),
+      searchGlob: found("body GLOB $pattern"),
+      foundPost: p("SELECT board_id, seq, thread_id, at_ms, author, body FROM posts WHERE board_id = ? AND seq = ?"),
       traceHead: p("SELECT COALESCE(MAX(seq), 0) AS head FROM trace_events WHERE board = ? AND handle = ?"),
       insertTrace: p("INSERT INTO trace_events(board, handle, seq, at_ms, type, json) VALUES (?, ?, ?, ?, ?, ?)"),
       readTrace: p("SELECT seq, at_ms, json FROM trace_events WHERE board = ? AND handle = ? AND seq > ? ORDER BY seq LIMIT ?"),
@@ -419,6 +438,28 @@ export class BoardStore {
     return () => {
       this.#boardListeners.delete(entry);
     };
+  }
+
+  // ------------------------------------------------------------ search
+
+  /**
+   * The posts of `boards` whose body contains `text`, newest first: the first `limit` of them, and
+   * how many match in all. `author` and `sinceMs` narrow it. The text reaches SQLite only as a bound
+   * pattern with its wildcards made literal (`searchPattern`), never as SQL.
+   *
+   * It reads every post of those boards once, in the daemon's own thread, and keeps only the keys of
+   * the matches; the posts it returns are then read whole.
+   */
+  searchPosts(params: { text: string; boards: readonly BoardId[]; author?: Handle; sinceMs?: number; limit: number }): { posts: FoundPost[]; total: number } {
+    const { op, pattern } = searchPattern(params.text);
+    const keys = this.#stmt[op === "LIKE" ? "searchLike" : "searchGlob"]!.all({
+      $boards: JSON.stringify(params.boards),
+      $author: params.author ?? null,
+      $since: params.sinceMs ?? null,
+      $pattern: pattern,
+    }) as { board_id: number; seq: number }[];
+    const posts = keys.slice(0, Math.max(0, params.limit)).map((k) => ({ ...(this.#stmt["foundPost"]!.get(k.board_id, k.seq) as unknown as FoundPost) }));
+    return { posts, total: keys.length };
   }
 
   // ------------------------------------------------------------ members' cursors

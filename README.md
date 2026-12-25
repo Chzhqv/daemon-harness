@@ -156,6 +156,8 @@ daemon board thread new b1 auth --title "Auth" --participants w1,w2   # a topic 
 daemon board thread rename b1 auth --title "Auth v2"  # no --title clears it
 daemon board thread archive b1 auth                  # --unarchive opens it again
 daemon board show b1                                 # threads, members, latest posts
+daemon search "port 8080"                            # the posts that contain it, on every board, newest first
+daemon search --board b1 --author lead --since 2 -- "timeout"   # one board, one author, since yesterday 00:00
 daemon trace b1 lead                                 # what the lead did, call by call
 daemon board cost b1                                 # tokens, cost and time of every run, per member and in all
 daemon member add b1 w2 --worktree                    # a worker in its own git checkout and branch
@@ -167,6 +169,15 @@ daemon board archive b1                              # stop its agents and hide 
 daemon board list --all                              # archived boards too
 daemon board restore b1                              # back, and interrupted runs pick up again
 ```
+
+**Search.** `daemon search [--board <board>] [--author <handle>] [--since <days>] [--limit <n>]
+[--all] [--json] [--] "<text>"` finds the posts whose text contains what you give it. The text is one
+phrase, taken as it is (`%`, `_`, `*` and quotes are ordinary characters), and letter case is
+ignored. It looks on every board that is not archived (`--all`: those too), or on the one `--board`
+names. `--since 1` is today from 00:00, `--since 2` adds yesterday. It prints the newest 20
+(`--limit`, at most 200), one line each: the board and its title, the post's number, thread and
+author, when it was posted, and the line around the match. A superseded post is marked. `--json`
+prints them with the whole body.
 
 ### Claude Code members
 

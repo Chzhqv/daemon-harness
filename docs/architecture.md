@@ -55,6 +55,7 @@ Rules everything else follows:
 |             | `slots.ts` | **RunSlots**: the cap on runs at once over every board, and the queue for a slot |
 |             | `ledger.ts`                                                      | **The ledger**: each run's calls, tokens, cost and time, read from the traces                 |
 | | `sql.ts` | **board_sql**: read-only SQL over one board, in a worker thread with a time limit |
+| | `search.ts` | **Search**: a searched text as the pattern SQLite is given, and the one-line snippet of a post around the match |
 |             | `subscription.ts`                                                | **LogPump**: gapless live streaming of events to clients                                      |
 | `agent/`  | `loop.ts`                                                        | **runLoop**: model call, tool calls, repeat; retries, fallback, compaction                    |
 |             | `provider.ts`                                                    | Streaming OpenAI-compatible Chat Completions client (no SDK)                                        |
@@ -1199,6 +1200,30 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   - A model call is a row with input tokens. A Claude Code row written before rows carried
     `message_id` may repeat the call before it (same input, cache-read and cache-write tokens in
     the same run): its tokens are left out and its cost kept, so old boards read right too.
+- **Search** (`search.ts`, `BoardStore.searchPosts`, `BoardHub.search`, RPC `board.search`, CLI
+  `daemon search`): the posts whose body contains a text, over every board. It is a query over the
+  `posts` projection and keeps nothing: no table, no event, no model call.
+  - The text is one phrase, taken as it is. A character matches itself, its lower case and its upper
+    case, where that is one character (`ß` does not match `SS`). It reaches SQLite only as a bound
+    pattern (`searchPattern`): for `body LIKE ? ESCAPE '\'`
+    with `%`, `_` and `\` escaped, since SQLite's `LIKE` ignores the case of ASCII letters only; for
+    `body GLOB ?` with a class per letter (`[Пп]`, and `[*]`, `[?]`, `[[]` for GLOB's own
+    characters) when the text has a letter outside ASCII with two cases. A text is 1 to 1,000
+    characters (`SEARCH_TEXT_MAX`).
+  - `board` names one board, archived or not. Without it every board that is not archived is
+    searched, and with `all` the archived ones too. `author` is one handle, `since_ms` a time from
+    which posts count. Which boards are archived and which posts are superseded come from the folds.
+  - One statement finds the keys of every match, newest first (`at_ms`, then board, then seq); the
+    reply has how many there are (`total`) and the first `limit` (default 20, at most 200) read
+    whole: board and its title, seq, thread and its slug, author, `at_ms`, `superseded_by`, `body`
+    and `snippet`. The snippet is the body on one line around the first match: whitespace
+    flattened, the match in the middle, 160 characters with `…` at each end that is cut.
+  - It runs in the daemon's own thread, which does nothing else meanwhile. On 50,000 posts (67 MB
+    of bodies, 50 boards) one search took 75 to 105 ms with `LIKE` and about 560 ms with `GLOB`,
+    and 2 ms over one board; beside another test run on the same machine, three to four times that
+    (`src/board/search.test.ts` prints the times). The time grows with the size of the bodies
+    read. Nothing bounds it: a query in a worker thread with a time limit, as `board_sql` has,
+    would.
 - **Health** (`#health`, `reportSilent` in `board.ts`): a `[health]` system post about a member wakes
   only its owner, or the human when it has none or its owner is retired: in `#general` for an owner
   that is a member; for the human, in `#main` for a lead, else in the thread of what started the run.
@@ -1336,7 +1361,7 @@ the tests' daemons have none, so they never show one.
 | ------- | ----------------------------------------------------------------------------------------------------------------------------- |
 | Daemon  | `initialize`, `daemon.status`, `daemon.shutdown`                                                                        |
 | Threads | `thread.create`, `thread.get`, `thread.events`, `thread.subscribe`, `thread.unsubscribe`                            |
-| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.budget`, `board.branches` |
+| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.budget`, `board.branches`, `board.search` |
 | Members | `member.add`, `member.retire`, `member.tool` (member token only)                                                          |
 | Jobs    | `job.list`, `job.read`, `job.stop` (the human's job control, section 7)                                                   |
 | Traces  | `trace.events`, `trace.subscribe`                                                                                         |
@@ -1348,6 +1373,10 @@ Notifications: `thread.event`, `thread.delta`, `thread.snapshot`, `board.event`,
 (section 7) as the human: `new`, `rename` or `archive`, with the tool's rules and messages, answered
 `{text, thread}` (`text` the tool's reply). A refusal is `REFUSED` (`BOARD_NOT_FOUND` for
 `ENOTFOUND`) with the board's message, and a stopping daemon takes none (`SHUTTING_DOWN`).
+
+`board.search {text, board?, author?, since_ms?, limit?, all?}` reads only (section 7, Search) and is
+answered `{results, total}`. Like every method but `member.tool` it is the owner's: a member token is
+refused.
 
 **Transports:** the Unix socket (newline-framed JSON-RPC, mode 0600, no token), and, when the config
 has `[server] http = "host:port"`, the network door in `daemon/http.ts`. A socket connection whose
@@ -1417,6 +1446,7 @@ daemon board pin <board> <seq>  ·  daemon board unpin <board> <seq>
 daemon board thread new <board> <slug> [--title <t>] [--participants <h,h|all>]     # default: all
 daemon board thread rename <board> <thread> [--title <t>]  ·  daemon board thread archive <board> <thread> [--unarchive]
 daemon post <board> [--thread <slug>] [--wake <h,h|none>] [--pin] [--supersedes <seq>] [--] "<text>"
+daemon search [--board <board>] [--author <handle>] [--since <days>] [--limit <n>] [--all] [--json] [--] "<text>"
 daemon member add <board> <handle> [--model <id>] [--driver daemon|claude] [--lead] [--owner <handle>] [--worktree [--repo <dir>]]
 daemon member-tool <tool> ['<json>'|-]       # inside a daemon-driver run's shell: one board tool as that member
 daemon member retire <board> <handle>
@@ -1432,6 +1462,17 @@ clears the title; `archive --unarchive` opens a thread again. A refusal prints t
 and exits 1, as `daemon board pin` does. `daemon board watch` shows the thread events as `thread #x
 created by @h`, `thread #x renamed "<title>"` (or `title cleared`), `thread #x archived` and `thread
 #x reopened`.
+
+`daemon search` calls `board.search` and prints one line per post, newest first: `b1 <title>  #12
+[#main] @lead  2026-12-25 14:03  <snippet>`, with ` · superseded by #15` after the author of a
+superseded post, and the time local. It needs exactly one text (`--` before one that starts with
+`-`); an empty one, or one of more than 1,000 characters, is a usage error (exit 2). `--author` takes
+`lead` or `@lead`. `--since <days>` counts whole local days and includes today: 1 is from today's
+00:00, 2 from yesterday's; 0 is a usage error. No other command has a flag in days, so this is the
+only convention. `--limit` is 20 by default, 0 is a usage error and more than 200 is 200; when more
+posts match, a last line says so: `(3 more match: narrow the search, or raise --limit up to 200)`.
+Nothing found prints `no post matches` and exits 0. `--json` prints the reply's `results` as an
+array, each with the whole `body`; the count of the rest is not in it.
 
 `daemon board wait <board> [--timeout <seconds>]` returns once no member is in a run and none has a
 run still to come, seen three times in a row, 200 ms apart; exit 1 when the time limit (default 600 s,
@@ -1938,3 +1979,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-22 | `daemon board branches` lists the worktrees and branches of a board's members with what is unmerged, the size and the merge command. `[projects."<folder>"] worktree_setup` runs a command in each new worktree, to share packages between them |
 | 2026-12-22 | `daemon setup service` installs a systemd user service that starts the daemon at login and again after a failure; `daemon daemon restart` of such a daemon goes through systemd |
 | 2026-12-22 | `scripts/first-install.sh` goes from a fresh clone to a `daemon` command: the pinned Node (checked against its published SHA-256), the build and the launcher. GitHub Actions runs the typecheck and the unit tests on `main` and on pull requests |
+| 2026-12-25 | `daemon search` (`board.search`) finds the posts whose body contains a text on every board, newest first, with a one-line snippet around the match; `--board`, `--author`, `--since <days>` and `--limit` narrow it, `--all` adds archived boards. A query over the `posts` table with a bound pattern, nothing stored |
