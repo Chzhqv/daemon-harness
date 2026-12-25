@@ -4,10 +4,11 @@
  * fed by the daemon's live events.
  */
 import "./style.css";
-import { Daemon, loadConnection, RpcError, type BoardGet, type BoardInfo, type Connection, type LinkState, type LiveNote, type MemberInfo, type PostView } from "./api.ts";
+import { Daemon, loadConnection, RpcError, type BoardGet, type BoardInfo, type BoardLedger, type Connection, type JobLog, type JobView, type LinkState, type LiveNote, type MemberInfo, type PostView } from "./api.ts";
 import { $, h } from "./dom.ts";
 import { pickFolder } from "./folders.ts";
-import { baseName, clock, count, nowNote, runOpen, type NowNote, selectClick, tokensOf, costOf, defaultWake, modelLabel, money, traceLines } from "./view.ts";
+import { costPanel, jobsPanel, put, tabBar, type JobsRead, type LedgerRead, type OpenLog } from "./panels.ts";
+import { alreadyEnded, baseName, clock, count, ledgerDue, LOG_LINES, nowNote, runningJobs, runOpen, type NowNote, selectClick, type Tab, tokensOf, costOf, defaultWake, modelLabel, money, traceLines } from "./view.ts";
 
 // ------------------------------------------------------------ state
 
@@ -283,6 +284,7 @@ function renderBoardActions(): void {
 async function openBoard(id: number): Promise<void> {
   boardLive?.close();
   closeDiary();
+  closeTabs();
   state.boardId = id;
   state.confirmArchive = false;
   state.posts.clear();
@@ -332,10 +334,12 @@ async function refresh(): Promise<void> {
   if (state.boardId === null) return;
   try {
     const id = state.boardId;
+    void readJobs();
     const [data, list] = await Promise.all([daemon.call<BoardGet>("board.get", { board: id, posts: 0 }), daemon.call<{ boards: BoardInfo[] }>("board.list")]);
     await readNotes(id, data.members).catch(() => undefined);
     if (id !== state.boardId || state.data === null) return;
     state.data = { ...state.data, board: data.board, members: data.members, threads: data.threads };
+    if (data.board.working > 0) tabs.worked = true;
     state.boards = list.boards.sort((a, b) => b.updated_ms - a.updated_ms);
     renderBoards();
     renderThreads();
@@ -354,8 +358,11 @@ function onBoardNote(note: LiveNote): void {
     state.posts.set(post.seq, post);
     if (post.thread === currentThread()?.id) appendPost(post);
   } else if (!String(e.type).startsWith("job_")) {
-    // A job's start and end change nothing shown here, and a member's commands come many a minute.
     void refresh();
+  } else if (tabs.open === "jobs") {
+    // A job's start and end change only what the Jobs tab shows, and a member's commands come many
+    // a minute: the board is not read again, and the jobs only while that tab is open.
+    void readJobs();
   }
 }
 
@@ -536,12 +543,15 @@ function renderMembers(): void {
   let list = right.querySelector<HTMLElement>(".members");
   if (list === null || right.dataset["board"] !== String(state.boardId)) {
     list = h("div", { class: "members", dataset: { e2e: "members" } });
-    right.replaceChildren(h("div", { class: "section-head" }, h("span", {}, "Members")), list, addMemberForm());
+    // The tabs, then the Members tab (the list and the Add fold) and the box of the Cost or Jobs
+    // tab: the style sheet shows the open tab's part (`data-shows`) and hides the rest.
+    right.replaceChildren(h("nav", { id: "tabs", class: "tabs", role: "tablist", dataset: { e2e: "tabs" } }), list, addMemberForm(), h("div", { id: "panel", class: "panel", dataset: { e2e: "panel" } }));
     right.dataset["board"] = String(state.boardId);
   }
   const top = list.scrollTop;
   list.replaceChildren(...cards);
   list.scrollTop = top;
+  renderTabs();
 }
 
 /** The member's latest words and current tool call; click to read the whole text. */
@@ -619,6 +629,166 @@ function addMemberForm(): HTMLElement {
   );
   // Folded by default, so the members get the room.
   return h("details", { class: "add-fold", dataset: { e2e: "add-fold" } }, h("summary", { class: "section-head" }, h("span", {}, "+ Add a worker")), form);
+}
+
+// ------------------------------------------------------------ the tabs: cost and jobs
+
+/**
+ * The right column's open tab, and what the Cost and Jobs tabs show: the daemon's last answers and
+ * when they came. Per window and kept nowhere: a tab or a board that opens starts from nothing.
+ */
+interface Tabs {
+  open: Tab;
+  /** Running jobs, for the Jobs tab's label. */
+  running: number;
+  ledger: LedgerRead | null;
+  /** A read of the ledger is on its way. */
+  reading: boolean;
+  /** A member was seen working since the ledger was last read. */
+  worked: boolean;
+  jobs: JobsRead | null;
+  /** Counts the reads of the jobs: an answer to an earlier read than the latest is dropped. */
+  jobsRead: number;
+  log: OpenLog | null;
+  /** The job whose Stop button asks "Sure?", and the jobs a `job.stop` is on its way for. */
+  sure: number | null;
+  stopping: Set<number>;
+}
+
+const noTabs = (): Tabs => ({ open: "members", running: 0, ledger: null, reading: false, worked: false, jobs: null, jobsRead: 0, log: null, sure: null, stopping: new Set() });
+let tabs = noTabs();
+let costTimer: number | undefined;
+let sureTimer: number | undefined;
+const costActions = { refresh: (): void => void readCost(true) };
+const jobActions = { log: toggleLog, stop: stopJob, refreshLog: (job: number): void => void readLog(job) };
+
+/** A newly opened board starts on Members, with nothing of the board before it. */
+function closeTabs(): void {
+  clearInterval(costTimer);
+  clearTimeout(sureTimer);
+  tabs = noTabs();
+}
+
+function openTab(tab: Tab): void {
+  if (tab === tabs.open) return;
+  const running = tabs.running;
+  closeTabs();
+  tabs.open = tab;
+  tabs.running = running;
+  if (tab === "cost") {
+    void readCost(true);
+    // Every 10 s, not with the 2 s refresh: the daemon reads every member's whole trace for the ledger.
+    costTimer = window.setInterval(() => {
+      if (ledgerDue(tabs.ledger?.data ?? null, tabs.worked || (state.data?.board.working ?? 0) > 0)) void readCost(false);
+    }, 10_000);
+  }
+  if (tab === "jobs") void readJobs();
+  renderTabs();
+}
+
+/** The right column's tabs, and the Cost or Jobs tab under them. Nothing while a diary has the column. */
+function renderTabs(): void {
+  const right = $("#right");
+  const box = right.querySelector<HTMLElement>("#panel");
+  const d = state.data;
+  if (box === null || d === null) return;
+  put($("#tabs"), tabBar(tabs.open, tabs.running, openTab));
+  // Another tab than the one shown: its content starts at the top.
+  if (right.dataset["shows"] !== tabs.open) box.replaceChildren();
+  right.dataset["shows"] = tabs.open;
+  put(box, tabs.open === "cost" ? costPanel(tabs.ledger, d.board, tabs.reading, costActions) : tabs.open === "jobs" ? jobsPanel(tabs.jobs, tabs.log, tabs, jobActions) : []);
+}
+
+/**
+ * Reads the board's ledger for the Cost tab, one read at a time. `asked`: the human asked for it
+ * (the tab opened, Refresh), so a failure is said; a timed read leaves that to the link dot.
+ */
+async function readCost(asked: boolean): Promise<void> {
+  const mine = tabs;
+  const id = state.boardId;
+  if (id === null || mine.reading) return;
+  mine.reading = true;
+  mine.worked = false;
+  renderTabs();
+  const call = (): Promise<{ ledger: BoardLedger }> => daemon.call("board.cost", { board: id });
+  const r = asked ? await guard("Reading the cost", call) : await call().catch(() => undefined);
+  mine.reading = false;
+  if (mine !== tabs) return; // another tab or board was opened meanwhile
+  if (r !== undefined) mine.ledger = { data: r.ledger, read_ms: Date.now() };
+  renderTabs();
+}
+
+/**
+ * Reads the board's jobs: all of them while the Jobs tab is open, else only the running ones, to
+ * count them for the tab's label.
+ */
+async function readJobs(): Promise<void> {
+  const mine = tabs;
+  const id = state.boardId;
+  if (id === null) return;
+  const n = ++mine.jobsRead;
+  const all = mine.open === "jobs";
+  const r = await daemon.call<{ jobs: JobView[] }>("job.list", { board: id, all }).catch(() => undefined);
+  // The link dot shows trouble. An answer for a tab or board since left, or to an earlier read, is dropped.
+  if (r === undefined || mine !== tabs || n !== mine.jobsRead) return;
+  mine.running = runningJobs(r.jobs);
+  if (all) {
+    mine.jobs = { data: r.jobs, read_ms: Date.now() };
+    // Refresh goes away with the run, so the log of a job that has ended since is read once more.
+    const log = mine.log;
+    if (log !== null && log.running && r.jobs.find((j) => j.id === log.job)?.state !== "running") void readLog(log.job);
+  }
+  renderTabs();
+}
+
+/** A click on a job opens the end of its log under it, or closes it. */
+function toggleLog(job: number): void {
+  if (tabs.log?.job !== job) return void readLog(job);
+  tabs.log = null;
+  renderTabs();
+}
+
+async function readLog(job: number): Promise<void> {
+  const mine = tabs;
+  const id = state.boardId;
+  if (id === null) return;
+  const running = mine.jobs?.data.find((j) => j.id === job)?.state === "running";
+  const open: OpenLog = { job, running, data: mine.log?.job === job ? mine.log.data : null };
+  mine.log = open;
+  renderTabs();
+  const r = await guard("Reading the job's log", () => daemon.call<JobLog>("job.read", { board: id, job, lines: LOG_LINES }));
+  if (mine !== tabs || mine.log !== open) return; // closed, or read again, meanwhile
+  // A read that failed leaves what was shown; with nothing to show, the block closes.
+  mine.log = r !== undefined ? { ...open, data: r } : open.data !== null ? open : null;
+  renderTabs();
+  const text = document.querySelector<HTMLElement>("#panel [data-keep]");
+  if (text !== null) toBottom(text);
+}
+
+/** Two clicks to stop, like Retire, so a slip does not stop a command. */
+function stopJob(job: number): void {
+  const mine = tabs;
+  const id = state.boardId;
+  clearTimeout(sureTimer);
+  if (mine.sure !== job) {
+    mine.sure = job;
+    sureTimer = window.setTimeout(() => {
+      mine.sure = null;
+      renderTabs();
+    }, 4000);
+    renderTabs();
+    return;
+  }
+  mine.sure = null;
+  mine.stopping.add(job);
+  renderTabs();
+  void guard("Stopping the job", () => daemon.call<{ job: JobView; already: boolean }>("job.stop", { board: id, job })).then((r) => {
+    mine.stopping.delete(job);
+    if (r?.already === true) toast(alreadyEnded(r.job, Date.now()), "info");
+    if (mine !== tabs) return;
+    renderTabs();
+    void readJobs();
+  });
 }
 
 // ------------------------------------------------------------ a member's diary

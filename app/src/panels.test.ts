@@ -1,0 +1,342 @@
+/**
+ * The right column's tabs as elements, and `put`, against a small stand-in for the DOM: it has only
+ * what `h` and `put` use. It proves which elements are built, kept and replaced, not how they look.
+ */
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import type { BoardLedger, JobView } from "./api.ts";
+import { costPanel, jobsPanel, put, tabBar, type JobActions, type OpenLog, type Stops } from "./panels.ts";
+import { clock } from "./view.ts";
+
+type Listener = (e: { stopPropagation(): void }) => void;
+
+class FakeText {
+  parent: FakeElement | null = null;
+  constructor(readonly text: string) {}
+  get outerHTML(): string {
+    return this.text;
+  }
+  get textContent(): string {
+    return this.text;
+  }
+}
+
+class FakeElement {
+  parent: FakeElement | null = null;
+  readonly tagName: string;
+  readonly attrs = new Map<string, string>();
+  readonly childNodes: (FakeElement | FakeText)[] = [];
+  readonly listeners: Listener[] = [];
+  readonly dataset: Record<string, string | undefined>;
+  readonly style: Record<string, string>;
+  scrollTop = 0;
+
+  constructor(tag: string) {
+    this.tagName = tag.toUpperCase();
+    const attrs = this.attrs;
+    const name = (key: string): string => `data-${key.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}`;
+    this.dataset = new Proxy<Record<string, string | undefined>>({}, { get: (_, key) => attrs.get(name(String(key))), set: (_, key, value) => (attrs.set(name(String(key)), String(value)), true) });
+    this.style = new Proxy<Record<string, string>>({}, { set: (_, key, value) => (attrs.set("style", `${String(key)}: ${String(value)};`), true) });
+  }
+
+  get className(): string {
+    return this.attrs.get("class") ?? "";
+  }
+  set className(value: string) {
+    this.attrs.set("class", value);
+  }
+  get disabled(): boolean {
+    return this.attrs.has("disabled");
+  }
+  set disabled(on: boolean) {
+    if (on) this.attrs.set("disabled", "");
+    else this.attrs.delete("disabled");
+  }
+  setAttribute(key: string, value: string): void {
+    this.attrs.set(key, value);
+  }
+  addEventListener(_type: string, fn: Listener): void {
+    this.listeners.push(fn);
+  }
+  /** A click here, then on each element above it, unless a listener stops it. */
+  click(): void {
+    let stopped = false;
+    for (let at: FakeElement | null = this; at !== null && !stopped; at = at.parent) {
+      for (const fn of at.listeners) fn({ stopPropagation: () => void (stopped = true) });
+    }
+  }
+
+  get children(): FakeElement[] {
+    return this.childNodes.filter((n): n is FakeElement => n instanceof FakeElement);
+  }
+  leave(): void {
+    if (this.parent === null) return;
+    this.parent.childNodes.splice(this.parent.childNodes.indexOf(this), 1);
+    this.parent = null;
+  }
+  append(...nodes: (FakeElement | string)[]): void {
+    for (const n of nodes) {
+      const node = typeof n === "string" ? new FakeText(n) : n;
+      if (node instanceof FakeElement) node.leave();
+      node.parent = this;
+      this.childNodes.push(node);
+    }
+  }
+  remove(): void {
+    this.leave();
+  }
+  replaceWith(node: FakeElement): void {
+    const parent = this.parent!;
+    node.leave();
+    parent.childNodes[parent.childNodes.indexOf(this)] = node;
+    node.parent = parent;
+    this.parent = null;
+  }
+  /** `put` asks only for the element itself, without what is inside it. */
+  cloneNode(): FakeElement {
+    const copy = new FakeElement(this.tagName);
+    for (const [k, v] of this.attrs) copy.attrs.set(k, v);
+    return copy;
+  }
+  get outerHTML(): string {
+    const tag = this.tagName.toLowerCase();
+    return `<${tag}${[...this.attrs].map(([k, v]) => ` ${k}="${v}"`).join("")}>${this.childNodes.map((n) => n.outerHTML).join("")}</${tag}>`;
+  }
+  get textContent(): string {
+    return this.childNodes.map((n) => n.textContent).join("");
+  }
+  /** Only `[attribute]`: every element below this one that has it, in the order of the document. */
+  querySelectorAll(selector: string): FakeElement[] {
+    const attr = /^\[([\w-]+)\]$/.exec(selector)?.[1];
+    if (attr === undefined) throw new Error(`the stand-in knows no selector ${selector}`);
+    return this.children.flatMap((c) => [...(c.attrs.has(attr) ? [c] : []), ...c.querySelectorAll(selector)]);
+  }
+}
+
+beforeAll(() => {
+  vi.stubGlobal("document", { createElement: (tag: string) => new FakeElement(tag) });
+});
+afterAll(() => {
+  vi.unstubAllGlobals();
+});
+
+const show = (box: FakeElement, next: HTMLElement[]): void => put(box as unknown as HTMLElement, next);
+const one = (el: FakeElement, attr: string): FakeElement => el.querySelectorAll(`[${attr}]`)[0]!;
+/** The element below `el` whose `data-e2e` is `name`. */
+const marked = (el: FakeElement, name: string): FakeElement => el.querySelectorAll("[data-e2e]").find((x) => x.dataset["e2e"] === name)!;
+const texts = (el: FakeElement): string[] => el.children.map((c) => c.textContent);
+
+const job = (id: number, running: boolean): JobView => ({
+  id,
+  owner: "lead",
+  command: `npm test ${id}`,
+  state: running ? "running" : "ended",
+  started_ms: 0,
+  end: running ? null : { ended: "exited", exit_code: 0, signal: null, stopped_by: null, reason: null, ms: 1200 },
+});
+const none: Stops = { sure: null, stopping: new Set() };
+
+describe("the Jobs tab's elements", () => {
+  const calls: string[] = [];
+  const on: JobActions = { log: (j) => calls.push(`log ${j}`), stop: (j) => calls.push(`stop ${j}`), refreshLog: (j) => calls.push(`refresh ${j}`) };
+  const two = [job(1, false), job(2, true)];
+  const jobs = (read_ms: number, log: OpenLog | null = null, stops: Stops = none, data: JobView[] = two): HTMLElement[] => jobsPanel({ data, read_ms }, log, stops, on);
+
+  it("lists a running job first with Stop, then an ended one without", () => {
+    const box = new FakeElement("div");
+    show(box, jobs(12_000));
+    expect(box.children.map((c) => [c.dataset["job"], c.textContent])).toEqual([
+      ["2", "j2@leadStopnpm test 2running 12s"],
+      ["1", "j1@leadnpm test 1exited 0 after 1.2s"],
+    ]);
+    expect(one(box, "data-stop").dataset["stop"]).toBe("2");
+    expect(box.children[1]!.querySelectorAll("[data-stop]")).toEqual([]);
+    expect(box.children[0]!.attrs.get("title")).toBe("Click to show the end of its log");
+  });
+
+  it("keeps the cards and the Stop button through a refresh, and changes only the running time", () => {
+    const box = new FakeElement("div");
+    show(box, jobs(12_000));
+    const [running, ended] = box.children;
+    const stop = one(box, "data-stop");
+    show(box, jobs(14_000));
+    expect([box.children.length, box.children[0] === running, box.children[1] === ended, one(box, "data-stop") === stop]).toEqual([2, true, true, true]);
+    expect(running!.textContent).toBe("j2@leadStopnpm test 2running 14s");
+    // The elements that stayed still call back with their own job.
+    calls.length = 0;
+    stop.click();
+    running!.click();
+    ended!.click();
+    expect(calls).toEqual(["stop 2", "log 2", "log 1"]);
+  });
+
+  it("asks Sure? on the Stop button, then says Stopping… and takes no more clicks", () => {
+    const box = new FakeElement("div");
+    show(box, jobs(12_000));
+    const card = box.children[0];
+    show(box, jobs(12_000, null, { sure: 2, stopping: new Set() }));
+    expect([box.children[0] === card, one(box, "data-stop").textContent, one(box, "data-stop").disabled]).toEqual([true, "Sure?", false]);
+    show(box, jobs(14_000, null, { sure: 2, stopping: new Set() }));
+    expect(card!.textContent).toBe("j2@leadSure?npm test 2running 14s");
+    show(box, jobs(14_000, null, { sure: null, stopping: new Set([2]) }));
+    expect([one(box, "data-stop").textContent, one(box, "data-stop").disabled]).toEqual(["Stopping…", true]);
+    // Sure? on one job leaves the other running job's button as it was.
+    show(box, jobs(14_000, null, { sure: 3, stopping: new Set() }, [job(2, true), job(3, true)]));
+    expect(box.querySelectorAll("[data-stop]").map((b) => [b.dataset["stop"], b.textContent])).toEqual([
+      ["3", "Sure?"],
+      ["2", "Stop"],
+    ]);
+  });
+
+  it("opens the end of a job's log under the job, with Refresh only while the job runs", () => {
+    const box = new FakeElement("div");
+    const ended: OpenLog = { job: 1, running: false, data: { job: 1, text: "line 1\nline 2\n", cut: true, log: "/state/jobs/b3/j1.log" } };
+    show(box, jobs(12_000, ended));
+    expect(box.children.map((c) => c.dataset["job"] ?? `log of ${c.dataset["log"]}`)).toEqual(["2", "1", "log of 1"]);
+    const block = box.children[2]!;
+    expect([box.children[1]!.className, box.children[1]!.attrs.get("title")]).toEqual(["member job open", "Click to close its log"]);
+    expect([block.dataset["e2e"], block.attrs.get("title"), texts(block)]).toEqual(["job-log", "Its log file: /state/jobs/b3/j1.log", ["Earlier output is left out.", "line 1\nline 2"]]);
+    expect(block.children[1]!.tagName).toBe("PRE");
+
+    // A running job: Refresh, and "No output yet." before it has printed anything.
+    show(box, jobs(12_000, { job: 2, running: true, data: { job: 2, text: "", cut: false, log: "/state/jobs/b3/j2.log" } }));
+    expect(box.children.map((c) => c.dataset["job"] ?? `log of ${c.dataset["log"]}`)).toEqual(["2", "log of 2", "1"]);
+    expect(texts(box.children[1]!)).toEqual(["No output yet.Refresh"]);
+    calls.length = 0;
+    marked(box, "job-log-refresh").click();
+    expect(calls).toEqual(["refresh 2"]);
+
+    // Before `job.read` has answered, and a log the daemon has removed.
+    show(box, jobs(12_000, { job: 1, running: false, data: null }));
+    expect(texts(box.children[2]!)).toEqual(["Reading its log…"]);
+    show(box, jobs(12_000, { job: 1, running: false, data: { job: 1, text: "", cut: false, log: null } }));
+    expect(texts(box.children[2]!)).toEqual(["The log is gone."]);
+    // A log with nothing to say about it is only its text.
+    show(box, jobs(12_000, { job: 1, running: false, data: { job: 1, text: "ok\n", cut: false, log: "/state/jobs/b3/j1.log" } }));
+    expect(texts(box.children[2]!)).toEqual(["ok"]);
+  });
+
+  it("keeps the log's scroll position through a refresh, and when a new job moves it down", () => {
+    const box = new FakeElement("div");
+    const log: OpenLog = { job: 1, running: false, data: { job: 1, text: "a\nb\n", cut: false, log: "/state/jobs/b3/j1.log" } };
+    show(box, jobs(12_000, log));
+    const text = one(box, "data-keep");
+    text.scrollTop = 120;
+    show(box, jobs(14_000, log));
+    expect([one(box, "data-keep") === text, text.scrollTop]).toEqual([true, 120]);
+    // A third job starts: every card is one place lower, so the block is built again.
+    show(box, jobs(16_000, log, none, [...two, job(3, true)]));
+    expect(box.children.map((c) => c.dataset["job"] ?? `log of ${c.dataset["log"]}`)).toEqual(["3", "2", "1", "log of 1"]);
+    expect([one(box, "data-keep") === text, one(box, "data-keep").scrollTop]).toEqual([false, 120]);
+    // Its text changed (it was read again): the new block is where the old one was.
+    show(box, jobs(16_000, { ...log, data: { ...log.data!, text: "a\nb\nc\n" } }, none, [...two, job(3, true)]));
+    expect([one(box, "data-keep").textContent, one(box, "data-keep").scrollTop]).toEqual(["a\nb\nc", 120]);
+  });
+
+  it("says when there is no job, when the jobs are not read yet, and how many earlier jobs are left out", () => {
+    const box = new FakeElement("div");
+    show(box, jobsPanel(null, null, none, on));
+    expect(texts(box)).toEqual(["Reading the board's jobs…"]);
+    show(box, jobs(0, null, none, []));
+    expect(texts(box)).toEqual(["No job yet."]);
+    show(box, jobs(0, null, none, Array.from({ length: 52 }, (_, i) => job(i + 1, false))));
+    expect(box.children).toHaveLength(51);
+    expect([box.children[0]!.dataset["job"], box.children[49]!.dataset["job"], box.children[50]!.textContent]).toEqual(["52", "3", "2 earlier jobs"]);
+  });
+});
+
+describe("the Cost tab's elements", () => {
+  const totals = { runs: 2, calls: 9, input: 10, cache_read: 20, cache_write: 30, output: 40, cost_usd_micros: 500_000, duration_ms: 65_000 };
+  const ledger: BoardLedger = {
+    board: 3,
+    runs: [
+      { handle: "lead", run: 1, started_ms: 0, duration_ms: 5000, cost_usd_micros: 100_000, outcome: "error", error: "boom" },
+      { handle: "lead", run: 2, started_ms: 6000, duration_ms: null, cost_usd_micros: 400_000, outcome: "running", error: null },
+    ],
+    members: [{ handle: "lead", driver: "claude", model: "claude/sonnet", ...totals }],
+    total: { ...totals, errors: 1, interrupted: 0, held: 0 },
+  };
+  const board = { id: 3, budget: { limit_usd_micros: 1_000_000, spent_usd_micros: 500_000, held: false } };
+  let refreshed = 0;
+  const on = { refresh: (): void => void (refreshed += 1) };
+
+  it("shows the total with the budget, a card a member, and the runs newest first", () => {
+    const box = new FakeElement("div");
+    show(box, costPanel({ data: ledger, read_ms: 10_000 }, board, false, on));
+    const [total, member, head, runs] = box.children;
+    expect(box.children).toHaveLength(4);
+    expect(texts(total!)).toEqual(["$0.50Refresh", "2 runs · 9 model calls · 1m 5s in runs", "1 failed", "$0.50 of the $1.00 budget spentNo new run starts once it is spent."]);
+    const budget = marked(total!, "cost-budget");
+    expect([budget.children[0]!.className, budget.children[0]!.attrs.get("title"), budget.children[0]!.children[0]!.attrs.get("style")]).toEqual(["bar tone-plain", "$0.50 of the $1.00 budget spent", "width: 50%;"]);
+    expect([member!.dataset["cost"], texts(member!)]).toEqual(["lead", ["@lead$0.50", "Claude Code · sonnet", "runs2model calls9tokens read60written40time1m 5s", ""]]);
+    expect(member!.children[2]!.children.map((f) => f.attrs.get("title"))).toEqual([undefined, undefined, "input 10 · cache read 20 · cache write 30", "tokens the model wrote", undefined]);
+    expect([member!.children[3]!.attrs.get("title"), member!.children[3]!.children[0]!.attrs.get("style")]).toEqual(["100% of the board's cost", "width: 100%;"]);
+    expect(head!.textContent).toBe("Runs");
+    expect(runs!.children.map((r) => [r.dataset["run"], texts(r)])).toEqual([
+      ["lead:2", ["@lead run 2", "running", clock(6000, 10_000), "$0.40", "4.0s"]],
+      ["lead:1", ["@lead run 1", "error", clock(0, 10_000), "$0.10", "5.0s"]],
+    ]);
+    expect(runs!.children.map((r) => [r.children[1]!.className, r.children[1]!.attrs.get("title")])).toEqual([
+      ["badge tone-live run-end", undefined],
+      ["badge tone-bad run-end", "boom"],
+    ]);
+    refreshed = 0;
+    marked(total!, "cost-refresh").click();
+    expect(refreshed).toBe(1);
+  });
+
+  it("changes nothing when the same ledger is shown again, and only the button while it is read", () => {
+    const box = new FakeElement("div");
+    show(box, costPanel({ data: ledger, read_ms: 10_000 }, board, false, on));
+    const before = [...box.children];
+    const runs = [...box.children[3]!.children];
+    show(box, costPanel({ data: ledger, read_ms: 10_000 }, board, false, on));
+    expect(box.children.every((c, i) => c === before[i])).toBe(true);
+    show(box, costPanel({ data: ledger, read_ms: 10_000 }, board, true, on));
+    expect([marked(box, "cost-refresh").textContent, marked(box, "cost-refresh").disabled]).toEqual(["Reading…", true]);
+    expect(box.children.every((c, i) => c === before[i])).toBe(true);
+    expect(box.children[3]!.children.every((c, i) => c === runs[i])).toBe(true);
+  });
+
+  it("says that it is reading, that it was not read, and that there is no run yet", () => {
+    const box = new FakeElement("div");
+    show(box, costPanel(null, { id: 3 }, true, on));
+    expect(texts(box)).toEqual(["Reading the board's runs…Reading…"]);
+    show(box, costPanel(null, { id: 3 }, false, on));
+    expect(texts(box)).toEqual(["The cost was not read.Refresh"]);
+    show(box, costPanel({ data: { ...ledger, runs: [], members: [] }, read_ms: 0 }, { id: 3, budget: null }, false, on));
+    expect(texts(box)).toEqual(["No run yet.Refresh"]);
+    // A budget is shown with no run yet too, and in red once it is spent.
+    show(box, costPanel({ data: { ...ledger, runs: [], members: [] }, read_ms: 0 }, { id: 3, budget: { limit_usd_micros: 1_000_000, spent_usd_micros: 1_200_000, held: true } }, false, on));
+    expect(texts(box.children[0]!)).toEqual(["No run yet.Refresh", "$1.20 of the $1.00 budget spentIt is spent, so no new run starts. Raise it with: daemon board budget b3 <usd>"]);
+    expect(marked(box, "cost-budget").children[0]!.className).toBe("bar tone-bad");
+  });
+
+  it("lists at most 50 runs and counts the earlier ones under them", () => {
+    const box = new FakeElement("div");
+    const many = Array.from({ length: 53 }, (_, i) => ({ handle: "lead", run: i + 1, started_ms: i, duration_ms: 1000, cost_usd_micros: 0, outcome: "done", error: null }));
+    show(box, costPanel({ data: { ...ledger, runs: many }, read_ms: 10_000 }, { id: 3 }, false, on));
+    expect(box.children).toHaveLength(5);
+    expect([box.children[3]!.children.length, box.children[3]!.children[0]!.dataset["run"], box.children[4]!.textContent]).toEqual([50, "lead:53", "3 earlier runs"]);
+  });
+});
+
+describe("the tab bar", () => {
+  it("marks the open tab, counts the running jobs, and replaces only the tab that changed", () => {
+    const opened: string[] = [];
+    const bar = new FakeElement("nav");
+    show(bar, tabBar("members", 0, (tab) => opened.push(tab)));
+    expect(bar.children.map((t) => [t.dataset["tab"], t.textContent, t.className, t.attrs.get("aria-selected")])).toEqual([
+      ["members", "Members", "tab active", "true"],
+      ["cost", "Cost", "tab ", "false"],
+      ["jobs", "Jobs", "tab ", "false"],
+    ]);
+    const [members, cost, jobs] = bar.children;
+    show(bar, tabBar("members", 2, (tab) => opened.push(tab)));
+    expect([bar.children[0] === members, bar.children[1] === cost, bar.children[2] === jobs, bar.children[2]!.textContent]).toEqual([true, true, false, "Jobs 2"]);
+    bar.children[1]!.click();
+    bar.children[2]!.click();
+    expect(opened).toEqual(["cost", "jobs"]);
+    show(bar, tabBar("cost", 2, (tab) => opened.push(tab)));
+    expect(bar.children.map((t) => t.className)).toEqual(["tab ", "tab active", "tab "]);
+  });
+});

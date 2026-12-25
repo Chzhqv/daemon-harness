@@ -18,7 +18,8 @@ and how to fix it.
 ## Goal
 
 A desktop window for doing what you now do with `daemon board ...` and `sqlite3`. You see boards live,
-talk to the lead, watch agents work, and read any member's diary, without a terminal.
+talk to the lead, watch agents work, read any member's diary, see what a board cost, and list, read
+and stop its jobs, without a terminal.
 
 ## Stack
 
@@ -42,7 +43,10 @@ talk to the lead, watch agents work, and read any member's diary, without a term
 | Board view: threads sidebar (**built**) | `#main`, `#general`, topic threads with their titles; an archived topic thread is shown faded, its hover note "Archived. A post here opens it again." Threads are made, renamed and archived by members (`thread`) and with `daemon board thread`; the app has no control for them, and shows a change at its next refresh (2 s) | `board.get` |
 | Board view: feed (**built**) | Posts live, with author, kind (when not chat) and who each post woke | `board.get`, then `board.subscribe` → `board.event` from its head |
 | Board view: composer (**built**) | Write to a thread (Ctrl+Enter sends), choose who to wake with chips (default: the lead in `#main`). `@path` in the text is attached by the daemon; a file picker is **planned** | `board.post` |
-| Members panel (**built**) | Each member: lead or worker, owner, driver (daemon or Claude Code), model, effort, working or waiting, cursor; its branch and folder when it has a worktree; its own scrolling list, which keeps its place when the list refreshes every 2 s; a folded "+ Add a worker" section with a driver choice, an "own git worktree" switch and a "may use the desktop" switch; a "desktop" badge on members that have it; a "Now" box with the member's latest words and, while it works, the tool call it is making (click shows it all; read every 2 s); retire button | `board.get`, `member.add` (`driver`, `workspace`, `repo`, `desktop`), `member.retire`, `trace.events` (only the new events since the last read) |
+| Right column: tabs (**built**) | `Members`, `Cost` and `Jobs` at the top of the right column. The Jobs tab's label carries the number of running jobs when there are any (`Jobs 2`). A member's diary takes the whole column; closing it returns to the tab that was open. The open tab is per window and kept nowhere, and a newly opened board starts on `Members` | `job.list` (the running jobs, every 2 s, for the count) |
+| Cost tab (**built**) | Where the board's tokens, money and time went. A total: cost, runs, model calls and time in runs; how many runs failed, were interrupted or are held, when any; for a board with a budget, how much of it is spent as a bar and as text, and that no new run starts when it is spent. One card a member that has run: handle, model, runs, model calls, tokens read (input, cache read and cache write together; the three apart in the hover text), tokens written, cost, time, and its share of the board's cost as a thin bar. Then the runs, newest first, at most 50 with "n earlier runs" under them: member, run number, how it ended (`done`, `aborted`, `error`, `interrupted`, `held`, `running`; an error's text in the hover text), when it started, cost and time. A board with no run says "No run yet." It is read when the tab opens, by **Refresh**, and every 10 s while the tab is open and a run is going; not every 2 s | `board.cost`; the budget from `board.get` |
+| Jobs tab (**built**) | The board's jobs: the running ones first, then the ended ones, newest first, at most 50 with "n earlier jobs" under them. Each has its number, its member, the command on one line (cut with an ellipsis; whole in the hover text) and its state: running and for how long, or how it ended (its exit code, stopped and by whom with the reason in the hover text, its time limit, a signal, or "ended while the daemon was not running") and how long it took. A running job has **Stop**, in two clicks ("Stop", then "Sure?"); a job that had ended before is said in a toast. A click on a job opens the end of its log under it (200 lines) in a scrolling block of fixed-width text, with **Refresh** while the job runs; it is read once more when the job has ended, and a log the daemon has removed reads "The log is gone." A board with no job says "No job yet." The list is read when the tab opens, every 2 s while it is open, and when a `job_*` board event arrives | `job.list` (`all`), `job.read` (`lines: 200`), `job.stop` |
+| Members panel (**built**) | The `Members` tab. Each member: lead or worker, owner, driver (daemon or Claude Code), model, effort, working or waiting, cursor; its branch and folder when it has a worktree; its own scrolling list, which keeps its place when the list refreshes every 2 s; a folded "+ Add a worker" section with a driver choice, an "own git worktree" switch and a "may use the desktop" switch; a "desktop" badge on members that have it; a "Now" box with the member's latest words and, while it works, the tool call it is making (click shows it all; read every 2 s); retire button | `board.get`, `member.add` (`driver`, `workspace`, `repo`, `desktop`), `member.retire`, `trace.events` (only the new events since the last read) |
 | Member diary (**built**) | One member's runs live, in plain lines: runs started and finished, what it read (the board's threads and who is on it among the rest), what each start and mid-run delivery gave ("Given at the start: N bytes; …", click for each section's size), model replies, tool calls and results (click for the whole text), mid-run posts, the end of a job it started or joined ("Told that a job ended", or "A job ended mid-run"), model switches, summaries, a worker passing with retire ("it retires when this run ends, unless new work for it arrives first"), Claude Code compacting its session ("its next run is given everything again"), a run stopped at a usage limit ("on hold until about 02:11, or until someone wakes it", without the time when it is not known), and its totals: cost so far and tokens read and written, updated at every step (a Claude Code member's cost for a running run arrives when the run ends, shown as "+ this run") | `trace.subscribe` → `trace.event` from seq 0 |
 
 ## Rules the app keeps
@@ -51,9 +55,10 @@ talk to the lead, watch agents work, and read any member's diary, without a term
 - **Live views resume from the last seq they showed**, so a reconnect has no gaps or duplicates (the
   self-test drops the socket and checks this). Members' working/waiting state is not an event, so the
   open board is re-read every 2 s.
-- **Job events are not shown.** A member's commands arrive on the board's live view as `job_*`
-  events (start, move to the background, stop, end). The feed shows posts only, and a job event
-  does not make the app re-read the board.
+- **Job events are not shown in the feed.** A member's commands arrive on the board's live view as
+  `job_*` events (start, move to the background, stop, end). The feed shows posts only, and a job
+  event does not make the app re-read the board. While the Jobs tab is open, it makes the app
+  re-read the board's jobs.
 - **Waits are not shown.** A member's `board_pass` with `await` arrives as `wait_armed`, and its end
   as `wait_ended`. The feed shows no line for them; like other board events but posts and jobs,
   they make the app re-read the board. The members panel says working or waiting as before, not
@@ -67,8 +72,19 @@ talk to the lead, watch agents work, and read any member's diary, without a term
   with `permission: "client"` and no driver. The members panel has no label for it: it shows a
   "worker" badge, "default model" and "waiting", and its diary has no runs. Its posts are in the
   feed under its handle (`@claude`).
-- **Jobs cannot be listed or stopped in the app.** The human does that with `daemon job` (or the
-  `job.*` RPC methods).
+- **Jobs are listed, read and stopped in the Jobs tab,** with the same `job.*` RPC methods as
+  `daemon job`. Stopping takes two clicks ("Stop", then "Sure?") and is done as the human, with no
+  reason given; `daemon job stop --reason` gives one. With the tab closed, only the running jobs
+  are read, every 2 s, to count them in the tab's label.
+- **The Cost and Jobs tabs keep nothing between reads.** Each shows the daemon's last answer, and
+  a tab or a board that opens starts from nothing.
+- **The ledger is not read every 2 s.** The daemon reads every member's whole trace for
+  `board.cost`. The Cost tab reads it when it opens, on **Refresh**, and every 10 s while it is
+  open and a run is going: a member works or was seen working since the last read, or the ledger
+  shown has a run still `running`, so that the run's end is shown too.
+- **A refresh changes only what differs.** The tab bar and the Cost and Jobs tabs are updated in
+  place, so a hover text, a log's scroll position and a **Stop** button that asks "Sure?" survive
+  the 2 s refresh. The member cards are still built again at every refresh.
 - **The token is read from disk at start**, never typed or stored by the app.
 
 ## Feature log
@@ -102,3 +118,4 @@ talk to the lead, watch agents work, and read any member's diary, without a term
 | 2026-12-09 | Members and the human make, rename and archive topic threads (`thread`, `board.thread`); the sidebar shows them, with their titles, at its next refresh, and an archived thread's hover note is now "Archived. A post here opens it again.", since the `thread` tool archives too. No thread control in the app |
 | 2026-12-22 | Diary: a run stopped at a usage limit names the time the member goes on by itself, when it is known |
 | 2026-12-22 | Board list: a board that has spent its budget has a "budget spent" badge |
+| 2026-12-25 | The right column has tabs: `Members`, `Cost` (the board's ledger from `board.cost`: the total with the budget, a card a member, the newest 50 runs) and `Jobs` (`job.list`, the end of a job's log from `job.read`, **Stop** in two clicks with `job.stop`); the Jobs tab's label counts the running jobs. No daemon change. The self-test does not walk the two new tabs |
