@@ -3,11 +3,11 @@
  * what `h` and `put` use. It proves which elements are built, kept and replaced, not how they look.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import type { BoardLedger, JobView } from "./api.ts";
-import { costPanel, jobsPanel, put, tabBar, type JobActions, type OpenLog, type Stops } from "./panels.ts";
+import type { BoardLedger, BranchView, JobView } from "./api.ts";
+import { branchesPanel, costPanel, jobsPanel, put, tabBar, type BranchActions, type JobActions, type OpenLog, type Stops } from "./panels.ts";
 import { clock } from "./view.ts";
 
-type Listener = (e: { stopPropagation(): void }) => void;
+type Listener = (e: { stopPropagation(): void; currentTarget: unknown }) => void;
 
 class FakeText {
   parent: FakeElement | null = null;
@@ -61,7 +61,7 @@ class FakeElement {
   click(): void {
     let stopped = false;
     for (let at: FakeElement | null = this; at !== null && !stopped; at = at.parent) {
-      for (const fn of at.listeners) fn({ stopPropagation: () => void (stopped = true) });
+      for (const fn of at.listeners) fn({ stopPropagation: () => void (stopped = true), currentTarget: at });
     }
   }
 
@@ -333,6 +333,7 @@ describe("the tab bar", () => {
       ["members", "Members", "tab active", "true"],
       ["cost", "Cost", "tab ", "false"],
       ["jobs", "Jobs", "tab ", "false"],
+      ["branches", "Branches", "tab ", "false"],
     ]);
     const [members, cost, jobs] = bar.children;
     show(bar, tabBar("members", 2, (tab) => opened.push(tab)));
@@ -341,6 +342,60 @@ describe("the tab bar", () => {
     bar.children[2]!.click();
     expect(opened).toEqual(["cost", "jobs"]);
     show(bar, tabBar("cost", 2, (tab) => opened.push(tab)));
-    expect(bar.children.map((t) => t.className)).toEqual(["tab ", "tab active", "tab "]);
+    expect(bar.children.map((t) => t.className)).toEqual(["tab ", "tab active", "tab ", "tab "]);
+  });
+});
+
+describe("the Branches tab's elements", () => {
+  const branch = (over: Partial<BranchView> = {}): BranchView => ({ handle: "w1", retired: false, repo: "/home/u/shop", branch: "daemon/b1-w1", target: "main", path: "/home/u/.daemon/worktrees/b1/w1", ahead: 0, uncommitted: 0, bytes: 12_000_000, merge: null, ...over });
+  const actions = (): { on: BranchActions; done: string[] } => {
+    const done: string[] = [];
+    return { done, on: { refresh: () => done.push("refresh"), copy: (command) => done.push(`copy ${command}`) } };
+  };
+
+  it("says that it is reading, that it was not read, and that no branch is left, each with Refresh", () => {
+    const { on, done } = actions();
+    const box = new FakeElement("div");
+    show(box, branchesPanel(null, true, on));
+    expect([box.children.length, marked(box, "branches-total").textContent, marked(box, "branches-refresh").attrs.has("disabled")]).toEqual([1, "Reading the members' branches…Reading…", true]);
+    show(box, branchesPanel(null, false, on));
+    expect(marked(box, "branches-total").textContent).toBe("The branches were not read.Refresh");
+    show(box, branchesPanel({ data: [] }, false, on));
+    expect(marked(box, "branches-total").textContent).toBe("No member's worktree or branch is left.Refresh");
+    marked(box, "branches-refresh").click();
+    expect(done).toEqual(["refresh"]);
+  });
+
+  it("shows a card a branch, the ones with work first, and copies the merge command its button shows", () => {
+    const { on, done } = actions();
+    const box = new FakeElement("div");
+    const merge = "git -C /home/u/shop merge daemon/b1-w2";
+    show(box, branchesPanel({ data: [branch(), branch({ handle: "w2", branch: "daemon/b1-w2", ahead: 3, uncommitted: 1, merge }), branch({ handle: "w3", retired: true, path: null, bytes: null })] }, false, on));
+    expect(box.children.map((c) => c.dataset["branch"])).toEqual([undefined, "w2", "w1", "w3"]);
+    expect(marked(box, "branches-total").textContent).toBe("3 branches · 1 with work to merge or commit · 24 MB on diskRefresh");
+    expect(texts(box.children[1]!)).toEqual(["@w212 MB", "daemon/b1-w2 in shop", "3 commits not in main · 1 file not committed", "/home/u/.daemon/worktrees/b1/w1", `${merge}Copy`]);
+    expect(texts(box.children[2]!)).toEqual(["@w112 MB", "daemon/b1-w1 in shop", "nothing to merge into main", "/home/u/.daemon/worktrees/b1/w1"]);
+    expect(texts(box.children[3]!)).toEqual(["@w3retiredworktree gone", "daemon/b1-w1 in shop", "nothing to merge into main", "Merged and clean: the daemon removes it when its member's retire is done, or at its next start."]);
+    marked(box, "branch-copy").click();
+    expect(done).toEqual([`copy ${merge}`]);
+  });
+
+  it("keeps a card that reads the same through a refresh, and Copy always copies the command that is shown now", () => {
+    const { on, done } = actions();
+    const box = new FakeElement("div");
+    const first = "git -C /home/u/shop merge daemon/b1-w1";
+    const second = "git -C /home/u/shop-2 merge daemon/b1-w1";
+    show(box, branchesPanel({ data: [branch({ ahead: 1, merge: first })] }, false, on));
+    const card = box.children[1]!;
+    const button = marked(box, "branch-copy");
+    show(box, branchesPanel({ data: [branch({ ahead: 1, merge: first })] }, false, on));
+    expect([box.children[1] === card, marked(box, "branch-copy") === button]).toEqual([true, true]);
+    button.click();
+    // Another command for the same branch, with every other word of the card as before: a button
+    // that had kept the first command in its listener, and stayed, would copy the first again.
+    show(box, branchesPanel({ data: [branch({ ahead: 1, merge: second })] }, false, on));
+    expect(box.children[1] === card).toBe(true);
+    marked(box, "branch-copy").click();
+    expect(done).toEqual([`copy ${first}`, `copy ${second}`]);
   });
 });

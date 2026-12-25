@@ -2,7 +2,7 @@
  * Pure helpers for what the app shows: no DOM, no Tauri, so they are tested on their own.
  */
 import type { AttentionItem } from "./api.ts";
-import type { BoardInfo, BoardLedger, JobLog, JobView, LedgerRun } from "./api.ts";
+import type { BoardInfo, BoardLedger, BranchView, JobLog, JobView, LedgerRun } from "./api.ts";
 
 export type TraceLineKind = "run" | "context" | "model" | "call" | "result" | "error" | "note";
 
@@ -328,15 +328,15 @@ export function nowNote(prev: NowNote | null, events: readonly Raw[]): NowNote |
 
 // ------------------------------------------------------------ the right column's tabs: cost and jobs
 
-export type Tab = "members" | "cost" | "jobs";
+export type Tab = "members" | "cost" | "jobs" | "branches";
 
 /** The tabs, in the order they are shown. */
-export const TABS: readonly Tab[] = ["members", "cost", "jobs"];
+export const TABS: readonly Tab[] = ["members", "cost", "jobs", "branches"];
 
 /** A tab's label. The Jobs tab carries the number of running jobs when there are any. */
 export function tabLabel(tab: Tab, runningJobs: number): string {
   if (tab === "jobs") return runningJobs > 0 ? `Jobs ${runningJobs}` : "Jobs";
-  return tab === "cost" ? "Cost" : "Members";
+  return tab === "cost" ? "Cost" : tab === "branches" ? "Branches" : "Members";
 }
 
 /** A time span in short words, rounded down: 0.4s, 12s, 4m 5s, 1h 12m, 2d 3h. */
@@ -666,4 +666,85 @@ export function slashSearches(target: { tagName?: string; isContentEditable?: bo
   if (dialogOpen) return false;
   const tag = (target?.tagName ?? "").toUpperCase();
   return !(tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable === true);
+}
+
+// ------------------------------------------------------------ the Branches tab
+
+/** A worktree's size, in the words of `daemon board branches`. */
+export function sizeText(bytes: number): string {
+  return bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.ceil(bytes / 1e6)} MB`;
+}
+
+/** One member's worktree or branch, as the Branches tab words it. */
+export interface BranchRow {
+  handle: string;
+  retired: boolean;
+  branch: string;
+  /** The repository's folder name, and its whole path for the hover text. */
+  repo: string;
+  repoPath: string;
+  /** "3 commits not in main", or "nothing to merge into main". */
+  commits: string;
+  /** "2 files not committed". Null: none. */
+  uncommitted: string | null;
+  /** The worktree's size, or "worktree gone". Null: it is there and was not measured. */
+  disk: string | null;
+  /** warn: it holds work that is nowhere else, commits to merge or files to commit. */
+  tone: Tone;
+  path: string | null;
+  merge: string | null;
+  /** What happens to a retired member's branch that is merged and clean. Null for any other. */
+  note: string | null;
+}
+
+/** True when a branch holds work that is nowhere else: commits to merge, or files to commit. */
+function holdsWork(b: BranchView): boolean {
+  return b.ahead > 0 || b.uncommitted > 0;
+}
+
+function branchRow(b: BranchView): BranchRow {
+  return {
+    handle: b.handle,
+    retired: b.retired,
+    branch: b.branch,
+    repo: baseName(b.repo),
+    repoPath: b.repo,
+    commits: b.ahead > 0 ? `${some(b.ahead, "commit")} not in ${b.target}` : `nothing to merge into ${b.target}`,
+    uncommitted: b.uncommitted > 0 ? `${some(b.uncommitted, "file")} not committed` : null,
+    disk: b.path === null ? "worktree gone" : b.bytes === null ? null : sizeText(b.bytes),
+    tone: holdsWork(b) ? "warn" : "plain",
+    path: b.path,
+    merge: b.merge,
+    note: awaitsRemoval(b) ? "Merged and clean: the daemon removes it when its member's retire is done, or at its next start." : null,
+  };
+}
+
+/**
+ * True for a retired member's branch that holds no work: the daemon removes it at the end of that
+ * member's retire, after its runs and jobs have stopped, and at every daemon start. A retire of
+ * another member leaves it.
+ */
+export function awaitsRemoval(b: BranchView): boolean {
+  return b.retired && !holdsWork(b);
+}
+
+/** After a retire the branches are read again this often, this many times at most, while one awaits its removal. */
+export const BRANCH_SETTLE_MS = 3000;
+export const BRANCH_SETTLE_READS = 5;
+
+/** The Branches tab's rows: the branches that hold work first, each group in the daemon's order. */
+export function branchRows(branches: readonly BranchView[]): BranchRow[] {
+  return [...branches.filter(holdsWork), ...branches.filter((b) => !holdsWork(b))].map(branchRow);
+}
+
+/** The line above the rows: "3 branches · 2 with work to merge or commit · 340 MB on disk". */
+export function branchesTotal(branches: readonly BranchView[]): string {
+  const work = branches.filter(holdsWork).length;
+  const measured = branches.filter((b) => b.path !== null && b.bytes !== null);
+  const bytes = measured.reduce((sum, b) => sum + (b.bytes ?? 0), 0);
+  return [
+    `${count(branches.length)} ${branches.length === 1 ? "branch" : "branches"}`,
+    work > 0 ? `${count(work)} with work to merge or commit` : "nothing to merge or commit",
+    ...(measured.length > 0 ? [`${sizeText(bytes)} on disk`] : []),
+  ].join(" · ");
 }

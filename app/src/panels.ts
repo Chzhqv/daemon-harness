@@ -1,10 +1,10 @@
 /**
- * The right column's tab bar and its Cost and Jobs tabs. Each function takes what the daemon
+ * The right column's tab bar and its Cost, Jobs and Branches tabs. Each function takes what the daemon
  * returned, and callbacks, and returns elements. Every word and number comes from `view.ts`.
  */
-import type { BoardInfo, BoardLedger, JobLog, JobView } from "./api.ts";
+import type { BoardInfo, BoardLedger, BranchView, JobLog, JobView } from "./api.ts";
 import { h, type Child } from "./dom.ts";
-import { budgetLine, costRows, costTotal, earlier, jobRows, logView, runRows, tabLabel, TABS, type CostRow, type JobRow, type RunRow, type Tab, type Tone } from "./view.ts";
+import { branchesTotal, branchRows, budgetLine, costRows, costTotal, earlier, jobRows, logView, runRows, tabLabel, TABS, type BranchRow, type CostRow, type JobRow, type RunRow, type Tab, type Tone } from "./view.ts";
 
 /** What `board.cost` returned, and when. */
 export interface LedgerRead {
@@ -38,7 +38,7 @@ export interface JobActions {
   refreshLog: (job: number) => void;
 }
 
-/** The three tabs. `open` is the one shown. */
+/** The tabs. `open` is the one shown. */
 export function tabBar(open: Tab, runningJobs: number, onOpen: (tab: Tab) => void): HTMLElement[] {
   return TABS.map((tab) => h("button", { class: `tab ${tab === open ? "active" : ""}`, role: "tab", "aria-selected": String(tab === open), dataset: { tab }, onclick: () => onOpen(tab) }, tabLabel(tab, runningJobs)));
 }
@@ -150,6 +150,53 @@ function logBlock(j: JobRow, log: OpenLog, on: JobActions): HTMLElement {
     { class: "job-log", dataset: { e2e: "job-log", log: String(j.id) }, ...(v !== null ? { title: v.hover } : {}) },
     note !== null || refresh !== null ? h("div", { class: "job-log-head muted small" }, h("span", {}, note ?? ""), refresh) : null,
     v !== null && v.text !== "" ? h("pre", { class: "job-log-text", dataset: { keep: `log-${j.id}` } }, v.text) : null,
+  );
+}
+
+// ------------------------------------------------------------ branches
+
+/** What `board.branches` returned. */
+export interface BranchesRead {
+  data: readonly BranchView[];
+}
+
+export interface BranchActions {
+  refresh: () => void;
+  /** Puts a merge command on the clipboard. */
+  copy: (command: string) => void;
+}
+
+/**
+ * The Branches tab: the members' worktrees and branches that are still there, those with work to
+ * merge or commit first. `read` is null before the first answer. `reading`: a read is on its way.
+ */
+export function branchesPanel(read: BranchesRead | null, reading: boolean, on: BranchActions): HTMLElement[] {
+  const refresh = h("button", { class: "small", disabled: reading, dataset: { e2e: "branches-refresh" }, onclick: on.refresh }, reading ? "Reading…" : "Refresh");
+  const head = (say: string): HTMLElement => h("div", { class: "member branches-total", dataset: { e2e: "branches-total" } }, h("div", { class: "cost-head" }, h("span", { class: "muted small" }, say), refresh));
+  if (read === null) return [head(reading ? "Reading the members' branches…" : "The branches were not read.")];
+  if (read.data.length === 0) return [head("No member's worktree or branch is left.")];
+  return [head(branchesTotal(read.data)), ...branchRows(read.data).map((b) => branchCard(b, on))];
+}
+
+function branchCard(b: BranchRow, on: BranchActions): HTMLElement {
+  return h(
+    "div",
+    { class: "member branch", dataset: { branch: b.handle } },
+    h("div", { class: "member-head" }, h("span", { class: "author" }, `@${b.handle}`), b.retired ? h("span", { class: "badge" }, "retired") : null, b.disk !== null ? h("span", { class: "muted small branch-disk" }, b.disk) : null),
+    h("div", { class: "job-cmd", title: `${b.branch} in ${b.repoPath}` }, b.branch, h("span", { class: "muted" }, ` in ${b.repo}`)),
+    h("div", { class: `small tone-${b.tone}` }, b.uncommitted !== null ? `${b.commits} · ${b.uncommitted}` : b.commits),
+    // Cut at its start when it is too long (the style sheet): the end of a path says which worktree it is.
+    b.path !== null ? h("div", { class: "muted branch-path", title: b.path }, h("bdi", {}, b.path)) : null,
+    // The command is in the button's HTML: a button that a refresh keeps then copies what it shows.
+    b.merge !== null
+      ? h(
+          "div",
+          { class: "branch-merge" },
+          h("code", { title: b.merge }, b.merge),
+          h("button", { class: "small", title: "Copies the command. Run it in a shell to merge the branch.", dataset: { e2e: "branch-copy", copy: b.merge }, onclick: (e: Event) => on.copy((e.currentTarget as HTMLElement).dataset["copy"] ?? "") }, "Copy"),
+        )
+      : null,
+    b.note !== null ? h("div", { class: "muted small" }, b.note) : null,
   );
 }
 

@@ -5,11 +5,11 @@
  */
 import "./style.css";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Daemon, loadConnection, RpcError, type AttentionItem, type BoardGet, type BoardInfo, type BoardLedger, type Connection, type JobLog, type JobView, type LaterInfo, type LinkState, type LiveNote, type MemberInfo, type PostView, type SearchResult } from "./api.ts";
+import { Daemon, loadConnection, RpcError, type AttentionItem, type BoardGet, type BoardInfo, type BoardLedger, type BranchView, type Connection, type JobLog, type JobView, type LaterInfo, type LinkState, type LiveNote, type MemberInfo, type PostView, type SearchResult } from "./api.ts";
 import { $, h } from "./dom.ts";
 import { pickFolder } from "./folders.ts";
-import { costPanel, jobsPanel, put, tabBar, type JobsRead, type LedgerRead, type OpenLog } from "./panels.ts";
-import { alreadyEnded, attentionByBoard, attentionLine, attentionNote, baseName, clock, count, ledgerDue, logAfterRead, LOG_LINES, nowNote, postsWaiting, replyWake, runningJobs, runOpen, type NowNote, seenThrough, selectClick, type Tab, tokensOf, costOf, defaultWake, modelLabel, money, traceLines, windowTitle } from "./view.ts";
+import { branchesPanel, costPanel, jobsPanel, put, tabBar, type BranchesRead, type JobsRead, type LedgerRead, type OpenLog } from "./panels.ts";
+import { alreadyEnded, attentionByBoard, awaitsRemoval, BRANCH_SETTLE_MS, BRANCH_SETTLE_READS, attentionLine, attentionNote, baseName, clock, count, ledgerDue, logAfterRead, LOG_LINES, nowNote, postsWaiting, replyWake, runningJobs, runOpen, type NowNote, seenThrough, selectClick, type Tab, tokensOf, costOf, defaultWake, modelLabel, money, traceLines, windowTitle } from "./view.ts";
 import { ctrlKSearches, FOUND_MARK_MS, foundNote, foundWhere, highlight, moveChoice, SEARCH_SHOWN, SEARCH_WAIT_MS, searchText, slashSearches } from "./view.ts";
 import { dossierOf, feedStart, pinAction, pinChanges, pinnedLabel, postMarks, threadPosts, whereIs } from "./pins.ts";
 import { checkLater, laterRow, laterSetText, stripLabel, wakesText } from "./later.ts";
@@ -617,6 +617,10 @@ function onBoardNote(note: LiveNote): void {
   } else if (!String(e.type).startsWith("job_")) {
     void refresh();
     if (String(e.type).startsWith("later_")) void loadLaters();
+    // A member that comes or goes changes which worktrees there are. A retired member's clean
+    // worktree goes a while after the event, so the read is then made again (`readBranches`).
+    if (e.type === "member_retired" && tabs.open === "branches") tabs.branchesSettle = BRANCH_SETTLE_READS;
+    if (e.type === "member_added" || e.type === "member_retired") void readBranches(false);
   } else if (tabs.open === "jobs") {
     // A job's start and end change only what the Jobs tab shows, and a member's commands come many
     // a minute: the board is not read again, and the jobs only while that tab is open.
@@ -1181,18 +1185,27 @@ interface Tabs {
   /** The job whose Stop button asks "Sure?", and the jobs a `job.stop` is on its way for. */
   sure: number | null;
   stopping: Set<number>;
+  branches: BranchesRead | null;
+  /** A read of the branches is on its way, and one more is owed after it: something changed meanwhile. */
+  branchesReading: boolean;
+  branchesOwed: boolean;
+  /** How many more reads follow a retire, while a retired member's clean branch is still listed. */
+  branchesSettle: number;
 }
 
-const noTabs = (): Tabs => ({ open: "members", running: 0, ledger: null, reading: false, worked: false, jobs: null, jobsRead: 0, log: null, sure: null, stopping: new Set() });
+const noTabs = (): Tabs => ({ open: "members", running: 0, ledger: null, reading: false, worked: false, jobs: null, jobsRead: 0, log: null, sure: null, stopping: new Set(), branches: null, branchesReading: false, branchesOwed: false, branchesSettle: 0 });
 let tabs = noTabs();
 let costTimer: number | undefined;
+let branchTimer: number | undefined;
 let sureTimer: number | undefined;
 const costActions = { refresh: (): void => void readCost(true) };
 const jobActions = { log: toggleLog, stop: stopJob, refreshLog: (job: number): void => void readLog(job) };
+const branchActions = { refresh: (): void => void readBranches(true), copy: (command: string): void => void copyCommand(command) };
 
 /** A newly opened board starts on Members, with nothing of the board before it. */
 function closeTabs(): void {
   clearInterval(costTimer);
+  clearTimeout(branchTimer);
   clearTimeout(sureTimer);
   tabs = noTabs();
 }
@@ -1211,6 +1224,7 @@ function openTab(tab: Tab): void {
     }, 10_000);
   }
   if (tab === "jobs") void readJobs();
+  if (tab === "branches") void readBranches(true);
   renderTabs();
 }
 
@@ -1224,7 +1238,63 @@ function renderTabs(): void {
   // Another tab than the one shown: its content starts at the top.
   if (right.dataset["shows"] !== tabs.open) box.replaceChildren();
   right.dataset["shows"] = tabs.open;
-  put(box, tabs.open === "cost" ? costPanel(tabs.ledger, d.board, tabs.reading, costActions) : tabs.open === "jobs" ? jobsPanel(tabs.jobs, tabs.log, tabs, jobActions) : []);
+  put(
+    box,
+    tabs.open === "cost"
+      ? costPanel(tabs.ledger, d.board, tabs.reading, costActions)
+      : tabs.open === "jobs"
+        ? jobsPanel(tabs.jobs, tabs.log, tabs, jobActions)
+        : tabs.open === "branches"
+          ? branchesPanel(tabs.branches, tabs.branchesReading, branchActions)
+          : [],
+  );
+}
+
+/**
+ * Reads the members' worktrees and branches for the Branches tab, one read at a time: the daemon
+ * runs git and `du` for each. It is read when the tab opens, on Refresh, and when a member is
+ * added or retired while the tab is open; it does not follow a member's commits. `asked`: the
+ * human asked for it, so a failure is said.
+ *
+ * A retire's event comes before the daemon has stopped the member's runs and jobs and removed its
+ * clean worktree, and no event follows the removal. So after a retire the read is made again every
+ * few seconds, a few times at most, while a retired member's clean branch is still listed.
+ */
+async function readBranches(asked: boolean): Promise<void> {
+  const mine = tabs;
+  const id = state.boardId;
+  if (id === null || mine.open !== "branches") return;
+  if (mine.branchesReading) {
+    mine.branchesOwed = true;
+    return;
+  }
+  mine.branchesReading = true;
+  mine.branchesOwed = false;
+  renderTabs();
+  const call = (): Promise<{ branches: BranchView[] }> => daemon.call("board.branches", { board: id });
+  const r = asked ? await guard("Reading the branches", call) : await call().catch(() => undefined);
+  mine.branchesReading = false;
+  if (mine !== tabs) return; // another tab or board was opened meanwhile
+  if (r !== undefined) mine.branches = { data: r.branches };
+  renderTabs();
+  clearTimeout(branchTimer);
+  if (mine.branchesOwed) return void readBranches(false);
+  if (mine.branchesSettle > 0 && (r === undefined || r.branches.some(awaitsRemoval))) {
+    mine.branchesSettle--;
+    branchTimer = window.setTimeout(() => void readBranches(false), BRANCH_SETTLE_MS);
+  } else {
+    mine.branchesSettle = 0;
+  }
+}
+
+/** Puts a branch's merge command on the clipboard, for the human to run in a shell. */
+async function copyCommand(command: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(command);
+    toast("Copied. Run it in a shell to merge the branch.", "info");
+  } catch {
+    toast("The command could not be copied. Click it to select it, then copy it.");
+  }
 }
 
 /**
@@ -1266,7 +1336,7 @@ async function readJobs(): Promise<void> {
     mine.jobs = { data: r.jobs, read_ms: Date.now() };
     // Refresh goes away with the run, so the log of a job that has ended since is read once more.
     const log = mine.log;
-    if (log !== null && log.running && r.jobs.find((j) => j.id === log.job)?.state !== "running") void readLog(log.job);
+    if (log !== null && log.running && r.jobs.find((j) => j.id === log.job)?.state !== "running") void readLog(log.job, false);
   }
   renderTabs();
 }
@@ -1278,7 +1348,12 @@ function toggleLog(job: number): void {
   renderTabs();
 }
 
-async function readLog(job: number): Promise<void> {
+/**
+ * Reads the end of a job's log into the block under the job. `asked`: the human asked for it (a
+ * click on the job, Refresh), so the block shows its newest lines. The read the app makes by itself
+ * when the job ends leaves a block that was scrolled up where it is.
+ */
+async function readLog(job: number, asked = true): Promise<void> {
   const mine = tabs;
   const id = state.boardId;
   if (id === null) return;
@@ -1291,9 +1366,11 @@ async function readLog(job: number): Promise<void> {
   // A read that failed leaves what was shown; with nothing to show, the block closes. So does a
   // read at the job's end that finds the log removed: the text read while it ran stays.
   mine.log = r !== undefined ? { ...open, data: logAfterRead(open.data, r) } : open.data !== null ? open : null;
+  const shown = document.querySelector<HTMLElement>("#panel [data-keep]");
+  const follow = asked || shown === null || nearBottom(shown);
   renderTabs();
   const text = document.querySelector<HTMLElement>("#panel [data-keep]");
-  if (text !== null) toBottom(text);
+  if (text !== null && follow) toBottom(text);
 }
 
 /** Two clicks to stop, like Retire, so a slip does not stop a command. */

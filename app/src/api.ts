@@ -195,6 +195,27 @@ export interface LaterInfo {
   every_ms: number | null;
 }
 
+/** A member's worktree or branch that is still there, from `board.branches`. */
+export interface BranchView {
+  handle: string;
+  retired: boolean;
+  /** The repository's main folder. */
+  repo: string;
+  branch: string;
+  /** What `branch` would be merged into: the branch the main worktree has checked out. */
+  target: string;
+  /** The worktree's folder; null when it is gone and only the branch is left. */
+  path: string | null;
+  /** Commits on `branch` that `target` does not have. */
+  ahead: number;
+  /** Files changed or new in the worktree and not committed. */
+  uncommitted: number;
+  /** What the worktree takes on disk; null when it is gone or was not measured. */
+  bytes: number | null;
+  /** The shell command that merges the branch; null when there is nothing to merge. */
+  merge: string | null;
+}
+
 /** A `board.event` or `trace.event` notification. */
 export interface LiveNote {
   subscription: number;
