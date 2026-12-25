@@ -553,9 +553,22 @@ function branchRow(b: BranchView): BranchRow {
     tone: holdsWork(b) ? "warn" : "plain",
     path: b.path,
     merge: b.merge,
-    note: b.retired && !holdsWork(b) ? "Merged and clean: the next retire or daemon start removes it." : null,
+    note: awaitsRemoval(b) ? "Merged and clean: the daemon removes it when its member's retire is done, or at its next start." : null,
   };
 }
+
+/**
+ * True for a retired member's branch that holds no work: the daemon removes it at the end of that
+ * member's retire, after its runs and jobs have stopped, and at every daemon start. A retire of
+ * another member leaves it.
+ */
+export function awaitsRemoval(b: BranchView): boolean {
+  return b.retired && !holdsWork(b);
+}
+
+/** After a retire the branches are read again this often, this many times at most, while one awaits its removal. */
+export const BRANCH_SETTLE_MS = 3000;
+export const BRANCH_SETTLE_READS = 5;
 
 /** The Branches tab's rows: the branches that hold work first, each group in the daemon's order. */
 export function branchRows(branches: readonly BranchView[]): BranchRow[] {

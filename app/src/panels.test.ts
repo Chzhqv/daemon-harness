@@ -375,23 +375,27 @@ describe("the Branches tab's elements", () => {
     expect(marked(box, "branches-total").textContent).toBe("3 branches · 1 with work to merge or commit · 24 MB on diskRefresh");
     expect(texts(box.children[1]!)).toEqual(["@w212 MB", "daemon/b1-w2 in shop", "3 commits not in main · 1 file not committed", "/home/u/.daemon/worktrees/b1/w1", `${merge}Copy`]);
     expect(texts(box.children[2]!)).toEqual(["@w112 MB", "daemon/b1-w1 in shop", "nothing to merge into main", "/home/u/.daemon/worktrees/b1/w1"]);
-    expect(texts(box.children[3]!)).toEqual(["@w3retiredworktree gone", "daemon/b1-w1 in shop", "nothing to merge into main", "Merged and clean: the next retire or daemon start removes it."]);
+    expect(texts(box.children[3]!)).toEqual(["@w3retiredworktree gone", "daemon/b1-w1 in shop", "nothing to merge into main", "Merged and clean: the daemon removes it when its member's retire is done, or at its next start."]);
     marked(box, "branch-copy").click();
     expect(done).toEqual([`copy ${merge}`]);
   });
 
-  it("keeps a card that reads the same through a refresh, and a kept Copy button copies the command it shows", () => {
-    const { done } = actions();
+  it("keeps a card that reads the same through a refresh, and Copy always copies the command that is shown now", () => {
+    const { on, done } = actions();
     const box = new FakeElement("div");
     const first = "git -C /home/u/shop merge daemon/b1-w1";
-    // Each render has callbacks of its own, as the app's are the same ones every time: the button
-    // that stays is the first render's, and it must copy what the second render shows.
-    show(box, branchesPanel({ data: [branch({ ahead: 1, merge: first })] }, false, { refresh: () => {}, copy: (c) => done.push(`first ${c}`) }));
+    const second = "git -C /home/u/shop-2 merge daemon/b1-w1";
+    show(box, branchesPanel({ data: [branch({ ahead: 1, merge: first })] }, false, on));
     const card = box.children[1]!;
     const button = marked(box, "branch-copy");
-    show(box, branchesPanel({ data: [branch({ ahead: 1, merge: first })] }, false, { refresh: () => {}, copy: (c) => done.push(`second ${c}`) }));
+    show(box, branchesPanel({ data: [branch({ ahead: 1, merge: first })] }, false, on));
     expect([box.children[1] === card, marked(box, "branch-copy") === button]).toEqual([true, true]);
     button.click();
-    expect(done).toEqual([`first ${first}`]);
+    // Another command for the same branch, with every other word of the card as before: a button
+    // that had kept the first command in its listener, and stayed, would copy the first again.
+    show(box, branchesPanel({ data: [branch({ ahead: 1, merge: second })] }, false, on));
+    expect(box.children[1] === card).toBe(true);
+    marked(box, "branch-copy").click();
+    expect(done).toEqual([`copy ${first}`, `copy ${second}`]);
   });
 });

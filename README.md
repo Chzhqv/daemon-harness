@@ -444,7 +444,8 @@ counts the running ones (`Jobs 2`). Click a job to read the end of its log (`dae
 stop a running one with **Stop**, then **Sure?** (`daemon job stop`). **Branches** shows what
 `daemon board branches` does: each member's worktree and branch that is still there, the ones with
 commits to merge or files to commit first, its size, and the merge command with a **Copy** button.
-It is read when the tab opens, by **Refresh**, and when a member is added or retired.
+It is read when the tab opens, by **Refresh**, and when a member is added or retired (after a
+retire a few times more, until the daemon has removed a clean worktree).
 
 ## Local install
 

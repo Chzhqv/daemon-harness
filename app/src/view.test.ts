@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { BoardLedger, BranchView, JobView, LedgerRun, LedgerTotals } from "./api.ts";
 import {
   alreadyEnded,
+  awaitsRemoval,
   baseName,
   branchesTotal,
   branchRows,
@@ -397,7 +398,8 @@ describe("the Branches tab", () => {
   });
 
   it("says what becomes of a retired member's branch only when it is merged and clean", () => {
-    const note = "Merged and clean: the next retire or daemon start removes it.";
+    const note = "Merged and clean: the daemon removes it when its member's retire is done, or at its next start.";
+    expect([branch({ retired: true }), branch({ retired: true, ahead: 1 }), branch({ retired: true, uncommitted: 1 }), branch(), branch({ retired: true, path: null, bytes: null })].map(awaitsRemoval)).toEqual([true, false, false, false, true]);
     // The two that hold work come first.
     const rows = branchRows([branch({ handle: "a", retired: true }), branch({ handle: "b", retired: true, ahead: 2 }), branch({ handle: "c", retired: true, uncommitted: 1 }), branch({ handle: "d" })]);
     expect(rows.map((r) => [r.handle, r.note])).toEqual([["b", null], ["c", null], ["a", note], ["d", null]]);
