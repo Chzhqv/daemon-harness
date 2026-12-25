@@ -429,6 +429,8 @@ daemon backup verify <file>             # checks one backup and says what it hol
   backups it removed. `--json` prints the same as one JSON object.
 - **A backup holds every post and every trace in plain text**, with anything secret a member
   printed: a key in a command's output, a file it read. Keep a backup as you keep the database.
+  The default folder is kept from members as the database is (the same deny rules and file-tool
+  check, which are hints and no sandbox); a folder you name with `--out` is yours to guard.
 - **A backup does not hold** the job logs (`jobs/`), the logs of milestone-1 threads (`threads/`),
   the config (`~/.daemon/config.toml`) or the memory files (`~/.daemon/memory/`,
   `<project>/.agents/memory/`). Copy those yourself if you need them.

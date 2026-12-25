@@ -132,7 +132,8 @@ export const CLAUDE_MODEL_ALIASES: readonly string[] = ["haiku", "sonnet", "opus
  */
 export function claudeDeniedTools(paths: Pick<StatePaths, "home" | "stateDir">): string[] {
   const config = `${paths.home}/.daemon`;
-  const files = [`/${config}/**`, `/${paths.stateDir}/token`, `/${paths.stateDir}/daemon.db*`];
+  // `backups/`: where `daemon backup` writes without `--out`. Each file there is a whole copy of the database.
+  const files = [`/${config}/**`, `/${paths.stateDir}/token`, `/${paths.stateDir}/daemon.db*`, `/${paths.stateDir}/backups/**`];
   // A command is matched as text, so the folder is named as this daemon's own resolved path, and as
   // the two ways a shell writes the same home. A `.daemon` folder anywhere else is not caught.
   const folders = [config, "~/.daemon", "$HOME/.daemon"];
@@ -140,7 +141,7 @@ export function claudeDeniedTools(paths: Pick<StatePaths, "home" | "stateDir">):
     ...files.flatMap((f) => [`Read(${f})`, `Edit(${f})`]),
     // The folder itself (at the end of the command, or before a space) and anything inside it.
     ...folders.flatMap((d) => [`Bash(*${d}/*)`, `Bash(*${d} *)`, `Bash(*${d})`]),
-    ...["token", "daemon.db"].map((f) => `Bash(*${paths.stateDir}/${f}*)`),
+    ...["token", "daemon.db", "backups"].map((f) => `Bash(*${paths.stateDir}/${f}*)`),
   ];
 }
 

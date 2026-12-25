@@ -8,7 +8,7 @@
  * whose writes do not wait for a lock, goes on writing; the copy holds what was committed when it
  * began. It is written under a temporary name, checked, and only then given its final name.
  */
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { StatePaths } from "../paths.js";
@@ -105,13 +105,27 @@ function inspect(file: string): Held {
   }
 }
 
-/** The first name of this second that no file has. */
-function freeName(dir: string, now: Date): string {
+/**
+ * Gives the checked copy the first name of this second that no file has, and returns it. The name
+ * is taken with a hard link, which fails where a file is already there, so two backups that end
+ * in the same second never share a name and neither replaces the other. A filesystem without hard
+ * links gets a rename to a name that was free when it was looked at.
+ */
+function place(tmp: string, dir: string, now: Date): string {
   const two = (n: number): string => String(n).padStart(2, "0");
   const stamp = `${String(now.getFullYear()).padStart(4, "0")}${two(now.getMonth() + 1)}${two(now.getDate())}-${two(now.getHours())}${two(now.getMinutes())}${two(now.getSeconds())}`;
   for (let n = 1; ; n++) {
     const file = join(dir, `daemon-${stamp}${n === 1 ? "" : `-${n}`}.db`);
-    if (!existsSync(file)) return file;
+    try {
+      linkSync(tmp, file);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EEXIST") continue;
+      if (existsSync(file)) continue;
+      renameSync(tmp, file);
+      return file;
+    }
+    rmSync(tmp, { force: true });
+    return file;
   }
 }
 
@@ -125,7 +139,14 @@ function backupsIn(dir: string): Backup[] {
     const [, day = "", clock = "", n = "1"] = m;
     const file = join(dir, entry.name);
     const time = `${day.slice(0, 4)}-${day.slice(4, 6)}-${day.slice(6)} ${clock.slice(0, 2)}:${clock.slice(2, 4)}:${clock.slice(4)}`;
-    found.push({ key: day + clock, n: Number(n), backup: { file, bytes: statSync(file).size, time } });
+    let bytes: number;
+    try {
+      bytes = statSync(file).size;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") continue; // another backup's run removed it just now
+      throw err;
+    }
+    found.push({ key: day + clock, n: Number(n), backup: { file, bytes, time } });
   }
   return found.sort((a, b) => (a.key === b.key ? b.n - a.n : a.key < b.key ? 1 : -1)).map((f) => f.backup);
 }
@@ -141,6 +162,9 @@ export function backup(paths: StatePaths, opts: { dir?: string; keep: number; js
     if (!existsSync(paths.db)) throw new Error(`no database at ${paths.db}: nothing to back up`);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     removeStale(dir);
+    // The backups that are here before this one is written. Only these can be removed below, so a
+    // backup that another run writes meanwhile is never taken for an old one.
+    const before = backupsIn(dir);
     let held: Held;
     let file: string;
     try {
@@ -154,8 +178,7 @@ export function backup(paths: StatePaths, opts: { dir?: string; keep: number; js
       } catch (err) {
         throw new Error(`the copy of ${paths.db} failed its check and was deleted: ${describeError(err)}`);
       }
-      file = freeName(dir, new Date());
-      renameSync(tmp, file);
+      file = place(tmp, dir, new Date());
     } catch (err) {
       for (const left of [tmp, `${tmp}-journal`]) rmSync(left, { force: true });
       throw err;
@@ -166,11 +189,11 @@ export function backup(paths: StatePaths, opts: { dir?: string; keep: number; js
       // a filesystem that cannot sync a folder still has the file
     }
     // Only now, with the new backup checked and in place, do older ones go.
-    const removed = backupsIn(dir)
+    const removed = before
       .filter((b) => b.file !== file)
       .slice(opts.keep - 1)
       .map((b) => b.file);
-    for (const old of removed) rmSync(old);
+    for (const old of removed) rmSync(old, { force: true }); // gone already, when another run removed it first
     const bytes = statSync(file).size;
     if (opts.json) output.out(JSON.stringify({ file, bytes, ...held, removed }));
     else {

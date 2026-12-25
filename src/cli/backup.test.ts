@@ -219,6 +219,44 @@ it("gives a second and a third backup of one second the names -2 and -3, and lea
   expect(readdirSync(dir).sort()).toEqual(["daemon-20261225-101500-2.db", "daemon-20261225-101500-3.db", "daemon-20261225-101500.db"]);
 });
 
+it("backups that run at once into one folder each get a name of their own, none fails, and a good backup is left", { timeout: 120_000 }, async () => {
+  seed().close();
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "daemon-20260101-000000.db"), "old");
+  const run = (keep: number): Promise<{ code: number | null; out: string; err: string }> =>
+    new Promise((resolve) => {
+      const child = spawn(process.execPath, [CLI, "backup", "--json", "--keep", String(keep)], { env: { ...process.env, HOME: home }, stdio: ["ignore", "pipe", "pipe"] });
+      children.push(child);
+      let out = "";
+      let err = "";
+      child.stdout.on("data", (d: Buffer) => (out += d.toString()));
+      child.stderr.on("data", (d: Buffer) => (err += d.toString()));
+      child.once("close", (code) => resolve({ code, out, err }));
+    });
+  const wrote = (runs: { out: string }[]): string[] => runs.map((r) => (JSON.parse(r.out) as { file: string }).file);
+
+  // With room for all of them, nothing is removed: six runs leave six backups under six names.
+  for (let round = 1; round <= 3; round++) {
+    const runs = await Promise.all(Array.from({ length: 6 }, () => run(50)));
+    for (const r of runs) expect(r.code, r.err).toBe(0);
+    expect(new Set(wrote(runs)).size).toBe(6);
+    for (const file of wrote(runs)) expect(existsSync(file), file).toBe(true);
+    expect(readdirSync(dir).length).toBe(1 + 6 * round);
+  }
+  for (const name of readdirSync(dir).filter((n) => n !== "daemon-20260101-000000.db")) expect(await cli("backup", "verify", join(dir, name)), name).toMatchObject({ code: 0 });
+
+  // With room for one, each removes what was there before it began. None fails because another
+  // removed an old backup first, and the one that got its name last is left, whole.
+  for (let round = 0; round < 3; round++) {
+    const runs = await Promise.all(Array.from({ length: 6 }, () => run(1)));
+    for (const r of runs) expect(r.code, r.err).toBe(0);
+    const left = readdirSync(dir);
+    expect(left.filter((name) => !wrote(runs).includes(join(dir, name)))).toEqual([]);
+    expect(left.length).toBeGreaterThanOrEqual(1);
+    for (const name of left) expect(await cli("backup", "verify", join(dir, name)), name).toMatchObject({ code: 0 });
+  }
+});
+
 it("--out makes the folder, and --keep removes only the command's own older backups from it", async () => {
   clock(10, 15, 0);
   seed().close();

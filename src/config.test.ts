@@ -128,6 +128,10 @@ worker_model = "haiku"
     expect(rules).toContain("Edit(//home/u/.local/state/daemon-harness/daemon.db*)");
     expect(rules).toContain("Bash(*/home/u/.daemon/*)");
     expect(rules).toContain("Bash(*/home/u/.local/state/daemon-harness/token*)");
+    // A backup is a whole copy of the database.
+    expect(rules).toContain("Read(//home/u/.local/state/daemon-harness/backups/**)");
+    expect(rules).toContain("Edit(//home/u/.local/state/daemon-harness/backups/**)");
+    expect(rules).toContain("Bash(*/home/u/.local/state/daemon-harness/backups*)");
     // Worktrees and the board command live in the state folder too: nothing denies the folder itself.
     expect(rules.some((r) => /daemon-harness\/(\*\*|worktrees|bin)/.test(r))).toBe(false);
   });
@@ -148,6 +152,8 @@ worker_model = "haiku"
       'grep key "$HOME/.daemon/config.toml"',
       "sqlite3 /home/u/.local/state/daemon-harness/daemon.db .dump",
       "cat /home/u/.local/state/daemon-harness/token",
+      "sqlite3 /home/u/.local/state/daemon-harness/backups/daemon-20261225-101500.db .dump",
+      "ls /home/u/.local/state/daemon-harness/backups",
     ]) {
       expect(denied(refused), refused).toBe(true);
     }

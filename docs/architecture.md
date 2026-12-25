@@ -527,14 +527,15 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   lead's prompt says to pick it by the size of the change.
 - **`board.create` returns `defaults`**: the lead's model and effort and those of a worker the lead
   starts without naming any (`BoardRuntime.defaults()`). `daemon board new` prints them on stderr.
-- **The daemon's own files** (`~/.daemon/**`, and in the state folder `token` and `daemon.db*`)
-  are kept from members in four ways. None is a sandbox:
+- **The daemon's own files** (`~/.daemon/**`, and in the state folder `token`, `daemon.db*` and
+  `backups/`, where `daemon backup` writes whole copies of the database unless `--out` names
+  another folder) are kept from members in four ways. None is a sandbox:
   1. No message a member can see names the config file (model errors name the providers instead;
      the error for a member socket that is not open points at the daemon's log).
   2. Claude Code runs get deny rules (`claudeDeniedTools` → `--disallowedTools`): `Read` and `Edit`
      of those paths, and any `Bash` command whose text names this daemon's config folder (its
      resolved path, `~/.daemon` or `$HOME/.daemon`) or the resolved path of the state folder's
-     `token` and `daemon.db`. A `.daemon` folder elsewhere (a scratch home) is not caught. Deny
+     `token`, `daemon.db` and `backups`. A `.daemon` folder elsewhere (a scratch home) is not caught. Deny
      rules hold in `bypassPermissions`. On for the lead and for workers; `[drivers.claude.deny_daemon_files]`
      `lead = false` or `worker = false` turns them off for that role.
   3. The daemon driver's `read`, `write` and `edit` refuse those paths (`memberPath` in
@@ -1295,8 +1296,11 @@ is a copy of the log, not a fact in it.
 - **Checked before it has its name.** The copy is written as `daemon-backup-<pid>.tmp` in the target
   folder (the file is made first, empty, mode 0600) and synced. It is then opened read-only: `PRAGMA
   integrity_check` must answer `ok`, and its boards, board events and trace events are counted. Only
-  then is it renamed to `daemon-YYYYMMDD-HHMMSS.db` (local time; `-2`, `-3`, … when a file has the
-  name) and the folder synced. A copy that cannot be made, or that fails the check, is deleted, and
+  then does it get the name `daemon-YYYYMMDD-HHMMSS.db` (local time; `-2`, `-3`, … when a file has the
+  name) and the folder is synced. The name is taken with a hard link, which fails where a file is
+  already there, and the temporary name is then removed: two backups that end in the same second
+  get two names, and neither replaces the other. (A filesystem without hard links gets a rename to
+  a name that was free when it was looked at.) A copy that cannot be made, or that fails the check, is deleted, and
   the command exits 1 with the reason. A copy is a plain SQLite file in rollback-journal mode, so
   reading one leaves no file beside it; the store sets WAL again when it opens one as `daemon.db`.
 - **What an interrupted backup left** is removed at the next run in that folder: files named
@@ -1306,7 +1310,13 @@ is a copy of the log, not a fact in it.
 - **Retention.** Once the new backup is in place, the folder keeps it and the newest `keep - 1` of
   the others, by the time in their names (then by `-<n>`), and the rest are removed. Only plain
   files with a name the command gives count (`daemon-<8 digits>-<6 digits>.db`, or with `-<n>`, n
-  from 2): nothing else in the folder is listed or removed.
+  from 2): nothing else in the folder is listed or removed. The others are the backups that were
+  in the folder before this run wrote its copy: one that another run writes meanwhile is never
+  removed by this one, and an old one that the other run removed first is no error. So backups
+  that run at once can leave more than `keep` files, which the next run removes.
+- **Members.** The state folder's `backups/` is one of the daemon's own files (section 4): the
+  deny rules of a Claude Code member and the daemon driver's file tools cover it as they cover
+  `daemon.db`. A folder given with `--out` is not covered: it is the user's to place and to guard.
 - The target folder is `backups/` in the state folder, or `--out <dir>`; a folder that is missing is
   made with mode 0700, one that exists keeps its mode.
 - `backup verify <file>` runs the same check and count on any file. `backup list` reads names and
@@ -1909,7 +1919,9 @@ the plugin is installed, and prints the version and commit it installed.
   process of its own backs the database up while the store, as the daemon opens it, writes two
   events a transaction: every copy passes the integrity check and holds the events from 1 with no
   gap and never half a transaction, no write fails, and the test goes on until a write committed
-  after a copy's snapshot and before that copy had its name. Without a second process: a backup
+  after a copy's snapshot and before that copy had its name. Six built CLIs at once with `--keep 1`,
+  three times: each exits 0 with a name of its own, the older backups are gone, and every file
+  left passes `verify`. Without a second process: a backup
   under an open write transaction, and one of the files a killed daemon leaves (`daemon.db` and its
   `-wal`). A database with overwritten pages fails the copy. One changed byte in a row's indexed
   value passes the copy and fails the check; both leave no backup and remove no older one.
