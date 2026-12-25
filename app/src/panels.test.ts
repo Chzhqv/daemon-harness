@@ -210,6 +210,10 @@ describe("the Jobs tab's elements", () => {
     expect(texts(box.children[2]!)).toEqual(["Reading its log…"]);
     show(box, jobs(12_000, { job: 1, running: false, data: { job: 1, text: "", cut: false, log: null } }));
     expect(texts(box.children[2]!)).toEqual(["The log is gone."]);
+    // A log read while the job ran, and removed at its end: the text stays under the note.
+    show(box, jobs(12_000, { job: 1, running: false, data: { job: 1, text: "line 1\nline 2\n", cut: false, log: null } }));
+    expect(texts(box.children[2]!)).toEqual(["The log is gone. This is what it held when it was last read.", "line 1\nline 2"]);
+    expect(box.children[2]!.attrs.get("title")).toMatch(/^The daemon removes a job's log at the job's end/);
     // A log with nothing to say about it is only its text.
     show(box, jobs(12_000, { job: 1, running: false, data: { job: 1, text: "ok\n", cut: false, log: "/state/jobs/b3/j1.log" } }));
     expect(texts(box.children[2]!)).toEqual(["ok"]);

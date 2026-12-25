@@ -562,11 +562,26 @@ export interface LogView {
 
 /**
  * `running`: the job ran when its log was read. The daemon reads a file that is gone as empty, so
- * an ended job's empty log may be either; only a log it has removed itself is known to be gone.
+ * an ended job's empty log may be either: a log removed with its board's archiving still has its
+ * path. Only a log the daemon removed at the job's end (no path) is known to be gone; text beside
+ * no path is what the app read while the job ran (`logAfterRead`).
  */
 export function logView(r: JobLog, running: boolean): LogView {
-  if (r.log === null) return { text: "", note: "The log is gone.", hover: "The daemon removes a job's log once every member that started or joined the job was given the whole output, and when the board is archived." };
+  const text = r.text.endsWith("\n") ? r.text.slice(0, -1) : r.text;
+  if (r.log === null) {
+    const hover = "The daemon removes a job's log at the job's end once every member that started or joined the job was given the whole output.";
+    return { text, note: text === "" ? "The log is gone." : "The log is gone. This is what it held when it was last read.", hover };
+  }
   const hover = `Its log file: ${r.log}`;
-  if (r.text !== "") return { text: r.text.endsWith("\n") ? r.text.slice(0, -1) : r.text, note: r.cut ? "Earlier output is left out." : null, hover };
+  if (text !== "" || r.text !== "") return { text, note: r.cut ? "Earlier output is left out." : null, hover };
   return { text: "", note: running ? "No output yet." : "No output, or the log file is gone.", hover };
+}
+
+/**
+ * The log to show after `job.read` answered `next`, over `shown`. A job's end can take its log
+ * away (the daemon removes one that every member concerned was given whole): what was read while
+ * the job ran then stays on screen, without its path, so it is said to be the last read.
+ */
+export function logAfterRead(shown: JobLog | null, next: JobLog): JobLog {
+  return next.log === null && shown !== null && shown.text !== "" ? { ...shown, log: null } : next;
 }
