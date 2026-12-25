@@ -92,6 +92,8 @@ export class BoardFold {
   budget: number | null | undefined = undefined;
   /** The budget the last `budget_reached` was written for; null once a budget is set after it. */
   budgetReached: number | null = null;
+  /** The seq up to which the human has seen what waited for them (`human_seen`); 0: nothing yet. */
+  seenThrough: BoardSeq = 0;
   readonly threads = new Map<number, FoldThread>();
   readonly members = new Map<Handle, FoldMember>();
   readonly posts: PostView[] = [];
@@ -204,6 +206,9 @@ export class BoardFold {
         break;
       case "budget_reached":
         this.budgetReached = event.limit_usd_micros;
+        break;
+      case "human_seen":
+        this.seenThrough = Math.max(this.seenThrough, event.through);
         break;
       case "member_retired": {
         const member = this.members.get(event.handle);

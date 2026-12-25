@@ -63,6 +63,8 @@ export function renderBoardEvent(raw: Raw, slugs: Map<number, string>): string {
       return `${at} @${String(e["by"])} ${e["usd_micros"] === null ? "removed the board's budget" : `set the board's budget to ${dollars(Number(e["usd_micros"]))}`}`;
     case "budget_reached":
       return `${at} budget reached: ${dollars(Number(e["spent_usd_micros"]))} of ${dollars(Number(e["limit_usd_micros"]))}; no new run starts`;
+    case "human_seen":
+      return `${at} @human has seen what waited for them through #${String(e["through"])}`;
     case "posted": {
       const wake = (e["wake"] as string[] | undefined) ?? [];
       const to = wake.length > 0 ? ` -> ${wake.map((h) => `@${h}`).join(" ")}` : "";

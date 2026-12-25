@@ -5,7 +5,7 @@
  * this build does not know is accepted too, so a client can receive what a newer daemon wrote.
  */
 import { z } from "zod";
-import { BoardLedgerSchema } from "./board.js";
+import { AttentionItemSchema, BoardLedgerSchema } from "./board.js";
 import { SnapshotSchema, ThreadInfoSchema } from "./events.js";
 
 export const PROTOCOL = 1;
@@ -206,6 +206,20 @@ function boardMethods() {
     "board.cost": {
       params: z.looseObject({ board: BoardIdSchema }),
       result: z.looseObject({ ledger: BoardLedgerSchema }),
+    },
+    /** What waits for the human, over every board that is not archived, oldest first: posts that woke them and have no answer, and members on hold. */
+    "board.attention": {
+      params: z.looseObject({}).prefault({}),
+      result: z.looseObject({ items: z.array(AttentionItemSchema) }),
+    },
+    /**
+     * Records that the human has seen what waited for them on a board up to `through` (default: all
+     * of it now), which takes those items out of `board.attention`. `through` in the reply: how far they
+     * have seen now.
+     */
+    "board.seen": {
+      params: z.looseObject({ board: BoardIdSchema, through: SeqSchema.positive().optional() }),
+      result: z.looseObject({ board: BoardIdSchema, through: SeqSchema }),
     },
     /** The worktrees and branches of the board's members, retired ones included, that are still there. */
     "board.branches": {

@@ -54,6 +54,7 @@ Rules everything else follows:
 |             | `hub.ts`                                                         | **BoardHub**: every loaded board; model resolution from config; the drain before a restart or an upgrade, its note and the `[restart]` posts after it |
 |             | `slots.ts` | **RunSlots**: the cap on runs at once over every board, and the queue for a slot |
 |             | `ledger.ts`                                                      | **The ledger**: each run's calls, tokens, cost and time, read from the traces                 |
+|             | `attention.ts`                                                   | **What waits for the human** on a board: unanswered posts that woke them, members on hold    |
 | | `sql.ts` | **board_sql**: read-only SQL over one board, in a worker thread with a time limit |
 |             | `subscription.ts`                                                | **LogPump**: gapless live streaming of events to clients                                      |
 | `agent/`  | `loop.ts`                                                        | **runLoop**: model call, tool calls, repeat; retries, fallback, compaction                    |
@@ -121,7 +122,7 @@ transaction so they can never disagree with the logs.
 `thread_reopened` (section 7, Thread archive), `thread_renamed` (a thread's title, `null` clears it:
 section 7, The thread tool), `member_added`, `member_retired`, `posted`,
 `pin_changed` (section 7, The dossier), `archived`, `restored`, `budget_set` and `budget_reached`
-(section 7, Budget and run cap), and the job events:
+(section 7, Budget and run cap), `human_seen` (section 7, What waits for the human), and the job events:
 
 | Type          | Meaning                                                                                                    |
 | ------------- | ---------------------------------------------------------------------------------------------------------- |
@@ -1285,6 +1286,34 @@ hands them to `notify-send`, which it neither waits for nor tries again. With no
 `DBUS_SESSION_BUS_ADDRESS` in its environment, or with `[notify] desktop = false`, it sends nothing;
 the tests' daemons have none, so they never show one.
 
+### What waits for the human (`attention.ts`, RPC `board.attention` and `board.seen`, CLI `daemon attention`)
+
+A notice is sent once and can be missed. `board.attention` is the standing answer to "what waits
+for me?" over every board that is not archived, oldest first. It is a reading of each board's log
+and of its members' last settles, made when asked, and holds nothing of its own. (It is not the
+inbox of section 5, which is what a working member is told mid-run.) Two things are in it:
+
+- **A post that woke the human and has no answer.** A post by anyone else with `human` in its
+  `wake`, not superseded, with no post by the human or a client (their own session) after it in its
+  thread. It is the rule a topic thread is kept open by (`threadSettled`). A `[health]` or
+  `[budget]` post is such a post, by `system`.
+- **A member on hold at a usage limit**, which no post says: a member in no run whose last
+  `run_settled` has `held_through`, until `held_until` has passed. `BoardStore.lastSettle` reads
+  that one row from the end of the trace, not the trace.
+
+An answer is not always owed: a final report wakes the human and wants none. So the human can say
+they have seen what waits: `board.seen` writes **`human_seen`** (`through`, a board seq), and the
+fold keeps the highest (`seenThrough`). A post at or before it, and a hold whose `held_through` is,
+are listed no more. The event tells no member anything, wakes nobody and makes no notice.
+
+- `markSeen()` with no seq marks through the last thing that waits now, and writes nothing when
+  nothing waits or the human had seen that far: marking twice writes once. A seq the board does
+  not have is refused, and so is an archived board.
+- `daemon attention [--json]` prints each item with the start of its text and the `daemon post`
+  line that answers it. `daemon attention clear [<board>]` reads the list and marks each board
+  through the last item it read, so a post that comes in meanwhile stays, and prints what it
+  cleared.
+
 ## 8. Models (`config.ts`, `provider.ts`, `loop.ts`)
 
 - **Ids:** model ids are `<provider>/<model>`, for example
@@ -1336,7 +1365,7 @@ the tests' daemons have none, so they never show one.
 | ------- | ----------------------------------------------------------------------------------------------------------------------------- |
 | Daemon  | `initialize`, `daemon.status`, `daemon.shutdown`                                                                        |
 | Threads | `thread.create`, `thread.get`, `thread.events`, `thread.subscribe`, `thread.unsubscribe`                            |
-| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.budget`, `board.branches` |
+| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.budget`, `board.attention`, `board.seen`, `board.branches` |
 | Members | `member.add`, `member.retire`, `member.tool` (member token only)                                                          |
 | Jobs    | `job.list`, `job.read`, `job.stop` (the human's job control, section 7)                                                   |
 | Traces  | `trace.events`, `trace.subscribe`                                                                                         |
@@ -1938,3 +1967,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-22 | `daemon board branches` lists the worktrees and branches of a board's members with what is unmerged, the size and the merge command. `[projects."<folder>"] worktree_setup` runs a command in each new worktree, to share packages between them |
 | 2026-12-22 | `daemon setup service` installs a systemd user service that starts the daemon at login and again after a failure; `daemon daemon restart` of such a daemon goes through systemd |
 | 2026-12-22 | `scripts/first-install.sh` goes from a fresh clone to a `daemon` command: the pinned Node (checked against its published SHA-256), the build and the launcher. GitHub Actions runs the typecheck and the unit tests on `main` and on pull requests |
+| 2026-12-25 | `daemon attention` (`board.attention`) lists what waits for the human over every board, oldest first: the posts that woke them and have no answer of theirs after them in their thread, and the members on hold at a usage limit. `daemon inbox clear` (`board.seen`) writes `human_seen`, which takes them out without an answer |

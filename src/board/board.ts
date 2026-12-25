@@ -49,6 +49,7 @@ import {
   type BoardLedger,
   type BoardSeq,
   type Handle,
+  type AttentionItem,
   type JobEndedEvent,
   type JobSpawnedEvent,
   type MemberInfo,
@@ -69,6 +70,7 @@ import { Holds, LIMIT_RESUME_MARGIN_MS } from "./holds.js";
 import { BoardFold, deliverable, heldBy, immediate, postWakes, type Deliverable, type FoldJob, type FoldMember, type FoldThread, type FoldWait } from "./fold.js";
 import { IDLE_RETIRE_MS, isIdle, nextFreeHandle, retireNote, successor, threadSettled, windowText, type IdleFacts } from "./retire.js";
 import { boardLedger, rowCost, type LedgerJob } from "./ledger.js";
+import { boardAttention } from "./attention.js";
 import type { RunSlots } from "./slots.js";
 import { BOARD_KINDS, boardSections, boardToolSchemas, CLAUDE_SHELL_TOOLS, DOSSIER_KIND, fitWakePosts, JOB_END_KIND, memberIdentity, memberPrompt, memberTools, renderJobEnd, WAKE_BUDGET, WAKE_POSTS_FLOOR, wakeTier, type SpawnOffer, type WakeTier } from "./member.js";
 import { claudeBriefing, ENV_MEMBER_SOCKET, ENV_MEMBER_TOKEN, ENV_STRICT_TOOLS, memberBaseEnv, writeMemberPlugin } from "./drivers/claude-plugin.js";
@@ -712,6 +714,33 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
     const all = options.thread === undefined ? this.fold.posts : this.fold.posts.filter((p) => p.thread === options.thread);
     const limit = options.limit ?? 50;
     return all.slice(Math.max(0, all.length - limit)).map((p) => ({ ...p, wake: [...p.wake], refs: [...p.refs] }));
+  }
+
+  /** What waits for the human on this board, oldest first: see `attention.ts`. */
+  attention(now = Date.now()): AttentionItem[] {
+    return boardAttention(
+      this.fold,
+      (handle) => this.#store.lastSettle(this.id, handle),
+      (handle) => this.#working.has(handle),
+      now,
+    );
+  }
+
+  /**
+   * Records that the human has seen what waited for them up to `through`: those posts and holds
+   * leave the list (`attention`). Not given, it is the last thing that waits now. Nothing is written when
+   * nothing waits or they had seen that far already, so marking twice writes once. It tells no
+   * member anything. Returns how far they have seen.
+   */
+  markSeen(through?: BoardSeq): BoardSeq {
+    this.#notArchived();
+    if (through === undefined) {
+      through = Math.max(0, ...this.attention().map((i) => i.seq));
+    } else if (!Number.isInteger(through) || through < 1 || through > this.fold.head) {
+      throw new BoardError("EINVALID", `${formatBoardId(this.id)} has no event ${through}: its last is ${this.fold.head}`);
+    }
+    if (through > this.fold.seenThrough) this.#commit([{ type: "human_seen", through }]);
+    return this.fold.seenThrough;
   }
 
   /** Where the board's tokens, money and time went: every run of every member, read from the traces. */
