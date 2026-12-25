@@ -1,6 +1,7 @@
 /**
  * The `daemon` command-line client (SPEC section 11). Arguments are parsed by hand. The client talks to
- * the daemon over its Unix socket and never starts one, except that `daemon daemon run` is the daemon.
+ * the daemon over its Unix socket and never starts one, except that `daemon daemon run` is the daemon
+ * and that `daemon backup` talks to none: it reads the database file.
  * Its entry is `main.ts`, which reads the build's id before it loads this module (`runCli`).
  */
 import { resolve } from "node:path";
@@ -15,6 +16,7 @@ import { claudeSetup, claudeStatusLine, installClaude, removeClaude, SETUP_TARGE
 import { installService, removeService, serviceStatusLine } from "./service.js";
 import { connectDaemon } from "./connect.js";
 import { jobList, jobRead, jobStop } from "./jobs.js";
+import { BACKUP_KEEP, backup, backupList, backupVerify } from "./backup.js";
 
 const USAGE = `usage:
   daemon daemon run
@@ -52,6 +54,11 @@ jobs (every command a member runs is a job of its board):
   daemon job list <board> [--all] [--json]     (the running ones; --all: the ended ones too)
   daemon job read <board> <job> [--lines <n>]     (the end of its log)
   daemon job stop <board> <job> [--reason <text>]
+
+backups (a copy of the state database, with every post and trace in plain text; it talks to no daemon):
+  daemon backup [--out <dir>] [--keep <n>] [--json]     (a consistent copy, also while the daemon runs; default folder: backups in the state folder; keeps the newest n, default ${BACKUP_KEEP})
+  daemon backup list [--out <dir>] [--json]     (newest first)
+  daemon backup verify <file>     (its integrity check and what it holds; exit 1 when it is not sound)
 
 set up for this user:
   daemon setup     (says what is installed)
@@ -92,7 +99,10 @@ type Parsed =
   | { kind: "setup"; target: typeof SETUP_TARGET | "service" | null; remove: boolean }
   | { kind: "job-list"; board: BoardId; all: boolean; json: boolean }
   | { kind: "job-read"; board: BoardId; job: number; lines?: number }
-  | { kind: "job-stop"; board: BoardId; job: number; reason?: string };
+  | { kind: "job-stop"; board: BoardId; job: number; reason?: string }
+  | { kind: "backup"; dir?: string; keep: number; json: boolean }
+  | { kind: "backup-list"; dir?: string; json: boolean }
+  | { kind: "backup-verify"; file: string };
 
 type FlagKind = "bool" | "value";
 
@@ -608,6 +618,32 @@ function parseJob(rest: readonly string[]): Parsed {
   }
 }
 
+/** `backup`, `backup list` and `backup verify <file>`. A folder or a file is taken from where the command runs. */
+function parseBackup(rest: readonly string[]): Parsed {
+  const [sub, ...tail] = rest;
+  if (sub === "list") {
+    const { flags, positionals } = scanArgs(tail, new Map<string, FlagKind>([["--out", "value"], ["--json", "bool"]]));
+    expectNoArgs(positionals);
+    const out = stringFlag(flags, "--out");
+    return { kind: "backup-list", json: flags.has("--json"), ...(out !== undefined ? { dir: resolve(out) } : {}) };
+  }
+  if (sub === "verify") {
+    const { positionals } = scanArgs(tail, new Map());
+    const file = positionals[0];
+    if (file === undefined) throw new UsageError("backup verify needs a backup's file");
+    expectNoArgs(positionals.slice(1));
+    return { kind: "backup-verify", file: resolve(file) };
+  }
+  if (sub !== undefined && !sub.startsWith("-")) throw new UsageError(`unknown backup command ${sub}`);
+  const { flags, positionals } = scanArgs(rest, new Map<string, FlagKind>([["--out", "value"], ["--keep", "value"], ["--json", "bool"]]));
+  expectNoArgs(positionals);
+  const keepText = stringFlag(flags, "--keep");
+  const keep = keepText === undefined ? BACKUP_KEEP : /^\d+$/.test(keepText) ? Number(keepText) : Number.NaN;
+  if (!Number.isSafeInteger(keep) || keep < 1) throw new UsageError(`--keep must be a whole number, 1 or more, not ${keepText ?? ""}`);
+  const out = stringFlag(flags, "--out");
+  return { kind: "backup", keep, json: flags.has("--json"), ...(out !== undefined ? { dir: resolve(out) } : {}) };
+}
+
 function parseSetup(rest: readonly string[]): Parsed {
   const { flags, positionals } = scanArgs(rest, new Map([["--remove", "bool"]]));
   const [target, ...more] = positionals;
@@ -640,6 +676,8 @@ function parse(argv: readonly string[]): Parsed {
       return parseSetup(rest);
     case "job":
       return parseJob(rest);
+    case "backup":
+      return parseBackup(rest);
     case "member-tool": {
       const [name, args, ...more] = rest;
       if (name === undefined || name.startsWith("-")) throw new UsageError("member-tool needs a tool name, e.g. member-tool board_read '{}'");
@@ -767,6 +805,12 @@ export async function main(argv: string[], output: Output): Promise<number> {
       return jobRead(paths, { board: parsed.board, job: parsed.job, ...(parsed.lines !== undefined ? { lines: parsed.lines } : {}) }, output);
     case "job-stop":
       return jobStop(paths, { board: parsed.board, job: parsed.job, ...(parsed.reason !== undefined ? { reason: parsed.reason } : {}) }, output);
+    case "backup":
+      return backup(paths, { keep: parsed.keep, json: parsed.json, ...(parsed.dir !== undefined ? { dir: parsed.dir } : {}) }, output);
+    case "backup-list":
+      return backupList(paths, { json: parsed.json, ...(parsed.dir !== undefined ? { dir: parsed.dir } : {}) }, output);
+    case "backup-verify":
+      return backupVerify({ file: parsed.file }, output);
     case "setup": {
       const setup = claudeSetup(paths);
       if (parsed.target === null) {
