@@ -270,7 +270,8 @@ button.danger { color: var(--bad); border-color: var(--bad); }
 /* What the branch changed, open inside its card: the box of a job's log. */
 .branch-changes { margin: 6px 0; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
 .change-list { margin-top: 4px; max-height: 260px; overflow-x: hidden; overflow-y: auto; }
-.change { display: flex; align-items: baseline; gap: 6px; }
+/* One height a row, with the mark of an uncommitted file or without it. */
+.change { display: flex; align-items: center; gap: 6px; min-height: 19px; }
 .change code { flex: 0 0 auto; font-family: var(--mono); font-size: 11px; }
 .change-subject { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .change .branch-path { flex: 1 1 auto; min-width: 0; }
