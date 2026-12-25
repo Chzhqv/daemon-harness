@@ -153,6 +153,7 @@ export interface Notice {
   kind: "post" | "hold" | "done";
   /** Who posted, or who is on hold; for `done`, the system. */
   from: Handle;
+  /** The post, or why the member is on hold; for `done`, the newest post of the runs that ended, or nothing. */
   text: string;
 }
 
@@ -432,8 +433,12 @@ export class BoardRuntime {
   readonly #working = new Map<Handle, Working>();
   /** The recorded cost of all the board's runs, in micro-dollars: read from the traces the first time a budget asks, then kept up. */
   #spent: number | null = null;
-  /** For the `done` notice: a run has started since the board was last quiet, and the human was told something since the last start. */
+  /**
+   * For the `done` notice: a run has started since the board was last quiet, the board's head when
+   * the first of those runs started, and the human was told something since the last start.
+   */
   #busy = false;
+  #busyFrom: BoardSeq = 0;
   #told = false;
   readonly #offAppend: () => void;
   readonly #offTrace: () => void;
@@ -562,8 +567,25 @@ export class BoardRuntime {
   #lookDone(): void {
     if (!this.#busy || this.#working.size > 0 || this.fold.jobs.size > 0 || this.#due() > 0) return;
     this.#busy = false;
-    // With the last thing an agent posted: not the human's own words, nor the system's.
-    if (!this.#told) this.#notify("done", SYSTEM, this.fold.posts.findLast((p) => p.author !== SYSTEM && !this.fold.isHumanLike(p.author))?.body ?? "");
+    if (!this.#told) this.#notify("done", SYSTEM, this.#lastWord());
+  }
+
+  /**
+   * What the `done` notice quotes: the newest post since these runs began, passing over a system
+   * note that wakes nobody (a retire, a hold). A system note that wakes a member is quoted: a
+   * `[health]` note of a failed run is then the last news. Nothing when there is no such post, or
+   * when the human or a client wrote it: their own words are not told back to them, and a post older
+   * than theirs is not the result of what they asked. A superseded post is never reached: the post
+   * that replaced it is newer, and is the human's or an agent's.
+   */
+  #lastWord(): string {
+    for (let i = this.fold.posts.length - 1; i >= 0; i--) {
+      const p = this.fold.posts[i]!;
+      if (p.seq <= this.#busyFrom) break;
+      if (p.author === SYSTEM && p.wake.length === 0) continue;
+      return this.fold.isHumanLike(p.author) ? "" : p.body;
+    }
+    return "";
   }
 
   /** What `handle` runs commands with: the engine, this board as the scope, the board's log as the book. */
@@ -2220,6 +2242,7 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
     const controller = new AbortController();
     const working: Working = { run, since: Date.now(), first, turns: 0, actions: 0, controller, settled: Promise.resolve(), to, sent: to };
     this.#working.set(handle, working);
+    if (!this.#busy) this.#busyFrom = to;
     this.#busy = true;
     this.#told = false;
     try {

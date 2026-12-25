@@ -1279,11 +1279,26 @@ service (`MainPID`), and then starts the next one with `systemctl --user start` 
 A board reports three things worth calling the human for (`Notice`): a post by anyone else that wakes
 `human`, a member put on hold, and that it has finished. It has finished when runs had started and now
 nobody is in a run, `due` is 0 and no job runs; it is not said when a post or a hold since the last run
-started has told the human already. Notices are made as events are appended, never from a replay, so a
-restart repeats none, and one that a crash cut is lost: the post itself is on the board. The daemon
-hands them to `notify-send`, which it neither waits for nor tries again. With no
-`DBUS_SESSION_BUS_ADDRESS` in its environment, or with `[notify] desktop = false`, it sends nothing;
-the tests' daemons have none, so they never show one.
+started has told the human already.
+
+The notice that it has finished quotes the newest post made since the first of those runs started,
+and nothing older: what was posted in work before is not the result of this work.
+
+- A system note that wakes nobody (a retire, a hold) is passed over, so the agent's post before it is
+  quoted. A system note that woke a member is quoted: when a run fails and the lead it woke posts
+  nothing, the `[health]` note is the last news.
+- When that newest post is the human's or a client's, the notice has no text. Their own words are not
+  told back to them, and a post older than theirs does not answer what they asked last. A post they
+  replaced (`supersedes`) is older than their own, so it is never quoted.
+- With no such post, the notice has no text.
+
+Where the runs began (`#busyFrom`, the board's head at the first start) is kept in memory with the
+rest of a notice's state. After a restart, the count begins at the first run the new daemon starts.
+
+Notices are made as events are appended, never from a replay, so a restart repeats none, and one that
+a crash cut is lost: the post itself is on the board. The daemon hands them to `notify-send`, which it
+neither waits for nor tries again. With no `DBUS_SESSION_BUS_ADDRESS` in its environment, or with
+`[notify] desktop = false`, it sends nothing; the tests' daemons have none, so they never show one.
 
 ## 8. Models (`config.ts`, `provider.ts`, `loop.ts`)
 
@@ -1938,3 +1953,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-22 | `daemon board branches` lists the worktrees and branches of a board's members with what is unmerged, the size and the merge command. `[projects."<folder>"] worktree_setup` runs a command in each new worktree, to share packages between them |
 | 2026-12-22 | `daemon setup service` installs a systemd user service that starts the daemon at login and again after a failure; `daemon daemon restart` of such a daemon goes through systemd |
 | 2026-12-22 | `scripts/first-install.sh` goes from a fresh clone to a `daemon` command: the pinned Node (checked against its published SHA-256), the build and the launcher. GitHub Actions runs the typecheck and the unit tests on `main` and on pull requests |
+| 2026-12-25 | The notice that a board has finished quotes the newest post made since its runs began, and no older one: not a post from work before, not one older than the human's (or a client's) last post, not one they replaced. It passes over a system note that wakes nobody (a retire, a hold), quotes one that woke a member (the `[health]` note of a failed run), and has no text when the newest post is the human's or a client's or there is none |

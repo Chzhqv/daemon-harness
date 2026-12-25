@@ -366,6 +366,9 @@ The daemon calls you with `notify-send`, whether or not a client is open, when:
 
 It is on by default and needs a desktop session (`DBUS_SESSION_BUS_ADDRESS` in the daemon's
 environment) and `notify-send` (Debian: `libnotify-bin`). A notification shows the start of the post.
+For a board that has finished, that is the last post an agent made in the work that just ended, or
+the daemon's `[health]` note when a run failed after it. It shows no post when the agents posted
+nothing in that work, or nothing since you last wrote.
 To turn it off, with no restart:
 
 ```toml
