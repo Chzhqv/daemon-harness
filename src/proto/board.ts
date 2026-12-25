@@ -714,8 +714,10 @@ const RecapPostSchema = z.looseObject({
 /**
  * A board's state now, the first that holds: `archived`; `working`, a member is in a run; `waits
  * for you`, a post that woke the human is newer than the last post of the human or a client in its
- * thread; `on hold`, a member is held at a usage limit; `working` again, a run is still to come;
- * `finished`, runs happened and none is to come; `idle`, the board never had a run.
+ * thread (the daemon's `[budget]` post no longer counts once a budget has been set since); `on
+ * hold`, a member is held at a usage limit, or the board's spent budget holds a member's run back;
+ * `working` again, a run is still to come or a job still runs; `finished`, runs happened and none
+ * is to come; `idle`, the board never had a run.
  */
 export const RecapStateSchema = z.enum(["working", "waits for you", "on hold", "finished", "idle", "archived"]);
 export type RecapState = z.infer<typeof RecapStateSchema>;

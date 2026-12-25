@@ -388,9 +388,11 @@ total: 2 boards, 3 runs started, 4 model calls, $0.0175
 - The board that was active last comes first. A board with no event in the window is left out; an
   archived board is listed only when it had one. With none:
   `nothing happened on any board in the last 12 hours`.
-- The state is the board's now: `working` (a member is in a run, or has one to come),
-  `waits for you` (a post that woke you is newer than your last post in its thread), `on hold` (a
-  member is held at a usage limit), `finished`, `idle` (the board never had a run) or `archived`.
+- The state is the board's now: `working` (a member is in a run or has one to come, or a command
+  it started still runs), `waits for you` (a post that woke you is newer than your last post in its
+  thread; the daemon's `[budget]` post stops waiting when you set a budget), `on hold` (a member is
+  held at a usage limit, or the board's spent budget holds a run back), `finished`, `idle` (the
+  board never had a run) or `archived`.
 - Each fact is counted at its own time. A run that started before the window and ended in it is not
   among the runs started; its end is counted, and so are the model calls it made in the window.
 - "by you" counts your posts and those of your own Claude Code sessions. "tokens in" is everything

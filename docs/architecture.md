@@ -1222,11 +1222,17 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     `tokens_in` is the input side: input, cache-read and cache-write tokens.
   - The state is the first of these that holds: `archived`; `working`, a member is in a run;
     `waits for you`, a post that wakes the human is newer than the last post of the human or a
-    client in its thread (`waitsOnHuman` in `retire.ts`, the rule the thread archive uses);
-    `on hold`, an active member is held at a usage limit (`Holds`); `working` again, a member has a
-    run still to come (`due`); `finished`, a run has started on the board at some time; else
-    `idle`. `BoardRuntime.recap` gathers the four facts no row of the window says (members in a
-    run, held, `due`, whether any trace has a row).
+    client in its thread (`waitsOnHuman` in `retire.ts`, the rule the thread archive uses; for
+    the recap alone the daemon's `[budget]` post no longer counts once a `budget_set` has followed
+    it, since that post is answered with `daemon board budget` and not with a post);
+    `on hold`, an active member is held at a usage limit (`Holds`), or the board's spent budget
+    holds a member's run back (`budget.waiting` of `BoardInfo`: `due` is 0 at a spent budget);
+    `working` again, a member has a run still to come (`due`) or a job still runs (its end wakes
+    its member); `finished`, a run has started on the board at some time; else `idle`. So
+    `finished` is never said of a board that `board wait` would still wait for, or that it would
+    leave with "held at its budget". `BoardRuntime.recap` gathers the five facts no row of the
+    window says (members in a run, held, `due`, held back by the budget, whether any trace has a
+    row).
   - `BoardStore.traceSince` reads of each trace only the rows of the window (`at_ms >= ?`) and
     that `run_started`, so the rest of a long trace is not parsed. Measured twice on a made-up
     board of 30,040 trace rows with 36 in the window: 170 and 183 ms to read and count the whole
@@ -1866,7 +1872,10 @@ the plugin is installed, and prints the version and commit it installed.
   open (`working`), then `finished`, then `archived`; a member held at a usage limit, its rows
   written to the store by hand and read by a hub that loads the board (`on hold`); the usage
   errors, exit 2; and that the fake model got no request, and no log a row, from any recap. A
-  member token is refused `board.recap` (`src/daemon/http.test.ts`).
+  member token is refused `board.recap` (`src/daemon/http.test.ts`). A board at its spent budget
+  with a run held back is `waits for you` at the daemon's notice, `on hold` once the human has
+  posted in the notice's thread, and `finished` after the budget is raised and the held run has
+  ended (`src/board/limits.test.ts`); a job that still runs is `working` (`recap.test.ts`).
 - `node scripts/baseline.mjs trivial|real|accuracy|accuracy-easy [--driver claude|daemon] [--model <m>]
   [--home <dir>] [--out <file>]`: runs one fixed board on a scratch daemon with its own home and
   port (7711), checks that the work was done, and prints the ledger with its shell line, then per
@@ -1998,3 +2007,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-22 | `daemon setup service` installs a systemd user service that starts the daemon at login and again after a failure; `daemon daemon restart` of such a daemon goes through systemd |
 | 2026-12-22 | `scripts/first-install.sh` goes from a fresh clone to a `daemon` command: the pinned Node (checked against its published SHA-256), the build and the launcher. GitHub Actions runs the typecheck and the unit tests on `main` and on pull requests |
 | 2026-12-25 | `daemon recap [--hours <n>] [--board <board>] [--json]` (`board.recap`) says what each board did in the last n hours, 12 by default, and its state now (`working`, `waits for you`, `on hold`, `finished`, `idle`, `archived`): posts by whom, runs started and how runs ended, the model calls, tokens and cost of the window, jobs, members, threads, the last post of a member and the daemon's `[health]` and `[budget]` posts, then the totals. It is read from the logs; no model is called and nothing is kept. Each fact is counted at its own time, so a run that started before the window and ended in it counts by its end and by the calls it made in the window. Only the window's trace rows are read (`BoardStore.traceSince`): about 11 ms where the whole traces of a made-up board of 30,040 rows took about 175 ms |
+| 2026-12-25 | `daemon recap` no longer says `finished` of a board that has a run to come: one with a job that still runs is `working`, and one whose spent budget holds a run back is `on hold`. The daemon's `[budget]` post stops counting as `waits for you` once a budget has been set since |

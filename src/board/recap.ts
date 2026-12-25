@@ -7,7 +7,7 @@
  * So a run that started before the window and ended in it is not among the runs started; its end is
  * counted, and so are the calls it made in the window, not those before.
  */
-import { SYSTEM, type BoardEnvelope, type BoardId, type BoardRecap, type PostedEvent, type Recap, type RecapState, type TraceEnvelope } from "../proto/board.js";
+import { SYSTEM, type BoardEnvelope, type BoardId, type BoardRecap, type PostView, type PostedEvent, type Recap, type RecapState, type TraceEnvelope } from "../proto/board.js";
 import { BoardFold } from "./fold.js";
 import { boardLedger, type LedgerMember } from "./ledger.js";
 import { waitsOnHuman } from "./retire.js";
@@ -17,6 +17,8 @@ export const RECAP_POST_CHARS = 200;
 
 /** The daemon's posts that say what went wrong. */
 const ALERT = /^\[(?:health|budget)\]/;
+/** The one of them that says the board's budget is spent. */
+const BUDGET_ALERT = /^\[budget\]/;
 
 /** What the board knows now of its runs and no row of the window says: `BoardRuntime` gathers them. */
 export interface RecapFacts {
@@ -26,6 +28,11 @@ export interface RecapFacts {
   held: number;
   /** Members in no run that have one still to come (`BoardInfo.due`). */
   due: number;
+  /**
+   * Members in no run with something waiting for them that the board's spent budget keeps from
+   * starting (`BoardInfo.budget.waiting`). They are not in `due`, which is 0 at a spent budget.
+   */
+  overBudget: number;
   /** A run has started on the board, at any time. */
   ran: boolean;
 }
@@ -68,10 +75,15 @@ function oneLine(text: string, max = RECAP_POST_CHARS): string {
 function stateNow(fold: BoardFold, facts: RecapFacts): RecapState {
   if (fold.archived) return "archived";
   if (facts.working > 0) return "working";
-  if ([...fold.threads.keys()].some((t) => waitsOnHuman(fold, t))) return "waits for you";
-  // Before `due`: a member on hold until a time has a run still to come.
-  if (facts.held > 0) return "on hold";
-  if (facts.due > 0) return "working";
+  // The daemon's `[budget]` post is answered with `daemon board budget`, not with a post: once a
+  // budget has been set since (`budget_set` clears `budgetReached`), it no longer waits.
+  const budgetSet = (p: PostView): boolean => fold.budgetReached === null && p.author === SYSTEM && BUDGET_ALERT.test(p.body);
+  if ([...fold.threads.keys()].some((t) => waitsOnHuman(fold, t, budgetSet))) return "waits for you";
+  // Before `due`: a member on hold until a time has a run still to come. A board at its budget
+  // holds its members' runs back in the same way, until the budget is raised.
+  if (facts.held > 0 || facts.overBudget > 0) return "on hold";
+  // A job that still runs wakes its member when it ends: a run is to come then too.
+  if (facts.due > 0 || fold.jobs.size > 0) return "working";
   return facts.ran ? "finished" : "idle";
 }
 
