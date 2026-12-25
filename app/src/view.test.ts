@@ -2,6 +2,42 @@
 import { describe, expect, it } from "vitest";
 import type { AttentionItem } from "./api.ts";
 import { ago, attentionByBoard, attentionLine, attentionNote, baseName, clock, costOf, count, crumbs, defaultWake, filterFolders, modelLabel, money, nowNote, oneLine, postsWaiting, replyWake, runOpen, seenThrough, selectClick, tokensOf, traceLines, windowTitle } from "./view.ts";
+import type { BoardLedger, JobView, LedgerRun, LedgerTotals } from "./api.ts";
+import {
+  alreadyEnded,
+  baseName,
+  budgetLine,
+  clock,
+  costOf,
+  costRows,
+  costTotal,
+  count,
+  crumbs,
+  defaultWake,
+  duration,
+  earlier,
+  filterFolders,
+  jobRow,
+  jobRows,
+  jobState,
+  ledgerDue,
+  LOG_LINES,
+  logView,
+  modelLabel,
+  money,
+  nowNote,
+  oneLine,
+  runningJobs,
+  runOpen,
+  runRow,
+  runRows,
+  selectClick,
+  share,
+  tabLabel,
+  TABS,
+  tokensOf,
+  traceLines,
+} from "./view.ts";
 
 describe("traceLines", () => {
   it("tells a run's story in plain words", () => {
@@ -191,5 +227,185 @@ describe("what waits for the human", () => {
     expect(windowTitle(0, "Daemon")).toBe("Daemon");
     expect(windowTitle(1, "Daemon")).toBe("(1) daemon");
     expect(windowTitle(12, "Daemon")).toBe("(12) daemon");
+// What the daemon returns, as small as a test needs it.
+const totals = (over: Partial<LedgerTotals> = {}): LedgerTotals => ({ runs: 0, calls: 0, input: 0, cache_read: 0, cache_write: 0, output: 0, cost_usd_micros: 0, duration_ms: 0, ...over });
+const sum = (over: Partial<LedgerTotals & { errors: number; interrupted: number; held: number }> = {}): BoardLedger["total"] => ({ ...totals(), errors: 0, interrupted: 0, held: 0, ...over });
+const run = (over: Partial<LedgerRun> = {}): LedgerRun => ({ handle: "lead", run: 1, started_ms: 0, duration_ms: 1000, cost_usd_micros: 0, outcome: "done", error: null, ...over });
+const ledger = (over: Partial<BoardLedger> = {}): BoardLedger => ({ board: 3, runs: [], members: [], total: sum(), ...over });
+const end = (over: Partial<NonNullable<JobView["end"]>> = {}): NonNullable<JobView["end"]> => ({ ended: "exited", exit_code: 0, signal: null, stopped_by: null, reason: null, ms: 1200, ...over });
+const job = (over: Partial<JobView> = {}): JobView => ({ id: 1, owner: "lead", command: "npm test", state: "ended", started_ms: 1000, end: end(), ...over });
+
+describe("the right column's tabs", () => {
+  it("labels the tabs, and the Jobs tab with the number of running jobs", () => {
+    expect(TABS.map((t) => tabLabel(t, 0))).toEqual(["Members", "Cost", "Jobs"]);
+    expect(TABS.map((t) => tabLabel(t, 2))).toEqual(["Members", "Cost", "Jobs 2"]);
+  });
+
+  it("words a time span in short words, rounded down", () => {
+    const spans = [0, 449, 9_999, 10_000, 59_999, 60_000, 245_000, 3_599_999, 3_600_000, 4_325_000, 86_399_999, 86_400_000, 183_600_000];
+    expect(spans.map(duration)).toEqual(["0.0s", "0.4s", "9.9s", "10s", "59s", "1m 0s", "4m 5s", "59m 59s", "1h 0m", "1h 12m", "23h 59m", "1d 0h", "2d 3h"]);
+    expect(duration(-5)).toBe("0.0s");
+  });
+
+  it("gives a part of a whole in whole percent, for a bar", () => {
+    expect([share(0, 200), share(1, 3), share(199, 200), share(200, 200), share(250, 200), share(5, 0), share(-1, 10)]).toEqual([0, 33, 99, 100, 100, 0, 0]);
+  });
+
+  it("names what a cut list left out", () => {
+    expect([earlier(0, "run"), earlier(1, "run"), earlier(3, "job"), earlier(1200, "job")]).toEqual([null, "1 earlier run", "3 earlier jobs", "1.2k earlier jobs"]);
+  });
+});
+
+describe("cost tab", () => {
+  it("words the board's total, and the runs that did not end well only when there are any", () => {
+    expect(costTotal(ledger({ total: sum({ runs: 12, calls: 240, cost_usd_micros: 1_840_000, duration_ms: 3_840_000 }) }))).toEqual({ cost: "$1.84", line: "12 runs · 240 model calls · 1h 4m in runs", odd: null });
+    expect(costTotal(ledger({ total: sum({ runs: 1, calls: 1, cost_usd_micros: 5200, duration_ms: 4200 }) }))).toEqual({ cost: "$0.0052", line: "1 run · 1 model call · 4.2s in runs", odd: null });
+    expect(costTotal(ledger({ total: sum({ runs: 5, errors: 2, interrupted: 1, held: 1 }) }))).toEqual({ cost: "$0", line: "5 runs · 0 model calls · 0.0s in runs", odd: "2 failed · 1 interrupted · 1 held" });
+    expect(costTotal(ledger({ total: sum({ runs: 3, interrupted: 3 }) })).odd).toBe("3 interrupted");
+  });
+
+  it("words a budget: its share for the bar, what is spent, and that no new run starts when it is spent", () => {
+    expect(budgetLine({ id: 3 })).toBeNull(); // a daemon from before budgets
+    expect(budgetLine({ id: 3, budget: null })).toBeNull();
+    expect(budgetLine({ id: 3, budget: { limit_usd_micros: 5_000_000, spent_usd_micros: 1_200_000, held: false } })).toEqual({
+      share: 24,
+      spent: "$1.20 of the $5.00 budget spent",
+      note: "No new run starts once it is spent.",
+      held: false,
+    });
+    expect(budgetLine({ id: 3, budget: { limit_usd_micros: 5_000_000, spent_usd_micros: 5_020_000, held: true } })).toEqual({
+      share: 100,
+      spent: "$5.02 of the $5.00 budget spent",
+      note: "It is spent, so no new run starts. Raise it with: daemon board budget b3 <usd>",
+      held: true,
+    });
+  });
+
+  it("gives one row a member: its model, counts, tokens read together and apart, cost, time and share", () => {
+    const l = ledger({
+      members: [
+        { handle: "lead", driver: "claude", model: "claude/sonnet", ...totals({ runs: 4, calls: 96, input: 1_234, cache_read: 1_150_000, cache_write: 56_789, output: 34_100, cost_usd_micros: 1_200_000, duration_ms: 2_462_000 }) },
+        { handle: "w1", driver: "daemon", model: "openrouter/anthropic/claude-haiku-5.5", ...totals({ runs: 1, calls: 3, input: 900, output: 57, cost_usd_micros: 640_000, duration_ms: 12_300 }) },
+        { handle: "w2", driver: "daemon", model: null, ...totals({ runs: 1 }) },
+      ],
+      total: sum({ cost_usd_micros: 1_840_000 }),
+    });
+    expect(costRows(l)).toEqual([
+      { handle: "lead", model: "Claude Code · sonnet", runs: "4", calls: "96", read: "1.2M", readParts: "input 1,234 · cache read 1,150,000 · cache write 56,789", written: "34k", cost: "$1.20", time: "41m 2s", share: 65, shareText: "65% of the board's cost" },
+      { handle: "w1", model: "anthropic/claude-haiku-5.5", runs: "1", calls: "3", read: "900", readParts: "input 900 · cache read 0 · cache write 0", written: "57", cost: "$0.64", time: "12s", share: 34, shareText: "34% of the board's cost" },
+      { handle: "w2", model: "no model call yet", runs: "1", calls: "0", read: "0", readParts: "input 0 · cache read 0 · cache write 0", written: "0", cost: "$0", time: "0.0s", share: 0, shareText: "0% of the board's cost" },
+    ]);
+    expect(costRows(ledger())).toEqual([]);
+  });
+
+  it("words a run: how it ended and in which tone, its cost and time, and a running one timed up to the read", () => {
+    const now = 1_800_000_000_000;
+    expect(runRow(run({ handle: "w1", run: 4, started_ms: now - 600_000, duration_ms: 125_000, cost_usd_micros: 310_000 }), now)).toEqual({
+      handle: "w1",
+      run: 4,
+      outcome: "done",
+      tone: "plain",
+      error: null,
+      cost: "$0.31",
+      time: "2m 5s",
+      started: clock(now - 600_000, now),
+    });
+    expect(runRow(run({ outcome: "running", duration_ms: null, started_ms: now - 42_000 }), now)).toMatchObject({ outcome: "running", tone: "live", time: "42s" });
+    expect(runRow(run({ outcome: "running", duration_ms: null, started_ms: now + 300 }), now).time).toBe("0.0s"); // read before the run's own clock
+    expect(runRow(run({ outcome: "error", error: "boom" }), now)).toMatchObject({ outcome: "error", tone: "bad", error: "boom" });
+    expect(runRow(run({ outcome: "held", error: "You've hit your limit" }), now)).toMatchObject({ outcome: "held", tone: "warn", error: "You've hit your limit" });
+    expect(["interrupted", "aborted"].map((outcome) => runRow(run({ outcome }), now).tone)).toEqual(["warn", "warn"]);
+  });
+
+  it("lists the runs newest first, at most 50, and counts the earlier ones", () => {
+    const first = (n: number): LedgerRun[] => Array.from({ length: n }, (_, i) => run({ run: i + 1 }));
+    expect(runRows(ledger({ runs: first(3) }), 0).rows.map((r) => r.run)).toEqual([3, 2, 1]);
+    expect(runRows(ledger({ runs: first(3) }), 0).earlier).toBe(0);
+    expect(runRows(ledger({ runs: first(50) }), 0).earlier).toBe(0);
+    const cut = runRows(ledger({ runs: first(53) }), 0);
+    expect(cut.rows).toHaveLength(50);
+    expect([cut.rows[0]!.run, cut.rows[49]!.run, cut.earlier]).toEqual([53, 4, 3]);
+    expect(runRows(ledger(), 0)).toEqual({ rows: [], earlier: 0 });
+  });
+
+  it("is read again while a member works or the ledger shown has a run still going", () => {
+    const ended = ledger({ runs: [run()] });
+    const going = ledger({ runs: [run(), run({ run: 2, outcome: "running", duration_ms: null })] });
+    expect([ledgerDue(null, false), ledgerDue(ended, false), ledgerDue(going, false), ledgerDue(ended, true), ledgerDue(null, true)]).toEqual([false, false, true, true, true]);
+  });
+});
+
+describe("jobs tab", () => {
+  const now = 100_000;
+  const running = (id: number): JobView => job({ id, state: "running", end: null });
+
+  it("words a job's state: running and for how long, or how it ended and how long it took", () => {
+    expect(jobState(job({ state: "running", started_ms: now - 75_000, end: null }), now)).toEqual({ text: "running 1m 15s", tone: "live" });
+    expect(jobState(job({ state: "running", started_ms: now + 500, end: null }), now)).toEqual({ text: "running 0.0s", tone: "live" });
+    expect(jobState(job({ end: end({ exit_code: 0, ms: 1200 }) }), now)).toEqual({ text: "exited 0 after 1.2s", tone: "plain" });
+    expect(jobState(job({ end: end({ exit_code: 2, ms: 61_000 }) }), now)).toEqual({ text: "exited 2 after 1m 1s", tone: "bad" });
+    expect(jobState(job({ end: end({ exit_code: null, ms: null }) }), now)).toEqual({ text: "exited ?", tone: "warn" });
+    expect(jobState(job({ end: end({ ended: "signalled", exit_code: null, signal: "SIGKILL", ms: 3000 }) }), now)).toEqual({ text: "killed by SIGKILL after 3.0s", tone: "bad" });
+    expect(jobState(job({ end: end({ ended: "signalled", exit_code: null }) }), now)).toEqual({ text: "killed by a signal after 1.2s", tone: "bad" });
+    expect(jobState(job({ end: end({ ended: "stopped", exit_code: null, stopped_by: "human", reason: "too slow", ms: 65_000 }) }), now)).toEqual({ text: "stopped by @human after 1m 5s", tone: "warn" });
+    expect(jobState(job({ end: end({ ended: "stopped", exit_code: null }) }), now)).toEqual({ text: "stopped by @? after 1.2s", tone: "warn" });
+    expect(jobState(job({ end: end({ ended: "timed_out", exit_code: null, ms: 600_000 }) }), now)).toEqual({ text: "stopped at its time limit after 10m 0s", tone: "warn" });
+    expect(jobState(job({ end: end({ ended: "lost", exit_code: null, ms: null }) }), now)).toEqual({ text: "ended while the daemon was not running", tone: "warn" });
+  });
+
+  it("gives a job's row: the command on one line and whole, whether it runs, and why it was stopped", () => {
+    expect(jobRow(job({ id: 7, owner: "w1", command: "npm test\n  --watch", state: "running", started_ms: now - 12_000, end: null }), now)).toEqual({
+      id: 7,
+      owner: "w1",
+      command: "npm test --watch",
+      full: "npm test\n  --watch",
+      running: true,
+      state: "running 12s",
+      tone: "live",
+      why: null,
+    });
+    const long = `sh -c '${"x".repeat(200)}'\necho done`;
+    expect(jobRow(job({ command: long, end: end({ ended: "stopped", exit_code: null, stopped_by: "lead", reason: "wrong folder" }) }), now)).toEqual({
+      id: 1,
+      owner: "lead",
+      command: `sh -c '${"x".repeat(112)}…`,
+      full: long,
+      running: false,
+      state: "stopped by @lead after 1.2s",
+      tone: "warn",
+      why: "wrong folder",
+    });
+  });
+
+  it("lists running jobs first, then ended ones, each newest first, at most 50, and counts the rest", () => {
+    // As job.list gives them: oldest first.
+    const jobs = [job({ id: 1 }), running(2), job({ id: 3 }), running(4), job({ id: 5 })];
+    expect(jobRows(jobs, now).rows.map((r) => r.id)).toEqual([4, 2, 5, 3, 1]);
+    expect(jobRows(jobs, now).earlier).toBe(0);
+    expect(runningJobs(jobs)).toBe(2);
+    const cut = jobRows([...Array.from({ length: 60 }, (_, i) => job({ id: i + 1 })), running(61)], now);
+    expect(cut.rows).toHaveLength(50);
+    expect([cut.rows[0]!.id, cut.rows[1]!.id, cut.rows[49]!.id, cut.earlier]).toEqual([61, 60, 12, 11]);
+    expect(jobRows([], now)).toEqual({ rows: [], earlier: 0 });
+    expect(runningJobs([])).toBe(0);
+  });
+
+  it("shows the end of a log, and says when output was left out, there is none yet, or the log is gone", () => {
+    const log = "/state/jobs/b3/j1.log";
+    const hover = "Its log file: /state/jobs/b3/j1.log";
+    expect(logView({ job: 1, text: "a\nb\n", cut: false, log }, false)).toEqual({ text: "a\nb", note: null, hover });
+    expect(logView({ job: 1, text: "b\nc", cut: true, log }, true)).toEqual({ text: "b\nc", note: "Earlier output is left out.", hover });
+    expect(logView({ job: 1, text: "", cut: false, log }, true)).toEqual({ text: "", note: "No output yet.", hover });
+    expect(logView({ job: 1, text: "", cut: false, log }, false)).toEqual({ text: "", note: "No output, or the log file is gone.", hover });
+    expect(logView({ job: 1, text: "", cut: false, log: null }, false)).toEqual({
+      text: "",
+      note: "The log is gone.",
+      hover: "The daemon removes a job's log once every member that started or joined the job was given the whole output, and when the board is archived.",
+    });
+    expect(LOG_LINES).toBe(200);
+  });
+
+  it("says that a job to stop had ended before", () => {
+    expect(alreadyEnded(job({ id: 9, end: end({ exit_code: 1, ms: 400 }) }), now)).toBe("j9 had already ended: exited 1 after 0.4s");
   });
 });

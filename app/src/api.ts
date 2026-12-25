@@ -95,6 +95,61 @@ export interface AttentionItem {
   text: string;
   /** For a hold: when the member goes on by itself; null when that is not known, or it is a post. */
   resumes_ms: number | null;
+/** The sum of a member's runs, or of the board's, in the ledger. */
+export interface LedgerTotals {
+  runs: number;
+  /** Model calls. */
+  calls: number;
+  /** Input tokens that were neither read from nor written to the cache. */
+  input: number;
+  cache_read: number;
+  cache_write: number;
+  output: number;
+  cost_usd_micros: number;
+  /** Time spent in runs; a run still going counts up to the read. */
+  duration_ms: number;
+}
+
+export interface LedgerRun {
+  handle: string;
+  run: number;
+  started_ms: number;
+  /** Null while the run is going. */
+  duration_ms: number | null;
+  cost_usd_micros: number;
+  /** `done`, `aborted`, `error`, `interrupted`, `held` (stopped at a usage limit) or `running`. */
+  outcome: string;
+  error: string | null;
+}
+
+/** `board.cost`: where a board's tokens, money and time went. Only what the app shows of it. */
+export interface BoardLedger {
+  board: number;
+  /** Every run, in the order they started. */
+  runs: LedgerRun[];
+  /** Each member that has run, with the sum of its runs. */
+  members: (LedgerTotals & { handle: string; driver: string | null; model: string | null })[];
+  total: LedgerTotals & { errors: number; interrupted: number; held: number };
+}
+
+/** A job of a board, from `job.list`: a command a member runs or ran. */
+export interface JobView {
+  id: number;
+  owner: string;
+  /** The command, cut at 1,000 characters by the daemon. */
+  command: string;
+  state: "running" | "ended";
+  started_ms: number;
+  /** How it ended; null while it runs. `ms`: how long it ran, null when that is not known. */
+  end: { ended: string; exit_code: number | null; signal: string | null; stopped_by: string | null; reason: string | null; ms: number | null } | null;
+}
+
+/** `job.read`: the end of a job's log. `cut`: earlier output was left out. `log`: its file, null once it was removed. */
+export interface JobLog {
+  job: number;
+  text: string;
+  cut: boolean;
+  log: string | null;
 }
 
 /** A `board.event` or `trace.event` notification. */

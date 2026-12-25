@@ -2,6 +2,7 @@
  * Pure helpers for what the app shows: no DOM, no Tauri, so they are tested on their own.
  */
 import type { AttentionItem } from "./api.ts";
+import type { BoardInfo, BoardLedger, JobLog, JobView, LedgerRun } from "./api.ts";
 
 export type TraceLineKind = "run" | "context" | "model" | "call" | "result" | "error" | "note";
 
@@ -323,4 +324,249 @@ export function nowNote(prev: NowNote | null, events: readonly Raw[]): NowNote |
     }
   }
   return note;
+}
+
+// ------------------------------------------------------------ the right column's tabs: cost and jobs
+
+export type Tab = "members" | "cost" | "jobs";
+
+/** The tabs, in the order they are shown. */
+export const TABS: readonly Tab[] = ["members", "cost", "jobs"];
+
+/** A tab's label. The Jobs tab carries the number of running jobs when there are any. */
+export function tabLabel(tab: Tab, runningJobs: number): string {
+  if (tab === "jobs") return runningJobs > 0 ? `Jobs ${runningJobs}` : "Jobs";
+  return tab === "cost" ? "Cost" : "Members";
+}
+
+/** A time span in short words, rounded down: 0.4s, 12s, 4m 5s, 1h 12m, 2d 3h. */
+export function duration(ms: number): string {
+  if (ms < 10_000) return `${(Math.floor(Math.max(0, ms) / 100) / 10).toFixed(1)}s`;
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+  if (s < 86_400) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+  return `${Math.floor(s / 86_400)}d ${Math.floor((s % 86_400) / 3600)}h`;
+}
+
+/** A part of a whole in whole percent, 0 to 100, rounded down: a bar's width. 0 when there is no whole. */
+export function share(part: number, whole: number): number {
+  return whole <= 0 ? 0 : Math.min(100, Math.max(0, Math.floor((part * 100) / whole)));
+}
+
+/** How many runs or jobs a tab lists; the rest are counted in a line under them. */
+export const MOST_ROWS = 50;
+
+/** The line under a list that was cut: "3 earlier runs". Null when nothing was left out. */
+export function earlier(n: number, what: "run" | "job"): string | null {
+  return n <= 0 ? null : `${count(n)} earlier ${what}${n === 1 ? "" : "s"}`;
+}
+
+const usd = (micros: number): string => money(micros / 1_000_000);
+const some = (n: number, what: string): string => `${count(n)} ${what}${n === 1 ? "" : "s"}`;
+
+/** How a run or a job stands, for its colour: going, ended well, ended in a way to look at, failed. */
+export type Tone = "live" | "plain" | "warn" | "bad";
+
+/** The board's total, as the Cost tab words it. */
+export interface CostTotal {
+  cost: string;
+  /** "12 runs · 240 model calls · 1h 4m in runs". */
+  line: string;
+  /** The runs that did not end well, when any: "2 failed · 1 interrupted · 1 held". */
+  odd: string | null;
+}
+
+export function costTotal(l: BoardLedger): CostTotal {
+  const t = l.total;
+  const odd = [...(t.errors > 0 ? [`${count(t.errors)} failed`] : []), ...(t.interrupted > 0 ? [`${count(t.interrupted)} interrupted`] : []), ...(t.held > 0 ? [`${count(t.held)} held`] : [])];
+  return {
+    cost: usd(t.cost_usd_micros),
+    line: `${some(t.runs, "run")} · ${some(t.calls, "model call")} · ${duration(t.duration_ms)} in runs`,
+    odd: odd.length > 0 ? odd.join(" · ") : null,
+  };
+}
+
+/** A board's budget, as the Cost tab words it. */
+export interface BudgetLine {
+  /** How much of it is spent, in whole percent: the bar's width. */
+  share: number;
+  spent: string;
+  /** What happens when it is spent, or that it is. */
+  note: string;
+  held: boolean;
+}
+
+/** Null for a board with no budget. The numbers are the daemon's (`BoardInfo.budget`), not sums of the ledger. */
+export function budgetLine(board: Pick<BoardInfo, "id" | "budget">): BudgetLine | null {
+  const b = board.budget;
+  if (b === undefined || b === null) return null;
+  return {
+    share: share(b.spent_usd_micros, b.limit_usd_micros),
+    spent: `${usd(b.spent_usd_micros)} of the ${usd(b.limit_usd_micros)} budget spent`,
+    note: b.held ? `It is spent, so no new run starts. Raise it with: daemon board budget b${board.id} <usd>` : "No new run starts once it is spent.",
+    held: b.held,
+  };
+}
+
+/** One member that has run, as the Cost tab words it. */
+export interface CostRow {
+  handle: string;
+  model: string;
+  runs: string;
+  /** Model calls. */
+  calls: string;
+  /** Tokens the model read: input, cache-read and cache-write together; `readParts` has the three apart. */
+  read: string;
+  readParts: string;
+  /** Tokens the model wrote. */
+  written: string;
+  cost: string;
+  time: string;
+  /** Its share of the board's cost, in whole percent: the bar's width, and the bar's hover text. */
+  share: number;
+  shareText: string;
+}
+
+export function costRows(l: BoardLedger): CostRow[] {
+  const exact = (n: number): string => n.toLocaleString("en-US");
+  return l.members.map((m) => {
+    const part = share(m.cost_usd_micros, l.total.cost_usd_micros);
+    return {
+      handle: m.handle,
+      model: m.model === null ? "no model call yet" : modelLabel(m.driver, m.model),
+      runs: count(m.runs),
+      calls: count(m.calls),
+      read: count(m.input + m.cache_read + m.cache_write),
+      readParts: `input ${exact(m.input)} · cache read ${exact(m.cache_read)} · cache write ${exact(m.cache_write)}`,
+      written: count(m.output),
+      cost: usd(m.cost_usd_micros),
+      time: duration(m.duration_ms),
+      share: part,
+      shareText: `${part}% of the board's cost`,
+    };
+  });
+}
+
+/** One run, as the Cost tab words it. */
+export interface RunRow {
+  handle: string;
+  run: number;
+  /** How it ended, in the daemon's word: `done`, `aborted`, `error`, `interrupted`, `held`, or `running`. */
+  outcome: string;
+  tone: Tone;
+  /** The error's text, for the hover text; a held run has the usage limit's message here. */
+  error: string | null;
+  cost: string;
+  time: string;
+  started: string;
+}
+
+/** `now`: when the ledger was read. A run still going is timed up to then. */
+export function runRow(r: LedgerRun, now: number): RunRow {
+  return {
+    handle: r.handle,
+    run: r.run,
+    outcome: r.outcome,
+    tone: r.outcome === "running" ? "live" : r.outcome === "done" ? "plain" : r.outcome === "error" ? "bad" : "warn",
+    error: r.error,
+    cost: usd(r.cost_usd_micros),
+    time: duration(r.duration_ms ?? Math.max(0, now - r.started_ms)),
+    started: clock(r.started_ms, now),
+  };
+}
+
+/** The runs newest first, at most 50, and how many earlier ones are left out. */
+export function runRows(l: BoardLedger, now: number): { rows: RunRow[]; earlier: number } {
+  const newest = [...l.runs].reverse();
+  return { rows: newest.slice(0, MOST_ROWS).map((r) => runRow(r, now)), earlier: Math.max(0, newest.length - MOST_ROWS) };
+}
+
+/**
+ * Whether the Cost tab reads the ledger again when its 10 s are over. `worked`: a member works, or
+ * was seen working since the last read, so a run shorter than the 10 s is not missed. A ledger that
+ * shows a run still going is read again too: once nobody works, that run's end would never show.
+ */
+export function ledgerDue(shown: BoardLedger | null, worked: boolean): boolean {
+  return worked || (shown !== null && shown.runs.some((r) => r.outcome === "running"));
+}
+
+/**
+ * How a job stands, in the words of `daemon job list`: running and for how long, or how it ended
+ * and how long it took. `now`: when the list was read.
+ */
+export function jobState(j: JobView, now: number): { text: string; tone: Tone } {
+  if (j.end === null) return { text: `running ${duration(Math.max(0, now - j.started_ms))}`, tone: "live" };
+  const after = j.end.ms === null ? "" : ` after ${duration(j.end.ms)}`;
+  switch (j.end.ended) {
+    case "exited":
+      return { text: `exited ${j.end.exit_code ?? "?"}${after}`, tone: j.end.exit_code === 0 ? "plain" : j.end.exit_code === null ? "warn" : "bad" };
+    case "signalled":
+      return { text: `killed by ${j.end.signal ?? "a signal"}${after}`, tone: "bad" };
+    case "stopped":
+      return { text: `stopped by @${j.end.stopped_by ?? "?"}${after}`, tone: "warn" };
+    case "timed_out":
+      return { text: `stopped at its time limit${after}`, tone: "warn" };
+    default:
+      return { text: "ended while the daemon was not running", tone: "warn" };
+  }
+}
+
+/** One job, as the Jobs tab words it. */
+export interface JobRow {
+  id: number;
+  owner: string;
+  /** The command on one line, cut with an ellipsis; `full` is all of it, for the hover text. */
+  command: string;
+  full: string;
+  running: boolean;
+  state: string;
+  tone: Tone;
+  /** The reason given when it was stopped: the hover text of its state. */
+  why: string | null;
+}
+
+export function jobRow(j: JobView, now: number): JobRow {
+  const s = jobState(j, now);
+  return { id: j.id, owner: j.owner, command: oneLine(j.command, 120), full: j.command, running: j.state === "running", state: s.text, tone: s.tone, why: j.end?.reason ?? null };
+}
+
+/** Running jobs first, then the ended ones, each newest first (by number); at most 50, and how many are left out. */
+export function jobRows(jobs: readonly JobView[], now: number): { rows: JobRow[]; earlier: number } {
+  const newest = [...jobs].sort((a, b) => b.id - a.id);
+  const order = [...newest.filter((j) => j.state === "running"), ...newest.filter((j) => j.state !== "running")];
+  return { rows: order.slice(0, MOST_ROWS).map((j) => jobRow(j, now)), earlier: Math.max(0, order.length - MOST_ROWS) };
+}
+
+export function runningJobs(jobs: readonly JobView[]): number {
+  return jobs.filter((j) => j.state === "running").length;
+}
+
+/** What is said when a job to stop had ended before, in the words of `daemon job stop`. */
+export function alreadyEnded(j: JobView, now: number): string {
+  return `j${j.id} had already ended: ${jobState(j, now).text}`;
+}
+
+/** How many lines of a job's log the Jobs tab reads. */
+export const LOG_LINES = 200;
+
+/** The end of a job's log, as the block under the job shows it. */
+export interface LogView {
+  /** The text, without the newline that ends it; empty when there is none. */
+  text: string;
+  /** Why there is no text, or that earlier output was left out. Null: nothing to say. */
+  note: string | null;
+  /** The hover text: where the log file is, or why there is none. */
+  hover: string;
+}
+
+/**
+ * `running`: the job ran when its log was read. The daemon reads a file that is gone as empty, so
+ * an ended job's empty log may be either; only a log it has removed itself is known to be gone.
+ */
+export function logView(r: JobLog, running: boolean): LogView {
+  if (r.log === null) return { text: "", note: "The log is gone.", hover: "The daemon removes a job's log once every member that started or joined the job was given the whole output, and when the board is archived." };
+  const hover = `Its log file: ${r.log}`;
+  if (r.text !== "") return { text: r.text.endsWith("\n") ? r.text.slice(0, -1) : r.text, note: r.cut ? "Earlier output is left out." : null, hover };
+  return { text: "", note: running ? "No output yet." : "No output, or the log file is gone.", hover };
 }

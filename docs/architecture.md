@@ -91,6 +91,11 @@ methods as the CLI, over the network door.
 | `app/src/folders.ts` | The folder picker: walk folders, filter, choose |
 | `app/src/dom.ts` | The tiny `h()` element helper the screens share |
 | `app/src/view.ts` | Pure helpers: trace events as plain lines, cost, model labels, default wake, breadcrumbs, list multi-select, and for what waits for the human: an item's line, "ago", the count per board, the `through` per board of "Seen all", who an answer to a waiting post wakes, the window title (unit-tested) |
+| `app/src/main.ts`, `style.css` | The screens: boards, threads, feed, composer with wake chips, members (add, retire), a member's live diary; the right column's open tab, and the calls and timers that read the Cost and Jobs tabs |
+| `app/src/panels.ts` | The right column's tab bar and its Cost and Jobs tabs, built from what `board.cost`, `job.list` and `job.read` returned; `put` brings the column up to date in place, changing only what differs (unit-tested against a stand-in for the DOM) |
+| `app/src/folders.ts` | The folder picker: walk folders, filter, choose |
+| `app/src/dom.ts` | The tiny `h()` element helper the screens share |
+| `app/src/view.ts` | Pure helpers: trace events as plain lines, cost, model labels, default wake, breadcrumbs, list multi-select; a board's ledger and jobs as the Cost and Jobs tabs word them: durations, shares, the order, the cut at 50, a job's state, a log's end (unit-tested) |
 | `app/scripts/start.sh` | `npm start`: starts the daemon if needed, then the window |
 | `app/src/e2e.ts`, `app/scripts/e2e.sh` | The self-test that drives the real window against the real daemon (`DAEMON_APP_E2E=1`) |
 
@@ -660,7 +665,7 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     call's result and is not sent it again; its starter, when that is someone else, is. A job
     that had ended already is reported as it ended, and nothing is written.
   - **The human's job control** (RPC `job.list`, `job.read`, `job.stop`; `daemon job list|read|stop`;
-    the app has none). `job.list` (`BoardRuntime.jobList`) gives a board's running jobs, or with
+    the app's Jobs tab). `job.list` (`BoardRuntime.jobList`) gives a board's running jobs, or with
     `all` the ended ones too, oldest first: id, owner, command, folder, state, pid, start, log,
     whether its starter still waits for it, who joined it, and how it ended. `job.read`
     (`jobLog`) gives the end of a job's log: its last 64 KiB, or `bytes` up to 4 MiB, and of those
@@ -1183,9 +1188,11 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   `post` and `addMember` are refused. `board.restore` appends `restored {by}` and schedules again, so
   interrupted members resume. Nothing is deleted; `BoardInfo.archived` comes from the fold, so it
   survives a restart. `daemon board list` hides archived boards unless `--all`.
-- **Ledger** (`ledger.ts`, RPC `board.cost`, CLI `daemon board cost <board> [--json]`): where a
-  board's tokens, money and time went. It is a pure reading of the members' traces, so it keeps no
-  state of its own and is right after a crash.
+- **Ledger** (`ledger.ts`, RPC `board.cost`, CLI `daemon board cost <board> [--json]`, the app's
+  Cost tab): where a board's tokens, money and time went. It is a pure reading of the members'
+  traces, so it keeps no state of its own and is right after a crash. Every read goes through
+  every member's whole trace, so the app does not read it with its 2 s refresh: only while its
+  Cost tab is open, when the tab opens, on Refresh, and every 10 s while a run is going.
   - One line per run: member, driver, model, model calls, tool calls answered and how many of those
     failed (`tool_result.is_error`, counted for the run that is open), input, cache-write, cache-read and output
     tokens, cost, duration, and how it ended (`done`, `error`, `interrupted`, `held` at a usage
@@ -2486,3 +2493,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-25 | Tab completion: `daemon board restore` is offered the archived boards (`daemon __complete archived`), not the open ones; the script joins the pieces bash cuts a line into at `=`, `:` and `@` before it counts arguments, so a board id is offered after `--model a/b:free` and `--wake @w1`; the test also holds every flag the parser's source declares to the table, and each command line to refusing the flags the table does not give it |
 | 2026-12-25 | `daemon attention`: the `answer:` line leaves `--wake` out when the member that asked has been retired since (`from_retired` on each item), and `daemon attention clear <board>` says `not found` with exit 1 for a board that is not there |
 | 2026-12-25 | `daemon recap` no longer says `finished` of a board that has a run to come: one with a job that still runs is `working`, and one whose spent budget holds a run back is `on hold`. The daemon's `[budget]` post stops counting as `waits for you` once a budget has been set since |
+| 2026-12-25 | The desktop app's right column has tabs: `Members`, `Cost` (the ledger of `board.cost`: the total with the budget, a card a member, the newest 50 runs; read when the tab opens, on Refresh and every 10 s while a run is going) and `Jobs` (`job.list`, the end of a job's log with `job.read`, Stop in two clicks with `job.stop`; read every 2 s and at a `job_*` event while the tab is open, else only the count of running jobs). The tabs are in the new `app/src/panels.ts`, their wording in `app/src/view.ts`. No daemon change |
