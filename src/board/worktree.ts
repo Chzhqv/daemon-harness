@@ -147,7 +147,8 @@ export async function branchState(w: WorktreeInfo): Promise<BranchState | null> 
     git(w.repo, ["rev-parse", "--verify", "--quiet", `refs/heads/${w.branch}`]),
     git(w.repo, ["rev-parse", "--abbrev-ref", "HEAD"]),
     git(w.repo, ["rev-list", "--count", `HEAD..refs/heads/${w.branch}`]),
-    path === null ? null : git(path, ["status", "--porcelain"]),
+    // Every untracked file, not a new folder as one line: the count is of files, as `board.changes` lists them.
+    path === null ? null : git(path, ["status", "--porcelain", "--untracked-files=all"]),
     path === null ? null : diskBytes(path),
   ]);
   if (path === null && !exists.ok) return null;

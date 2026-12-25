@@ -1246,15 +1246,20 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   and discards the worktree and its branch, in which nobody has worked. A worktree that a crash left
   before its member was added is removed by the next spawn of that handle when it is clean and merged.
 - **Branches.** `board.branches` reads git and `du` for each member with a recorded worktree and changes
-  nothing. `ahead` counts the commits the main worktree's branch does not have. The CLI prints it
-  (`daemon board branches`) and the app's Branches tab shows it.
+  nothing. `ahead` counts the commits the main worktree's branch does not have; `uncommitted` counts
+  files, each file of a new folder (`--untracked-files=all`), as `board.changes` lists them. The CLI
+  prints it (`daemon board branches`) and the app's Branches tab shows it.
 - **Changes** (`changes.ts`). `board.changes {board, handle}` says what one member's branch and worktree
   hold, the member retired or not: the commits the main checkout's HEAD does not have (newest first, at
   most 50) and every file that differs between the merge base with that HEAD and what the worktree
   holds now (in path order, at most 200), each list with the count of what was cut. A file is added,
   changed, deleted or renamed, with its line counts, and says whether a commit on the branch touches it
   and whether the worktree has it uncommitted. An untracked file is read to count its lines, up to
-  1 MB; an ignored one is not listed. A file that was committed and then changed back in the worktree
+  1 MB (a larger one, a repository inside the worktree and a file that cannot be read are "not
+  counted", not "binary"); an ignored one is not listed. While the folder is there, the commits and
+  the files are those of what it has checked out: when the member switched it to another branch or
+  a detached commit, `elsewhere` names that, since merging the member's branch does not bring them.
+  The Branches card still counts the member's own branch, so it may show no **Changes** button then. A file that was committed and then changed back in the worktree
   does not differ, so it is not listed, though a merge would bring the committed version. With the
   folder gone, the branch alone answers. Nothing is written: the comparison is `git diff-index`, which
   does not refresh the index, and `git status` runs with `--no-optional-locks`. Names are read with

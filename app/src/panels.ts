@@ -229,6 +229,7 @@ function changesBlock(open: OpenChanges): HTMLElement {
   const more = (text: string | null): Child => (text !== null ? h("div", { class: "muted" }, text) : null);
   return box(
     h("div", { class: "muted" }, h("span", {}, v.total), v.uncommitted !== null ? h("span", {}, " · ", h("span", { class: "tone-warn" }, UNCOMMITTED_MARK), ` ${v.uncommitted}`) : null),
+    v.elsewhere !== null ? h("div", { class: "tone-warn change-error", dataset: { e2e: "changes-elsewhere" } }, v.elsewhere) : null,
     v.commits.length + v.files.length > 0
       ? h(
           "div",

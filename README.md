@@ -321,7 +321,8 @@ When the board's directory is a git repository, a worker can get its own checkou
   not committed, its size on disk, and the command that merges it.
 - `daemon board changes <board> <handle>` lists what one of them holds: the commits not merged yet, and
   each file with its state (A, M, D or R), its lines added and removed, and `(uncommitted)` when the
-  worktree has changes to it that are not committed. It changes nothing.
+  worktree has changes to it that are not committed. It changes nothing. When the member switched its
+  worktree to another branch, it lists what the worktree holds and says so.
 - A new worktree holds only what git tracks, so each one would install its own packages. A project can
   name a command that is run in each new worktree, before its worker starts, for example to share them:
 

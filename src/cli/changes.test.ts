@@ -107,7 +107,11 @@ it("prints the commits, the files and the totals, of a retired member too, and t
 
 it("says how much a cut list leaves out, and which file was too large to count", () => {
   const file = { path: "f", state: "added" as const, added: 4, removed: 0, committed: true, uncommitted: false };
-  expect(renderChanges({ handle: "w1", branch: "x", target: "main", commits: [{ sha: "0123456789", subject: "s", at_ms: 0 }], commits_more: 2, files: [file, { ...file, path: "big", added: null, uncommitted: true }], files_more: 12 })).toEqual([
+  expect(renderChanges({ handle: "w1", branch: "x", elsewhere: "feature", target: "main", commits: [], commits_more: 0, files: [], files_more: 0 })).toEqual([
+    "@w1  x  nothing differs from main",
+    "the worktree is on feature, not on x: this is what the worktree holds, and merging x does not bring it",
+  ]);
+  expect(renderChanges({ handle: "w1", branch: "x", elsewhere: null, target: "main", commits: [{ sha: "0123456789", subject: "s", at_ms: 0 }], commits_more: 2, files: [file, { ...file, path: "big", added: null, uncommitted: true }], files_more: 12 })).toEqual([
     "@w1  x  into main",
     "commits:",
     "  0123456  1970-01-01  s",

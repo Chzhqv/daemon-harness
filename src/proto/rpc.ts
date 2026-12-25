@@ -233,6 +233,8 @@ function boardMethods() {
       result: z.looseObject({
         handle: HandleSchema,
         branch: z.string(),
+        /** What the worktree has checked out when that is not `branch`; the commits and files are then the worktree's. */
+        elsewhere: z.string().nullable(),
         target: z.string(),
         commits: z.array(z.looseObject({ sha: z.string(), subject: z.string(), at_ms: MillisSchema })),
         commits_more: CountSchema,

@@ -404,6 +404,7 @@ describe("the Branches tab's elements", () => {
   const changes: BranchChanges = {
     handle: "w1",
     branch: "daemon/b1-w1",
+    elsewhere: null,
     target: "main",
     commits: [{ sha: "0123456789abcdef", subject: "Add a cart", at_ms: 0 }],
     commits_more: 0,

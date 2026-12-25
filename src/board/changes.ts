@@ -6,7 +6,7 @@
  * parse it are pure.
  */
 import { existsSync } from "node:fs";
-import { lstat, open } from "node:fs/promises";
+import { lstat, open, readlink } from "node:fs/promises";
 import { join } from "node:path";
 import { git, WorktreeError, type WorktreeInfo } from "./worktree.js";
 
@@ -31,7 +31,10 @@ export interface ChangedFile {
   /** The path it had before; only for "renamed". */
   from?: string;
   state: "added" | "changed" | "deleted" | "renamed";
-  /** Lines added and removed. Both null for a binary file; `added` alone null for an untracked file too large to count. */
+  /**
+   * Lines added and removed. Both null for a binary file; `added` alone null for an untracked file
+   * that was not counted: too large, not a file (a repository inside the worktree) or not readable.
+   */
   added: number | null;
   removed: number | null;
   /** A commit on the branch touches it. */
@@ -42,6 +45,12 @@ export interface ChangedFile {
 
 export interface BranchChanges {
   branch: string;
+  /**
+   * What the worktree has checked out when that is not `branch`: another branch's name, or "a
+   * detached commit (…)". The commits and files are then those of the worktree, and merging
+   * `branch` does not bring them. Null: the worktree is on `branch`, or is gone.
+   */
+  elsewhere: string | null;
   target: string;
   commits: BranchCommit[];
   commits_more: number;
@@ -152,7 +161,12 @@ export async function branchChanges(w: WorktreeInfo): Promise<BranchChanges> {
     git(w.repo, ["rev-parse", "--verify", "--quiet", `refs/heads/${w.branch}`]),
   ]);
   if (!branch.ok && path === null) throw new WorktreeError(`the worktree and its branch ${w.branch} are gone`);
-  const tip = branch.ok ? branch.out : await must(path!, ["rev-parse", "--verify", "HEAD"]);
+  // While the worktree is there, everything is said of what it has checked out: its commits and
+  // its files. That is the member's branch unless the member switched away from it, and then the
+  // answer says where it is, for the commits of the two are not the same.
+  const here = path === null ? null : await Promise.all([must(path, ["rev-parse", "--verify", "HEAD"]), git(path, ["symbolic-ref", "--quiet", "--short", "HEAD"])]);
+  const tip = here === null ? branch.out : here[0];
+  const on = here === null ? w.branch : here[1].ok ? here[1].out : `a detached commit (${here[0].slice(0, 7)})`;
   // No common commit: from the one the branch was made at.
   const base = (await git(w.repo, ["merge-base", head, tip])).out || w.base;
   const range = `${head}..${tip}`;
@@ -186,7 +200,7 @@ export async function branchChanges(w: WorktreeInfo): Promise<BranchChanges> {
     }),
   );
   const commits = parseCommits(log);
-  return { branch: w.branch, target, commits, commits_more: Math.max(0, Number(count) - commits.length), files: listed, files_more: files.length - listed.length };
+  return { branch: w.branch, elsewhere: on === w.branch ? null : on, target, commits, commits_more: Math.max(0, Number(count) - commits.length), files: listed, files_more: files.length - listed.length };
 }
 
 /**
@@ -215,8 +229,19 @@ export function changedFiles(entries: readonly DiffEntry[], same: ReadonlySet<st
 /** Those of `entries` whose file in the worktree holds what it held before. `hash-object` without `-w` stores nothing. */
 async function sameAsBlob(cwd: string, entries: readonly DiffEntry[]): Promise<Set<string>> {
   const same = new Set<string>();
-  for (let i = 0; i < entries.length; i += PATHS_AT_ONCE) {
-    const some = entries.slice(i, i + PATHS_AT_ONCE);
+  // `hash-object` reads through a link, and one path it cannot read fails the whole call: only
+  // files go to it. A link is the same when it points where the blob says; anything else is not.
+  const kinds = await Promise.all(entries.map((e) => lstat(join(cwd, e.path)).then((s) => (s.isSymbolicLink() ? "link" : s.isFile() ? "file" : "other"), () => "other")));
+  await Promise.all(
+    entries.map(async (e, n) => {
+      if (kinds[n] !== "link") return;
+      const [target, blob] = await Promise.all([readlink(join(cwd, e.path)).catch(() => null), git(cwd, ["cat-file", "blob", e.oid])]);
+      if (target !== null && blob.ok && blob.out === target.trim()) same.add(e.path);
+    }),
+  );
+  const regular = entries.filter((_, n) => kinds[n] === "file");
+  for (let i = 0; i < regular.length; i += PATHS_AT_ONCE) {
+    const some = regular.slice(i, i + PATHS_AT_ONCE);
     const r = await git(cwd, ["hash-object", "--", ...some.map((e) => e.path)]);
     // A file that went meanwhile fails the call: these are then listed as changed.
     const oids = r.ok ? r.out.split("\n") : [];
@@ -239,7 +264,7 @@ async function untrackedLines(file: string): Promise<Pick<ChangedFile, "added" |
     const stat = await lstat(file);
     // Git keeps a link as the path it points to, which is one line.
     if (stat.isSymbolicLink()) return { added: 1, removed: 0 };
-    if (!stat.isFile()) return { added: null, removed: null }; // a repository inside the worktree
+    if (!stat.isFile()) return { added: null, removed: 0 }; // a repository inside the worktree: not counted
     const handle = await open(file, "r");
     try {
       const buffer = Buffer.alloc(Math.min(stat.size, COUNT_MAX_BYTES));
@@ -255,6 +280,6 @@ async function untrackedLines(file: string): Promise<Pick<ChangedFile, "added" |
       await handle.close();
     }
   } catch {
-    return { added: null, removed: null }; // it went meanwhile, or may not be read
+    return { added: null, removed: 0 }; // it went meanwhile, or may not be read: not counted
   }
 }

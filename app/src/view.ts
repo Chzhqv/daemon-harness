@@ -598,6 +598,8 @@ export interface ChangesView {
   total: string;
   /** "1 not committed", beside the mark that such a file has. Null: none. */
   uncommitted: string | null;
+  /** That the worktree is not on the member's branch, so the list is the worktree's. Null: it is. */
+  elsewhere: string | null;
   commits: { sha: string; subject: string }[];
   /** "and 3 more commits", "and 12 more files". Null: the list is whole. */
   moreCommits: string | null;
@@ -634,6 +636,7 @@ export function changesView(c: BranchChanges): ChangesView {
     total: c.commits.length === 0 && c.files.length === 0 ? `Nothing differs from ${c.target}.` : `${some(c.commits.length + c.commits_more, "commit")} · ${some(c.files.length + c.files_more, "file")}`,
     // Of a list that was cut, only the marks that are listed are known.
     uncommitted: loose === 0 ? null : `${count(loose)}${c.files_more > 0 ? " of those listed" : ""} not committed`,
+    elsewhere: c.elsewhere === null ? null : `The worktree is on ${c.elsewhere}, not on ${c.branch}: this is what the worktree holds, and merging ${c.branch} does not bring it.`,
     commits: c.commits.map((k) => ({ sha: k.sha.slice(0, 7), subject: k.subject })),
     moreCommits: more(c.commits_more, "commit"),
     files: c.files.map(fileRow),

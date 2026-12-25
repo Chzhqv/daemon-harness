@@ -320,8 +320,10 @@ const pathText = (path: string): string => (/[\x00-\x1f\x7f]/.test(path) ? JSON.
 /** `daemon board changes`, as lines: the branch, its commits, its files and the totals. */
 export function renderChanges(c: Result<"board.changes">): string[] {
   const head = `@${c.handle}  ${c.branch}`;
-  if (c.commits.length === 0 && c.files.length === 0) return [`${head}  nothing differs from ${c.target}`];
-  const out = [`${head}  into ${c.target}`];
+  // The member switched its worktree away from its branch: what follows is the worktree's.
+  const elsewhere = c.elsewhere === null ? [] : [`the worktree is on ${oneLine(c.elsewhere)}, not on ${c.branch}: this is what the worktree holds, and merging ${c.branch} does not bring it`];
+  if (c.commits.length === 0 && c.files.length === 0) return [`${head}  nothing differs from ${c.target}`, ...elsewhere];
+  const out = [`${head}  into ${c.target}`, ...elsewhere];
   if (c.commits.length > 0) out.push("commits:");
   for (const k of c.commits) out.push(`  ${k.sha.slice(0, 7)}  ${new Date(k.at_ms).toISOString().slice(0, 10)}  ${oneLine(k.subject)}`);
   if (c.commits_more > 0) out.push(`  and ${c.commits_more} more commit(s)`);

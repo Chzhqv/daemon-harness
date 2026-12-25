@@ -416,10 +416,12 @@ describe("the Branches tab", () => {
 
   it("words what a branch changed: the totals, each file's state, lines and mark, and what was cut", () => {
     const file: ChangedFile = { path: "a.ts", state: "changed", added: 3, removed: 1, committed: true, uncommitted: false };
-    const changes: BranchChanges = { handle: "w1", branch: "daemon/b1-w1", target: "main", commits: [{ sha: "0123456789", subject: "Add a cart", at_ms: 0 }], commits_more: 0, files: [file], files_more: 0 };
+    const changes: BranchChanges = { handle: "w1", branch: "daemon/b1-w1", elsewhere: null, target: "main", commits: [{ sha: "0123456789", subject: "Add a cart", at_ms: 0 }], commits_more: 0, files: [file], files_more: 0 };
+    expect(changesView({ ...changes, elsewhere: "feature" }).elsewhere).toBe("The worktree is on feature, not on daemon/b1-w1: this is what the worktree holds, and merging daemon/b1-w1 does not bring it.");
     expect(changesView(changes)).toEqual({
       total: "1 commit · 1 file",
       uncommitted: null,
+      elsewhere: null,
       commits: [{ sha: "0123456", subject: "Add a cart" }],
       moreCommits: null,
       files: [{ letter: "M", tone: "plain", path: "a.ts", lines: "+3 −1", uncommitted: false, hover: "changed, committed: a.ts" }],

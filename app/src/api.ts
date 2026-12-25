@@ -162,6 +162,8 @@ export interface BranchView {
 export interface BranchChanges {
   handle: string;
   branch: string;
+  /** What the worktree has checked out when that is not `branch`: the commits and files are then the worktree's. */
+  elsewhere: string | null;
   target: string;
   /** Newest first. The daemon cuts both lists and says how many more there are. */
   commits: { sha: string; subject: string; at_ms: number }[];

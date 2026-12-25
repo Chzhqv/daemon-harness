@@ -7,7 +7,7 @@ import { chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, unlink, utimes, wr
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { branchChanges, changedFiles, parseCommits, parseDiff, parseNames, parseStatus, type DiffEntry } from "./changes.js";
-import { createWorktree, type WorktreeInfo } from "./worktree.js";
+import { branchState, createWorktree, type WorktreeInfo } from "./worktree.js";
 
 const z = (...fields: string[]): string => fields.map((f) => `${f}\0`).join("");
 const A = "a".repeat(40);
@@ -97,7 +97,7 @@ describe("a member's branch in a real repository", () => {
   });
 
   it("says that nothing differs of a new worktree", async () => {
-    expect(await branchChanges(w)).toEqual({ branch: "daemon/b1/w1", target: "main", commits: [], commits_more: 0, files: [], files_more: 0 });
+    expect(await branchChanges(w)).toEqual({ branch: "daemon/b1/w1", elsewhere: null, target: "main", commits: [], commits_more: 0, files: [], files_more: 0 });
   });
 
   it("lists the commits newest first, and the files committed, not committed and both", async () => {
@@ -174,7 +174,7 @@ describe("a member's branch in a real repository", () => {
     await symlink("/nowhere", inTree("link"));
     await mkdir(inTree("nested"));
     git(inTree("nested"), "init", "-q");
-    expect(await brief()).toEqual(["added binary +null -null u", "added empty +0 -0 u", "added large +null -0 u", "added limit +1 -0 u", "added link +1 -0 u", "added nested/ +null -null u"]);
+    expect(await brief()).toEqual(["added binary +null -null u", "added empty +0 -0 u", "added large +null -0 u", "added limit +1 -0 u", "added link +1 -0 u", "added nested/ +null -0 u"]);
   });
 
   it("shows a file that git no longer tracks but the folder still has once, and only when it differs", async () => {
@@ -226,6 +226,40 @@ describe("a member's branch in a real repository", () => {
     expect([r.commits.length, r.commits[0]!.subject, r.commits[49]!.subject, r.commits_more]).toEqual([50, "c51", "c2", 2]);
     expect([r.files.length, r.files[0]!.path, r.files[199]!.path, r.files_more]).toEqual([200, "f000", "f199", 3]);
     expect(r.files.every((f) => f.added === 1)).toBe(true);
+  });
+
+  it("says where the worktree is when the member switched it off its branch, and lists what the worktree holds", async () => {
+    git(w.path, "switch", "-q", "-c", "feature");
+    await writeFile(inTree("a.txt"), "mine\n");
+    git(w.path, "commit", "-qam", "on another branch");
+    const there = await branchChanges(w);
+    expect([there.branch, there.elsewhere, there.commits.map((c) => c.subject)]).toEqual(["daemon/b1/w1", "feature", ["on another branch"]]);
+    expect(await brief()).toEqual(["changed a.txt +1 -2 c"]);
+
+    git(w.path, "switch", "-q", "--detach");
+    expect((await branchChanges(w)).elsewhere).toBe(`a detached commit (${git(w.path, "rev-parse", "--short=7", "HEAD")})`);
+    git(w.path, "switch", "-q", "daemon/b1/w1");
+    expect([(await branchChanges(w)).elsewhere, await brief()]).toEqual([null, []]);
+  });
+
+  it("reads a link that git no longer tracks as the link it is, and one that leads nowhere spoils nothing", async () => {
+    await symlink("a.txt", join(repo, "link"));
+    await symlink("a.txt", join(repo, "moved"));
+    await symlink("nowhere", join(repo, "dangling"));
+    git(repo, "add", ".");
+    git(repo, "commit", "-q", "-m", "links");
+    git(w.path, "merge", "-q", "main");
+    git(w.path, "rm", "-q", "--cached", "link", "moved", "dangling", "image");
+    await unlink(inTree("moved"));
+    await symlink("b.txt", inTree("moved"));
+    expect((await branchChanges(w)).files.map((f) => [f.state, f.path])).toEqual([["changed", "moved"]]);
+  });
+
+  it("counts the files not committed as the branch's card does: each file of a new folder", async () => {
+    await mkdir(inTree("cart"));
+    for (const name of ["a", "b", "c"]) await writeFile(inTree(`cart/${name}`), "x\n");
+    expect((await branchState(w))?.uncommitted).toBe(3);
+    expect((await branchChanges(w)).files.filter((f) => f.uncommitted)).toHaveLength(3);
   });
 
   it("says what git said when it fails", async () => {
