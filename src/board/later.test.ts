@@ -240,6 +240,31 @@ describe("A. a later post is made at its time", () => {
     await advance(1);
     expect(fires(b)).toEqual([{ later: 1, slot: due, at: T0 + 11 * HOUR + LATER_CHECK_MS, body: "after the night" }]);
   });
+
+  it("so too when the board's timer was set before it, for a wait's time limit hours away: the timer is set again, short", async () => {
+    // w1 works for as long as the test runs, and the lead waits for it, five hours at most.
+    let release!: () => void;
+    fake.enqueueFor("You are @w1", { text: "still at it", hold: new Promise<void>((r) => (release = r)) });
+    fake.enqueueFor("You are @lead", { toolCalls: [{ id: "c1", name: "board_pass", arguments: { await: { members: ["w1"], timeout: 5 * HOUR } } }] }, { text: "waiting" });
+    const b = hub.create({ cwd: work });
+    b.addMember({ handle: "w1", permission: "worker" });
+    b.post({ author: "human", thread: "general", body: "w1: the long task. lead: wait for it.", wake: ["w1", "lead"] });
+    // The lead's run is over and w1's is held: from here on nothing on the board schedules it but the timer.
+    await until(() => settled(b, "lead") === 1 && typeof b.fold.waits.get("lead")?.deadline === "number", "the lead's wait with its time limit");
+    await advance(50);
+    // The later post is due after the wait's limit, so the nearest time the timer waits for stays the same.
+    const set = Date.now();
+    const due = set + 6 * HOUR;
+    expect(b.fold.waits.get("lead")!.deadline).toBeLessThan(due);
+    b.later({ by: "human", thread: "general", body: "after the night", dueMs: due });
+    await turn();
+    vi.setSystemTime(set + 7 * HOUR);
+    await advance(LATER_CHECK_MS - 1);
+    expect(fires(b)).toEqual([]);
+    await advance(1);
+    expect(fires(b)).toEqual([{ later: 1, slot: due, at: set + 7 * HOUR + LATER_CHECK_MS, body: "after the night" }]);
+    release();
+  });
 });
 
 describe("B. cancel, and an archived board", () => {
