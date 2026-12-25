@@ -1790,6 +1790,8 @@ daemon trace <board> <handle> [--follow] [--json]
 daemon job list <board> [--all] [--json]  ·  daemon job read <board> <job> [--lines <n>]  ·  daemon job stop <board> <job> [--reason <text>]
 daemon setup  ·  daemon setup claude [--remove]     # the session plugin, for this user
 daemon backup [--out <dir>] [--keep <n>] [--json]  ·  daemon backup list [--out <dir>] [--json]  ·  daemon backup verify <file>     # no daemon needed
+daemon doctor [--json]                              # checks this install; changes nothing
+daemon completion bash                       # prints the tab completion script for bash
 daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     (milestone-1 threads)
 ```
 
@@ -1804,9 +1806,6 @@ integrity check's lines, SQLite's error, `no such file`, or `not a daemon databa
 the tables. A backup that fails exits 1 with `daemon backup: <reason>` (`no database at <file>:
 nothing to back up`, `cannot copy <file>: …`, `the copy of <file> failed its check and was deleted:
 …`, or the file system's error), and a usage error exits 2.
-daemon doctor [--json]                              # checks this install; changes nothing
-daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     (milestone-1 threads)
-```
 
 `daemon doctor` (`cli/doctor.ts`) checks the install and prints one line a check, `ok`, `warn` or
 `FAIL` with what it found, and under a warn or a fail one `fix:` line; then the counts (`1 failed, 1
@@ -1839,9 +1838,6 @@ external programs, the Node and build versions, the user's id, the free space, t
 and `realFacts` gives the command the real ones. A check that throws becomes a fail line with the
 error's message and no fix, and the rest still run. Without `--json`, a line is printed as its check
 ends.
-daemon completion bash                       # prints the tab completion script for bash
-daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     (milestone-1 threads)
-```
 
 `daemon completion bash` prints a completion script for bash (`cli/completion.ts`); any other
 shell, or none, is a usage error that names `bash`. One table, `COMMAND_LINES`, has every command

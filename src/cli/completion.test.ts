@@ -224,10 +224,16 @@ describe("the bash script", () => {
   const BOARDS = ["b1", "b2", "b12"];
   const CASES: [line: string, replies: string[]][] = [
     // Commands and subcommands.
-    ["daemon ", ["daemon", "new", "monitor", "thread", "board", "post", "member", "trace", "job", "setup", "completion"]],
-    ["daemon b", ["board"]],
+    ["daemon ", ["daemon", "new", "monitor", "thread", "board", "attention", "post", "search", "member", "trace", "recap", "job", "backup", "setup", "notify", "doctor", "completion"]],
+    ["daemon b", ["board", "backup"]],
+    ["daemon backup ", ["list", "verify"]],
+    ["daemon backup --", ["--out", "--keep", "--json"]],
+    ["daemon attention ", ["clear"]],
+    ["daemon notify ", ["test"]],
+    ["daemon recap --", ["--hours", "--board", "--json"]],
     ["daemon daemon ", ["run", "status", "stop", "restart", "upgrade"]],
-    ["daemon board ", ["new", "list", "archive", "restore", "show", "watch", "wait", "cost", "branches", "budget", "pin", "unpin", "thread"]],
+    ["daemon board ", ["new", "list", "archive", "restore", "show", "watch", "wait", "cost", "usage", "export", "branches", "budget", "pin", "unpin", "thread"]],
+    ["daemon board export ", BOARDS],
     ["daemon board thread ", ["new", "rename", "archive"]],
     ["daemon member ", ["add", "retire"]],
     ["daemon job ", ["list", "read", "stop"]],
