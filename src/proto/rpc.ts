@@ -213,9 +213,9 @@ function boardMethods() {
       result: z.looseObject({ items: z.array(AttentionItemSchema) }),
     },
     /**
-     * Records that the human has seen what waited for them on a board up to `through` (default: all
-     * of it now), which takes those items out of `board.attention`. `through` in the reply: how far they
-     * have seen now.
+     * Records that the human has seen the posts that waited for them on a board up to `through`
+     * (default: the last one that waits now), which takes them out of `board.attention`. A member
+     * on hold stays listed until its hold ends. `through` in the reply: how far they have seen now.
      */
     "board.seen": {
       params: z.looseObject({ board: BoardIdSchema, through: SeqSchema.positive().optional() }),

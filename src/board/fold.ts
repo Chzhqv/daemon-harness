@@ -123,8 +123,10 @@ export class BoardFold {
 
   apply(env: BoardEnvelope): void {
     this.head = env.seq;
-    this.updatedMs = env.at_ms;
     const event = env.event;
+    // The human's note that they have seen a post is not work on the board: it must not make an old
+    // board the project's latest, which is the one a new session of theirs joins.
+    if (event.type !== "human_seen") this.updatedMs = env.at_ms;
     switch (event.type) {
       case "created":
         this.cwd = event.cwd;

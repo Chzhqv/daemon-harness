@@ -61,7 +61,8 @@ export function renderAttention(items: readonly AttentionItem[], now = Date.now(
     const how = answer(i);
     if (how !== null) out.push(`  answer: ${how}`);
   }
-  out.push("", "seen them? daemon attention clear [<board>]");
+  // Only a post can be marked seen: a hold is listed until it ends.
+  if (items.some((i) => i.kind === "post")) out.push("", "seen the posts? daemon attention clear [<board>]");
   return out;
 }
 
@@ -76,9 +77,10 @@ export async function attentionList(paths: StatePaths, opts: { json: boolean }, 
 }
 
 /**
- * `daemon attention clear [<board>]`: records that the human has seen what waits now, on one board
- * or on all. Each board is marked through the last item listed here, so a post that comes in
- * meanwhile stays; what was cleared is printed, so nothing leaves unseen.
+ * `daemon attention clear [<board>]`: records that the human has seen the posts that wait now, on
+ * one board or on all. Each board is marked through the last post listed here, so a post that comes
+ * in meanwhile stays; what was cleared is printed, so no post leaves unseen. A member on hold is not
+ * cleared: it is printed as still on hold, and leaves the list when its hold ends.
  */
 export async function attentionClear(paths: StatePaths, opts: { board?: BoardId }, output: Output): Promise<number> {
   return withDaemon(paths, output, 2, async ({ client }) => {
@@ -90,11 +92,12 @@ export async function attentionClear(paths: StatePaths, opts: { board?: BoardId 
     }
     const now = Date.now();
     const through = new Map<BoardId, number>();
-    for (const i of mine) through.set(i.board, Math.max(through.get(i.board) ?? 0, i.seq));
+    for (const i of mine) if (i.kind === "post") through.set(i.board, Math.max(through.get(i.board) ?? 0, i.seq));
     for (const [board, seq] of through) {
       await client.call("board.seen", { board, through: seq });
-      for (const i of mine) if (i.board === board) output.out(`seen: ${itemLine(i, now)}`);
+      for (const i of mine) if (i.kind === "post" && i.board === board) output.out(`seen: ${itemLine(i, now)}`);
     }
+    for (const i of mine) if (i.kind === "hold") output.out(`still on hold: ${itemLine(i, now)}`);
     return 0;
   });
 }

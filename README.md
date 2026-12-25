@@ -377,13 +377,14 @@ b3 Shop · @lead in #main · #12 · 3 h ago
 b5 · @w1 is on hold at a usage limit · 20 min ago · goes on by itself at 15:00
   …
 
-seen them? daemon attention clear [<board>]
+seen the posts? daemon attention clear [<board>]
 ```
 
 Answering a post takes it out. For a report that wants no answer, `daemon attention clear` (all
-boards) or `daemon attention clear b3` records that you have seen what waits; it prints what it
-cleared, tells no agent anything and starts no run. `daemon attention --json` prints the items for a
-script or a status bar.
+boards) or `daemon attention clear b3` records that you have seen the posts that wait; it prints
+what it cleared, tells no agent anything and starts no run. A member on hold is not cleared: it
+stays listed until it runs again, you retire it, or its limit resets. `daemon attention --json`
+prints the items for a script or a status bar.
 
 ### Desktop notifications
 

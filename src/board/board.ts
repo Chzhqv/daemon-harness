@@ -70,7 +70,7 @@ import { Holds, LIMIT_RESUME_MARGIN_MS } from "./holds.js";
 import { BoardFold, deliverable, heldBy, immediate, postWakes, type Deliverable, type FoldJob, type FoldMember, type FoldThread, type FoldWait } from "./fold.js";
 import { IDLE_RETIRE_MS, isIdle, nextFreeHandle, retireNote, successor, threadSettled, windowText, type IdleFacts } from "./retire.js";
 import { boardLedger, rowCost, type LedgerJob } from "./ledger.js";
-import { boardAttention } from "./attention.js";
+import { boardAttention, openAsks } from "./attention.js";
 import type { RunSlots } from "./slots.js";
 import { BOARD_KINDS, boardSections, boardToolSchemas, CLAUDE_SHELL_TOOLS, DOSSIER_KIND, fitWakePosts, JOB_END_KIND, memberIdentity, memberPrompt, memberTools, renderJobEnd, WAKE_BUDGET, WAKE_POSTS_FLOOR, wakeTier, type SpawnOffer, type WakeTier } from "./member.js";
 import { claudeBriefing, ENV_MEMBER_SOCKET, ENV_MEMBER_TOKEN, ENV_STRICT_TOOLS, memberBaseEnv, writeMemberPlugin } from "./drivers/claude-plugin.js";
@@ -727,15 +727,16 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
   }
 
   /**
-   * Records that the human has seen what waited for them up to `through`: those posts and holds
-   * leave the list (`attention`). Not given, it is the last thing that waits now. Nothing is written when
-   * nothing waits or they had seen that far already, so marking twice writes once. It tells no
-   * member anything. Returns how far they have seen.
+   * Records that the human has seen the posts that waited for them up to `through`: they leave the
+   * list (`attention`). Not given, it is the last post that waits now. Nothing is written when no
+   * post waits or they had seen that far already, so marking twice writes once. A member on hold
+   * stays listed: a hold is a state, and ends by itself. It tells no member anything. Returns how
+   * far they have seen.
    */
   markSeen(through?: BoardSeq): BoardSeq {
     this.#notArchived();
     if (through === undefined) {
-      through = Math.max(0, ...this.attention().map((i) => i.seq));
+      through = Math.max(0, ...openAsks(this.fold).map((p) => p.seq));
     } else if (!Number.isInteger(through) || through < 1 || through > this.fold.head) {
       throw new BoardError("EINVALID", `${formatBoardId(this.id)} has no event ${through}: its last is ${this.fold.head}`);
     }

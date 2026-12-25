@@ -139,24 +139,49 @@ it("tells nobody and starts nothing when the human marks a board seen", async ()
   expect(b.info()).toMatchObject({ working: 0, due: 0 });
 });
 
-it("lists a member on hold at a usage limit until the limit resets or the human has seen it", async () => {
-  // The hold as the Claude Code driver records it: the run settles `error` with `held_through`.
-  const head = b.fold.head;
-  store.appendTrace(b.id, "w1", { type: "run_started", run: 1, from_board_seq: 0, to_board_seq: head, trigger: { kind: "notified", seq: head, from: "human" } });
-  const settled = store.appendTrace(b.id, "w1", { type: "run_settled", run: 1, reason: "error", error: "usage limit reached", held_through: head, held_until: 5_000_000_000_000 });
-  expect(b.attention(4_000_000_000_000)).toEqual([
-    { board: b.id, title: "Shop", kind: "hold", from: "w1", thread: null, seq: head, at_ms: settled.at_ms, text: "usage limit reached", resumes_ms: 5_000_000_000_000 },
-  ]);
-  expect(b.attention(5_000_000_000_000)).toEqual([]); // its time has come: it runs again by itself
-  b.markSeen();
-  expect(b.attention(4_000_000_000_000)).toEqual([]);
-
-  // A hold with no known reset stays until it is seen; a run that ended some other way is no hold.
-  const next = b.fold.head;
-  store.appendTrace(b.id, "w1", { type: "run_settled", run: 2, reason: "error", error: "limit", held_through: next });
-  expect(b.attention(9_000_000_000_000)).toMatchObject([{ kind: "hold", from: "w1", seq: next, resumes_ms: null }]);
-  store.appendTrace(b.id, "w1", { type: "run_settled", run: 3, reason: "done", cursor: next });
+it("lists a member on hold at a usage limit for as long as the hold lasts, seen or not", async () => {
+  // The run asks the human something and works on; the human marks the board seen; then the run
+  // is held. `held_through` is where the run began to read, which is before what the human saw.
+  const began = b.fold.head;
+  await ask("Merge it?");
+  expect(b.markSeen()).toBe(seq("Merge it?"));
   expect(b.attention()).toEqual([]);
+  // The hold as the Claude Code driver records it: the run settles `error` with `held_through`.
+  const settled = store.appendTrace(b.id, "w1", { type: "run_settled", run: 9, reason: "error", error: "usage limit reached", held_through: began, held_until: 5_000_000_000_000 });
+  const hold = { board: b.id, title: "Shop", kind: "hold", from: "w1", thread: null, seq: began, at_ms: settled.at_ms, text: "usage limit reached", resumes_ms: 5_000_000_000_000 };
+  expect(began).toBeLessThan(b.fold.seenThrough);
+  expect(b.attention(4_000_000_000_000)).toEqual([hold]);
+
+  // Marking the board seen writes nothing for a hold and leaves it listed.
+  const events = seenEvents();
+  b.markSeen();
+  b.markSeen(b.fold.head);
+  expect(seenEvents()).toBe(events + 1); // the explicit seq only
+  expect(b.attention(4_000_000_000_000)).toEqual([hold]);
+  expect(b.attention(5_000_000_000_000)).toEqual([]); // its time has come: it runs again by itself
+
+  // A hold with no known reset stays until the member runs again; a run that ended some other way is no hold.
+  store.appendTrace(b.id, "w1", { type: "run_settled", run: 10, reason: "error", error: "limit", held_through: began });
+  expect(b.attention(9_000_000_000_000)).toMatchObject([{ kind: "hold", from: "w1", seq: began, resumes_ms: null }]);
+  store.appendTrace(b.id, "w1", { type: "run_settled", run: 11, reason: "done", cursor: b.fold.head });
+  expect(b.attention()).toEqual([]);
+});
+
+it("does not count the human's seen mark as a change of the board", async () => {
+  await ask("Merge it?");
+  const { updated_ms: before, head_seq: head } = b.info();
+  await quiet(20);
+  b.markSeen();
+  expect(b.info().head_seq).toBe(head + 1);
+  expect(b.info().updated_ms).toBe(before);
+  // After a restart too: the fold reads the log the same way.
+  hub.closeAll();
+  hub = openHub();
+  hub.loadAll();
+  b = hub.get(b.id);
+  expect(b.info().updated_ms).toBe(before);
+  b.post({ author: "human", thread: "main", body: "later", wake: [] });
+  expect(b.info().updated_ms).toBeGreaterThan(before);
 });
 
 it("lists no hold of a member that is in a run, retired, or a client", () => {

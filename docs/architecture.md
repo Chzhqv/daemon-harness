@@ -1302,17 +1302,24 @@ inbox of section 5, which is what a working member is told mid-run.) Two things 
   that one row from the end of the trace, not the trace.
 
 An answer is not always owed: a final report wakes the human and wants none. So the human can say
-they have seen what waits: `board.seen` writes **`human_seen`** (`through`, a board seq), and the
-fold keeps the highest (`seenThrough`). A post at or before it, and a hold whose `held_through` is,
-are listed no more. The event tells no member anything, wakes nobody and makes no notice.
+they have seen the posts that wait: `board.seen` writes **`human_seen`** (`through`, a board seq),
+and the fold keeps the highest (`seenThrough`). A post at or before it is listed no more. The event
+tells no member anything, wakes nobody and makes no notice. It is not a change of the board either:
+the fold does not move `updated_ms` for it, so marking an old board seen does not make it the
+project's latest, which is the one a new session of the human's joins (section 7, sessions).
 
-- `markSeen()` with no seq marks through the last thing that waits now, and writes nothing when
-  nothing waits or the human had seen that far: marking twice writes once. A seq the board does
-  not have is refused, and so is an archived board.
+A hold cannot be marked seen. It is a state, not an event of the board, so no board seq says when
+it began: `held_through` is where the held run started to read, and the run may have posted, and the
+human may have marked those posts seen, before the limit stopped it. A hold is listed for as long as
+it lasts: until the member runs again, is retired, or `held_until` passes.
+
+- `markSeen()` with no seq marks through the last post that waits now, and writes nothing when
+  none waits or the human had seen that far: marking twice writes once. A seq the board does not
+  have is refused, and so is an archived board.
 - `daemon attention [--json]` prints each item with the start of its text and the `daemon post`
   line that answers it. `daemon attention clear [<board>]` reads the list and marks each board
-  through the last item it read, so a post that comes in meanwhile stays, and prints what it
-  cleared.
+  through the last post it read, so a post that comes in meanwhile stays; it prints each post it
+  cleared (`seen: …`) and each member that stays listed (`still on hold: …`).
 
 ## 8. Models (`config.ts`, `provider.ts`, `loop.ts`)
 
@@ -1441,6 +1448,7 @@ daemon daemon run | status [--json] | stop [--force] | restart [--force] | upgra
 daemon board new [--cwd <dir>] [--model <id>] [--driver daemon|claude] [--title <t>] [--no-lead] [--] ["<first message>"]
 daemon board list | show <board> | watch <board> | wait <board> | cost <board> | branches <board> [--json]
 daemon board budget <board> [<usd>|none]
+daemon attention [--json]  ·  daemon attention clear [<board>]     # what waits for the human, over every board
 daemon setup [claude|service [--remove]]
 daemon board pin <board> <seq>  ·  daemon board unpin <board> <seq>
 daemon board thread new <board> <slug> [--title <t>] [--participants <h,h|all>]     # default: all
@@ -1967,4 +1975,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-22 | `daemon board branches` lists the worktrees and branches of a board's members with what is unmerged, the size and the merge command. `[projects."<folder>"] worktree_setup` runs a command in each new worktree, to share packages between them |
 | 2026-12-22 | `daemon setup service` installs a systemd user service that starts the daemon at login and again after a failure; `daemon daemon restart` of such a daemon goes through systemd |
 | 2026-12-22 | `scripts/first-install.sh` goes from a fresh clone to a `daemon` command: the pinned Node (checked against its published SHA-256), the build and the launcher. GitHub Actions runs the typecheck and the unit tests on `main` and on pull requests |
-| 2026-12-25 | `daemon attention` (`board.attention`) lists what waits for the human over every board, oldest first: the posts that woke them and have no answer of theirs after them in their thread, and the members on hold at a usage limit. `daemon inbox clear` (`board.seen`) writes `human_seen`, which takes them out without an answer |
+| 2026-12-25 | `daemon attention` (`board.attention`) lists what waits for the human over every board, oldest first: the posts that woke them and have no answer of theirs after them in their thread, and the members on hold at a usage limit. `daemon attention clear` (`board.seen`) writes `human_seen`, which takes the posts out without an answer; a hold stays listed until it ends |

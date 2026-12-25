@@ -196,9 +196,9 @@ const BudgetReachedSchema = z.looseObject({
 });
 
 /**
- * The human has seen what waited for them on this board up to `through`: the posts that woke them
- * and the holds until then are no longer listed as waiting (`board.attention`). It tells no member
- * anything and wakes nobody.
+ * The human has seen what waited for them on this board up to `through`: the posts until then that
+ * woke them are no longer listed as waiting (`board.attention`). It tells no member anything, wakes
+ * nobody, and is not a change of the board (`updated_ms` stays).
  */
 const HumanSeenSchema = z.looseObject({
   type: z.literal("human_seen"),
@@ -720,7 +720,7 @@ export const AttentionItemSchema = z.looseObject({
   from: HandleSchema,
   /** The post's thread, by slug; null for a hold. */
   thread: z.string().nullable(),
-  /** The post's seq, or the board seq the member is held at: seeing the board through it takes the item out. */
+  /** The post's seq: seeing the board through it (`board.seen`) takes the post out. For a hold, the board seq its held run had read; a hold cannot be marked seen. */
   seq: SeqSchema,
   /** When the post was written, or the hold began. */
   at_ms: Count,

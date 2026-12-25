@@ -9,7 +9,10 @@
  *   (`threadSettled`);
  * - a member on hold at a usage limit, which no post says.
  *
- * Both leave the list once the human has seen them (`human_seen`), without an answer.
+ * A post is a message: it leaves the list once answered, or once the human has seen it
+ * (`human_seen`). A hold is a state and no event of the board, so no board seq says "seen" of it:
+ * it is listed for as long as it lasts, until the member runs again, is retired, or its limit
+ * resets.
  */
 import { HUMAN, type BoardSeq, type Handle, type AttentionItem, type PostView, type TraceEvent } from "../proto/board.js";
 import type { BoardFold } from "./fold.js";
@@ -30,14 +33,14 @@ export interface LastSettle {
 }
 
 /**
- * The hold a member that is in no run is on, from its last settle: null when that run was not held,
- * when the hold's time has come, or when the human has seen it.
+ * The hold a member that is in no run is on, from its last settle: null when that run was not held
+ * or the hold's time has come. `through` is the board seq its held run had read (`held_through`),
+ * which is not when the hold began: the run may have posted since.
  */
-export function openHold(fold: BoardFold, settle: LastSettle | null, now: number): { through: BoardSeq; since_ms: number; until_ms: number | null; error: string } | null {
+export function openHold(settle: LastSettle | null, now: number): { through: BoardSeq; since_ms: number; until_ms: number | null; error: string } | null {
   if (settle === null || settle.event.held_through === undefined) return null;
   const until = settle.event.held_until ?? null;
   if (until !== null && now >= until) return null;
-  if (settle.event.held_through <= fold.seenThrough) return null;
   return { through: settle.event.held_through, since_ms: settle.at_ms, until_ms: until, error: settle.event.error ?? "" };
 }
 
@@ -59,7 +62,7 @@ export function boardAttention(fold: BoardFold, settleOf: (handle: Handle) => La
   }));
   for (const m of fold.activeMembers()) {
     if (m.permission === "client" || working(m.handle)) continue;
-    const hold = openHold(fold, settleOf(m.handle), now);
+    const hold = openHold(settleOf(m.handle), now);
     if (hold === null) continue;
     items.push({ board: fold.id, title: fold.title, kind: "hold", from: m.handle, thread: null, seq: hold.through, at_ms: hold.since_ms, text: hold.error, resumes_ms: hold.until_ms });
   }

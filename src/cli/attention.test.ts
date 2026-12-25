@@ -41,7 +41,7 @@ describe("what waits for the human, as text", () => {
       "  Merge it?",
       '  answer: daemon post b3 -- "<your answer>"',
       "",
-      "seen them? daemon attention clear [<board>]",
+      "seen the posts? daemon attention clear [<board>]",
     ]);
     const text = renderAttention(
       [
@@ -56,7 +56,7 @@ describe("what waits for the human, as text", () => {
     expect(text[3]!.length).toBe(202);
     expect(text[4]).toBe('  answer: daemon post b3 --thread auth --wake w1 -- "<your answer>"');
     // A post of the daemon has no answer to give.
-    expect(text.slice(5)).toEqual(["", "b5 Shop · @system in #main · #7 · 5 min ago", "  [health] @w1 run 3 failed: no route", "", "seen them? daemon attention clear [<board>]"]);
+    expect(text.slice(5)).toEqual(["", "b5 Shop · @system in #main · #7 · 5 min ago", "  [health] @w1 run 3 failed: no route", "", "seen the posts? daemon attention clear [<board>]"]);
   });
 
   it("says of a hold when the member goes on", () => {
@@ -65,12 +65,11 @@ describe("what waits for the human, as text", () => {
     expect(itemLine(item({ kind: "hold", from: "w1", thread: null, resumes_ms: later }), now)).toBe("b3 Shop · @w1 is on hold at a usage limit · 5 min ago · goes on by itself at 15:00");
     expect(itemLine(item({ kind: "hold", from: "w1", thread: null, resumes_ms: tomorrow }), now)).toBe("b3 Shop · @w1 is on hold at a usage limit · 5 min ago · goes on by itself at 2026-12-26 09:05");
     expect(itemLine(item({ kind: "hold", from: "w1", thread: null }), now)).toBe("b3 Shop · @w1 is on hold at a usage limit · 5 min ago · a post that wakes it starts it again");
+    // A hold cannot be marked seen, so with holds only there is no line that offers it.
     expect(renderAttention([item({ kind: "hold", from: "w1", thread: null, text: "" })], now)).toEqual([
       "1 thing waits for you",
       "",
       "b3 Shop · @w1 is on hold at a usage limit · 5 min ago · a post that wakes it starts it again",
-      "",
-      "seen them? daemon attention clear [<board>]",
     ]);
   });
 });
@@ -163,6 +162,27 @@ describe("daemon attention", () => {
     const cleared = await cli("attention", "clear");
     expect(cleared.out.split("\n").map((l) => l.split(" ·")[0])).toEqual([`seen: b${one} Shop`, `seen: b${two} Docs`]);
     expect((await cli("attention")).out).toBe("nothing waits for you");
+  });
+
+  it("clears the posts and leaves a member on hold listed", async () => {
+    const one = await boardThatAsks("Shop", "Merge it?");
+    // The lead's next run is held at a usage limit with no known reset.
+    store.appendTrace(one, "lead", { type: "run_settled", run: 9, reason: "error", error: "usage limit", held_through: 1 });
+    const hold = new RegExp(`^b${one} Shop · @lead is on hold at a usage limit · just now · a post that wakes it starts it again$`);
+    expect((await cli("attention")).out.split("\n")[0]).toBe("2 things wait for you, the oldest first");
+
+    const cleared = (await cli("attention", "clear")).out.split("\n");
+    expect(cleared).toHaveLength(2);
+    expect(cleared[0]).toMatch(new RegExp(`^seen: b${one} Shop · @lead in #main · #\\d+ · just now$`));
+    expect(cleared[1]).toMatch(new RegExp(`^still on hold: ${hold.source.slice(1)}`));
+    const seen = store.boardEnvelopes(one).filter((e) => e.event.type === "human_seen").length;
+    expect(seen).toBe(1);
+
+    // Only the hold is left: nothing offers to clear it, and clearing again writes nothing.
+    const left = (await cli("attention")).out.split("\n");
+    expect(left).toEqual(["1 thing waits for you", "", expect.stringMatching(hold), "  usage limit"]);
+    expect((await cli("attention", "clear", `b${one}`)).out).toMatch(/^still on hold: /);
+    expect(store.boardEnvelopes(one).filter((e) => e.event.type === "human_seen").length).toBe(seen);
   });
 
   it("refuses a wrong command line, and a board it does not have", async () => {
