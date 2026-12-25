@@ -1823,13 +1823,20 @@ daemon. The checks, in order:
   open); none yet is fine. It is opened read-only. Such a connection makes
   the `-wal` and `-shm` files of a WAL database when they are missing and leaves them, so with no
   `-wal` file, when nobody has the database open, the file is read as it stands (`immutable=1`).
+  When a `-wal` file has appeared by the end of that read (a daemon started meanwhile), it is read
+  once more as one reader among others. It waits 2 s (`DB_BUSY_MS`) for another program's lock; a
+  database that stays locked is a warn to run the command again, since nothing was checked and
+  nothing says the log is broken.
 - `daemon`: `connectDaemon` and `daemon.status`. No daemon is fine; another build than the command's
   is a warn, with `daemon daemon upgrade`. It has no time limit, as no other command has one.
 - `claude`: `[drivers.claude] command` when the config names one (run, never shown), else `claude`,
   with `--version` alone and a 5 s limit. `git` and `notify`: `git --version`, `notify-send
   --version`, and `DBUS_SESSION_BUS_ADDRESS` in the command's own environment, unless `[notify]
-  desktop = false`. Each is a warn when missing.
-- `service`, `plugin`: the lines of `daemon setup`, as information.
+  desktop = false`. Each is a warn when missing, and when it could not be started (a file without
+  the execute bit: `could not be started (EACCES)`, not the time limit).
+- `service`, `plugin`: the lines of `daemon setup`, as information, each on one line. For `plugin`
+  this runs `claude plugin list --json` as `daemon setup` does, under setup's own limit of 120 s,
+  not the 5 s of the version checks.
 - `disk`: `statfs` of the state folder, or of the nearest folder above it that exists; under 1 GiB
   free is a warn.
 

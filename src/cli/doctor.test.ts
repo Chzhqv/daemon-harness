@@ -300,6 +300,33 @@ describe("each check, with injected facts", () => {
     expect(await checkDaemon(facts())).toEqual({ status: "fail", detail: "cannot reach the daemon: connection closed", fix: `see ${paths.log}` });
   });
 
+  it("database: one that another program holds locked is a warn to try again, not a broken log", () => {
+    makeStateDir();
+    const store = BoardStore.open(paths.db);
+    store.createBoard({ cwd: home, project_root: home });
+    store.close();
+    // A connection that keeps the whole database to itself, as a daemon does for a moment when it
+    // recovers its write-ahead log.
+    const holder = new DatabaseSync(paths.db);
+    try {
+      holder.exec("PRAGMA locking_mode = EXCLUSIVE; BEGIN IMMEDIATE; CREATE TABLE held_by_the_test(x); ");
+      expect(existsSync(`${paths.db}-wal`)).toBe(true);
+      const started = performance.now();
+      expect(checkDatabase(facts(), 100)).toEqual({
+        status: "warn",
+        detail: "~/.local/state/daemon-harness/daemon.db is locked by another program just now, so it was not checked",
+        fix: "run daemon doctor again",
+      });
+      // It waited for the lock, for as long as it was told to.
+      expect(performance.now() - started).toBeGreaterThanOrEqual(90);
+      holder.exec("ROLLBACK");
+    } finally {
+      holder.close();
+    }
+    // Let go of, it is checked as any other.
+    expect(checkDatabase(facts())).toMatchObject({ status: "ok", detail: expect.stringMatching(/^1 board\(s\), /) });
+  });
+
   it("claude: what --version prints; missing or failing is a warn", () => {
     expect(checkClaude(facts())).toEqual({ status: "ok", detail: "2.1.340 (Claude Code)", fix: null });
     expect(ran).toEqual(["claude --version"]);
@@ -313,6 +340,12 @@ describe("each check, with injected facts", () => {
       status: "warn",
       detail: "claude --version did not run to its end (the limit is 5 s)",
       fix: "run it by hand to see why",
+    });
+    // One that was never started is not said to have met the time limit.
+    expect(checkClaude(facts({ run: runWith({ claude: { code: null, out: "", failed: "EACCES" } }) }))).toEqual({
+      status: "warn",
+      detail: "claude could not be started (EACCES)",
+      fix: "see that it is a program this user may run",
     });
   });
 
@@ -376,6 +409,9 @@ describe("each check, with injected facts", () => {
     expect(checkPlugin(facts())).toEqual({ status: "ok", detail: "installed  (daemon setup claude)", fix: null });
     const noClaude = "claude   claude is not on PATH: install Claude Code, then run this again  (daemon setup claude)";
     expect(checkPlugin(facts({ pluginLine: () => noClaude }))).toEqual({ status: "ok", detail: "claude is not on PATH: install Claude Code, then run this again  (daemon setup claude)", fix: null });
+    // What a failing `claude plugin list` wrote can be several lines: the check stays one line.
+    const loud = "claude   cannot read the plugin list: Error: boom\n    at main (cli.js:1)\n  try again  (daemon setup claude)";
+    expect(checkPlugin(facts({ pluginLine: () => loud }))).toEqual({ status: "ok", detail: "cannot read the plugin list: Error: boom at main (cli.js:1) try again  (daemon setup claude)", fix: null });
   });
 
   it("disk: under 1 GiB free where the state folder is, or will be, is a warn", () => {
@@ -424,6 +460,10 @@ describe("each check, with injected facts", () => {
     expect(runProgram(script("says", "echo 'says 1.2'; echo 'to stderr' >&2"), ["--version"])).toEqual({ code: 0, out: "says 1.2\n" });
     expect(runProgram(script("fails", "exit 3"), ["--version"])).toEqual({ code: 3, out: "" });
     expect(runProgram(join(bin, "nothing-of-this-name"), ["--version"])).toBeNull();
+    // A file that may not be run was never started: that is said, and it is not the time limit.
+    writeFileSync(join(bin, "not-a-program"), "#!/bin/sh\necho no\n");
+    chmodSync(join(bin, "not-a-program"), 0o644);
+    expect(runProgram(join(bin, "not-a-program"), ["--version"])).toEqual({ code: null, out: "", failed: "EACCES" });
     // The script execs the sleep, so the signal at the limit ends the only process there is.
     const started = performance.now();
     expect(runProgram(script("hangs", "exec /bin/sleep 30"), ["--version"], 200)).toEqual({ code: null, out: "" });

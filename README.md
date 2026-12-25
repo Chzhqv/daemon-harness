@@ -68,12 +68,15 @@ ok    disk        41.3 GiB free on the file system of ~/.local/state/daemon-harn
 - It prints no value of the config: only counts, and whether a default model is set.
 - The exit code is 1 when a check failed, and 0 otherwise, warnings included. A check that could
   not be made is a `FAIL` with the error and no fix line.
-- A `FAIL`: a Node older than `package.json` asks for, a config the daemon cannot read, a state
+- A `FAIL`: a Node older than `package.json` asks for (one so old that it has no `node:sqlite`
+  cannot start the command at all, and says so instead), a config the daemon cannot read, a state
   folder that is not yours, a database that does not pass SQLite's `quick_check` or has another
   schema, a daemon socket that takes the connection and fails the handshake.
 - A `warn`: a build with no id, a config that others can read, a daemon on another build than the
   command (`daemon daemon upgrade`), no `claude`, `git` or `notify-send`, no session bus, under
-  1 GiB free.
+  1 GiB free, a database that another program holds locked just then (run it again).
+- The programs are asked for their version, with a limit of 5 s each. The `plugin` line also runs
+  `claude plugin list --json`, as `daemon setup` does, which can take longer.
 - `claude` is the `command` of `[drivers.claude]` when the config names one. `notify` looks at the
   environment the command was run in, which may not be the running daemon's; `[notify] desktop =
   false` turns the check off.

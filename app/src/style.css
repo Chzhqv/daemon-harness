@@ -225,6 +225,8 @@ button.danger { color: var(--bad); border-color: var(--bad); }
 .badge.attention { background: var(--accent); border-color: var(--accent); color: #fff; }
 /* On a board's row the count stands at the right edge, also when the title takes the line. */
 .board-item .badge.attention { margin-left: auto; }
+/* A long title is cut, so that the board's id and the count stay on its line. */
+.board-item.waiting .board-name { max-width: calc(100% - 72px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* A post opened from that list: marked for a moment. */
 .post.found { outline: 2px solid var(--accent); background: var(--accent-soft); }
 

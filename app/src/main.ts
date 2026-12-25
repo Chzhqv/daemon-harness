@@ -407,7 +407,7 @@ function boardItem(b: BoardInfo, waits: ReadonlyMap<number, number>): HTMLElemen
   return h(
     "button",
     {
-      class: `board-item ${b.id === state.boardId ? "active" : ""} ${b.archived === true ? "archived" : ""} ${state.selected.has(b.id) ? "selected" : ""}`,
+      class: `board-item ${b.id === state.boardId ? "active" : ""} ${b.archived === true ? "archived" : ""} ${state.selected.has(b.id) ? "selected" : ""} ${n > 0 ? "waiting" : ""}`,
       dataset: { board: String(b.id) },
       title: "Ctrl+click to select several, Shift+click for a range",
       onclick: (e: MouseEvent) => onBoardClick(e, b.id),
