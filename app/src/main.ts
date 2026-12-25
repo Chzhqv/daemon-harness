@@ -738,7 +738,7 @@ async function readJobs(): Promise<void> {
     mine.jobs = { data: r.jobs, read_ms: Date.now() };
     // Refresh goes away with the run, so the log of a job that has ended since is read once more.
     const log = mine.log;
-    if (log !== null && log.running && r.jobs.find((j) => j.id === log.job)?.state !== "running") void readLog(log.job);
+    if (log !== null && log.running && r.jobs.find((j) => j.id === log.job)?.state !== "running") void readLog(log.job, false);
   }
   renderTabs();
 }
@@ -750,7 +750,12 @@ function toggleLog(job: number): void {
   renderTabs();
 }
 
-async function readLog(job: number): Promise<void> {
+/**
+ * Reads the end of a job's log into the block under the job. `asked`: the human asked for it (a
+ * click on the job, Refresh), so the block shows its newest lines. The read the app makes by itself
+ * when the job ends leaves a block that was scrolled up where it is.
+ */
+async function readLog(job: number, asked = true): Promise<void> {
   const mine = tabs;
   const id = state.boardId;
   if (id === null) return;
@@ -763,9 +768,11 @@ async function readLog(job: number): Promise<void> {
   // A read that failed leaves what was shown; with nothing to show, the block closes. So does a
   // read at the job's end that finds the log removed: the text read while it ran stays.
   mine.log = r !== undefined ? { ...open, data: logAfterRead(open.data, r) } : open.data !== null ? open : null;
+  const shown = document.querySelector<HTMLElement>("#panel [data-keep]");
+  const follow = asked || shown === null || nearBottom(shown);
   renderTabs();
   const text = document.querySelector<HTMLElement>("#panel [data-keep]");
-  if (text !== null) toBottom(text);
+  if (text !== null && follow) toBottom(text);
 }
 
 /** Two clicks to stop, like Retire, so a slip does not stop a command. */
