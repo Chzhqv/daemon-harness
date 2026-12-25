@@ -39,6 +39,7 @@ Rules everything else follows:
 |             | `export.ts`                                                      | `daemon board export`: a board's events and ledger as one Markdown document (pure)                 |
 |             | `jobs.ts`, `setup.ts`, `service.ts`                                            | The human's job commands (`daemon job`); `daemon setup claude`, which installs the session plugin for the user |
 |             | `notify.ts`                                                      | `daemon notify test`: runs `[notify] command` once with a made-up notice, in front of the human |
+|             | `backup.ts`                                                      | `daemon backup`: a checked copy of `daemon.db`, the list of copies and the check of one; it talks to no daemon |
 | `daemon/` | `main.ts`                                                        | Start-up: lock, socket, recovery, then serving; shutdown; an upgrade's exec in place (`execInPlace`) |
 |             | `pin.ts`                                                         | The `js` tool's QuickJS, copied per build into the state folder at the start                       |
 |             | `handler.ts`                                                     | Maps each JSON-RPC method to the hub/registry                                                       |
@@ -104,6 +105,7 @@ methods as the CLI, over the network door.
 | `~/.local/state/daemon-harness/builds/<build>/` | What a build pins at the daemon's start: `quickjs/node_modules/`, the `js` tool's QuickJS (section 7, the `js` tool). The daemon that holds the lock removes every other build's folder |
 | `~/.local/state/daemon-harness/plugins/`        | `b<board>-<handle>/`: the member plugin of a Claude Code member, written at each run and removed at its retire; `claude/`: the session plugin as a local marketplace, written by `daemon setup claude` |
 | `~/.local/state/daemon-harness/screens/`        | Desktop screenshots, the last 10 per member: `b<board>-<handle>-<n>.png`              |
+| `~/.local/state/daemon-harness/backups/`        | Copies of `daemon.db` written by `daemon backup`: `daemon-YYYYMMDD-HHMMSS.db` (folder 0700, files 0600), the newest 5 unless `--keep` says otherwise (section 7, Backup) |
 | `~/.daemon/skills/`, `~/.daemon/memory/`      | The user's own skills and memory, read into agent context                             |
 
 ## 4. The database (`daemon.db`)
@@ -529,14 +531,15 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   lead's prompt says to pick it by the size of the change.
 - **`board.create` returns `defaults`**: the lead's model and effort and those of a worker the lead
   starts without naming any (`BoardRuntime.defaults()`). `daemon board new` prints them on stderr.
-- **The daemon's own files** (`~/.daemon/**`, and in the state folder `token` and `daemon.db*`)
-  are kept from members in four ways. None is a sandbox:
+- **The daemon's own files** (`~/.daemon/**`, and in the state folder `token`, `daemon.db*` and
+  `backups/`, where `daemon backup` writes whole copies of the database unless `--out` names
+  another folder) are kept from members in four ways. None is a sandbox:
   1. No message a member can see names the config file (model errors name the providers instead;
      the error for a member socket that is not open points at the daemon's log).
   2. Claude Code runs get deny rules (`claudeDeniedTools` → `--disallowedTools`): `Read` and `Edit`
      of those paths, and any `Bash` command whose text names this daemon's config folder (its
      resolved path, `~/.daemon` or `$HOME/.daemon`) or the resolved path of the state folder's
-     `token` and `daemon.db`. A `.daemon` folder elsewhere (a scratch home) is not caught. Deny
+     `token`, `daemon.db` and `backups`. A `.daemon` folder elsewhere (a scratch home) is not caught. Deny
      rules hold in `bypassPermissions`. On for the lead and for workers; `[drivers.claude.deny_daemon_files]`
      `lead = false` or `worker = false` turns them off for that role.
   3. The daemon driver's `read`, `write` and `edit` refuse those paths (`memberPath` in
@@ -1343,6 +1346,54 @@ one that was stopped, which exits 0. `KillMode=mixed` sends SIGTERM to the daemo
 members' processes itself. `daemon daemon restart` asks systemd whether the daemon it stops is the
 service (`MainPID`), and then starts the next one with `systemctl --user start` instead of by itself.
 
+### Backup (`cli/backup.ts`)
+
+`daemon backup` copies `daemon.db` with SQLite's `VACUUM INTO`, from a connection of its own opened
+read-only (`node:sqlite`, busy timeout 5 s). It asks the daemon nothing and adds no event type: a backup
+is a copy of the log, not a fact in it.
+
+- **Consistent while the daemon writes.** The store opens the database in WAL mode, and its writes
+  wait for no lock (no busy timeout), so a lock held against them would fail them. In WAL mode a
+  reader holds one snapshot and takes no lock a writer needs: the copy holds what was committed when
+  it began, whole transactions only, and the daemon goes on writing. SQLite's one exception holds
+  for any second connection, `board_sql`'s too: a reader that begins while a writer changes the
+  WAL's index header takes the write lock for a moment to read the header again, and a write that
+  began in that moment would fail. While the copy runs no checkpoint can pass its snapshot, so
+  `daemon.db-wal` grows until it ends. With no daemon running the connection also reads what a
+  killed daemon left in `daemon.db-wal`; it then leaves a `daemon.db-shm` beside the database, and
+  an empty `daemon.db-wal` when there was none, which the next daemon takes over.
+- **Checked before it has its name.** The copy is written as `daemon-backup-<pid>.tmp` in the target
+  folder (the file is made first, empty, mode 0600) and synced. It is then opened read-only: `PRAGMA
+  integrity_check` must answer `ok`, and its boards, board events and trace events are counted. Only
+  then does it get the name `daemon-YYYYMMDD-HHMMSS.db` (local time; `-2`, `-3`, … when a file has the
+  name) and the folder is synced. The name is taken with a hard link, which fails where a file is
+  already there, and the temporary name is then removed: two backups that end in the same second
+  get two names, and neither replaces the other. (A filesystem without hard links gets a rename to
+  a name that was free when it was looked at.) A copy that cannot be made, or that fails the check, is deleted, and
+  the command exits 1 with the reason. A copy is a plain SQLite file in rollback-journal mode, so
+  reading one leaves no file beside it; the store sets WAL again when it opens one as `daemon.db`.
+- **What an interrupted backup left** is removed at the next run in that folder: files named
+  `daemon-backup-<pid>.tmp` or `daemon-backup-<pid>.tmp-journal` (SQLite's journal of the copy) whose
+  process is gone, or whose pid is the run's own. One whose process is alive is another backup at
+  work and is left to it.
+- **Retention.** Once the new backup is in place, the folder keeps it and the newest `keep - 1` of
+  the others, by the time in their names (then by `-<n>`), and the rest are removed. Only plain
+  files with a name the command gives count (`daemon-<8 digits>-<6 digits>.db`, or with `-<n>`, n
+  from 2): nothing else in the folder is listed or removed. The others are the backups that were
+  in the folder before this run wrote its copy: one that another run writes meanwhile is never
+  removed by this one, and an old one that the other run removed first is no error. So backups
+  that run at once can leave more than `keep` files, which the next run removes.
+- **Members.** The state folder's `backups/` is one of the daemon's own files (section 4): the
+  deny rules of a Claude Code member and the daemon driver's file tools cover it as they cover
+  `daemon.db`. A folder given with `--out` is not covered: it is the user's to place and to guard.
+- The target folder is `backups/` in the state folder, or `--out <dir>`; a folder that is missing is
+  made with mode 0700, one that exists keeps its mode.
+- `backup verify <file>` runs the same check and count on any file. `backup list` reads names and
+  sizes only; the time it shows is the one in the name.
+- A backup holds the database and nothing else: not the job logs, the milestone-1 thread logs, the
+  config or the memory files. It holds every post and trace in plain text. There is no restore
+  command; `README.md` gives the steps by hand.
+
 ### Notices (`board.ts`, `daemon/notify.ts`)
 
 A board reports three things worth calling the human for (`Notice`): a post by anyone else that wakes
@@ -1591,8 +1642,21 @@ daemon member retire <board> <handle>
 daemon trace <board> <handle> [--follow] [--json]
 daemon job list <board> [--all] [--json]  ·  daemon job read <board> <job> [--lines <n>]  ·  daemon job stop <board> <job> [--reason <text>]
 daemon setup  ·  daemon setup claude [--remove]     # the session plugin, for this user
+daemon backup [--out <dir>] [--keep <n>] [--json]  ·  daemon backup list [--out <dir>] [--json]  ·  daemon backup verify <file>     # no daemon needed
 daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     (milestone-1 threads)
 ```
+
+`daemon backup` (section 7, Backup) prints `wrote <file>: <size>, <n> boards, <n> events, <n> trace
+events`, then one `removed <file>` line for each older backup it removed, newest first. `events`
+counts the rows of `board_events`. `--json` prints one object instead: `file`, `bytes`, `boards`,
+`events`, `trace_events`, `removed`. `--keep` is a whole number, 1 or more (default 5). `daemon
+backup list` prints one line a backup, newest first (`<file>  <size>  <YYYY-MM-DD HH:MM:SS>`), or `no
+backups in <dir>`; with `--json`, one array of `{file, bytes, time}`. `daemon backup verify <file>`
+prints `<file>: ok` with the same counts and exits 0, or the reason on stderr and exits 1: the
+integrity check's lines, SQLite's error, `no such file`, or `not a daemon database` for one without
+the tables. A backup that fails exits 1 with `daemon backup: <reason>` (`no database at <file>:
+nothing to back up`, `cannot copy <file>: …`, `the copy of <file> failed its check and was deleted:
+…`, or the file system's error), and a usage error exits 2.
 
 `daemon board thread` calls `board.thread` and prints the tool's reply, such as `created #auth (t3) ·
 everyone`. `new` without `--participants` makes a thread of everyone; `rename` without `--title`
@@ -2030,6 +2094,18 @@ the plugin is installed, and prints the version and commit it installed.
 - `cd app && npm run e2e`: with a running daemon and a built app, the real window tests itself (create
   a board through the folder picker, post, see a CLI post arrive live, add a worker, wake it and watch its diary, retire it,
   drop the connection and resume with no gap). It makes one small model call.
+- `src/cli/backup.test.ts` runs `daemon backup` through `main()` on a database the store wrote, in
+  a scratch home, with no daemon and no model; the clock is set, so each name is known. A copy is
+  compared with its source row by row, and opened by the store as `daemon.db`. The built CLI in a
+  process of its own backs the database up while the store, as the daemon opens it, writes two
+  events a transaction: every copy passes the integrity check and holds the events from 1 with no
+  gap and never half a transaction, no write fails, and the test goes on until a write committed
+  after a copy's snapshot and before that copy had its name. Six built CLIs at once with `--keep 1`,
+  three times: each exits 0 with a name of its own, the older backups are gone, and every file
+  left passes `verify`. Without a second process: a backup
+  under an open write transaction, and one of the files a killed daemon leaves (`daemon.db` and its
+  `-wal`). A database with overwritten pages fails the copy. One changed byte in a row's indexed
+  value passes the copy and fails the check; both leave no backup and remove no older one.
 
 ## 12. Feature log
 
@@ -2125,3 +2201,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-25 | `[notify] command`: the daemon runs a shell command of the human's with each notice (a post that wakes them, a hold, a finished board), so it reaches a phone or a chat. The notice is given in the environment (`DAEMON_NOTICE_*`) and as JSON on the input, never in the command line; one command at a time, stopped after 30 s and at the daemon's stop. What it prints is not logged; `daemon notify test` runs it once in front of the human |
 | 2026-12-25 | `daemon attention` (`board.attention`) lists what waits for the human over every board, oldest first: the posts that woke them and have no answer of theirs after them in their thread, and the members on hold at a usage limit. `daemon attention clear` (`board.seen`) writes `human_seen`, which takes the posts out without an answer; a hold stays listed until it ends |
 | 2026-12-25 | `daemon board export <board> [--out <file> [--force]]` writes a board as one Markdown document: its facts, the members with the ledger's numbers, the dossier, every thread's posts and the jobs. A post's body is verbatim inside a code fence longer than any run of backticks in it, so it cannot change the document around it; a job's output is left out. It reads `board.cost` and `board.events` and adds no RPC method and no event. `--out` makes the file with mode 0600 and replaces one only with `--force` |
+| 2026-12-25 | `daemon backup` writes a consistent copy of `daemon.db` while the daemon runs or not (`VACUUM INTO` from a read-only connection), checks it with `PRAGMA integrity_check` before it gets its name, and keeps the newest 5 (`--keep`); `daemon backup list` and `daemon backup verify <file>`. No restore command and no event type: the README gives the restore by hand |

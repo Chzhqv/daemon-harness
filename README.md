@@ -54,7 +54,7 @@ it on projects and tasks where you would let an agent do that.
 - **One store.** Boards live in one SQLite database (`daemon.db`, WAL, `synchronous=FULL`). Every board fact
   is a row of `board_events`, every private agent fact a row of `trace_events`; posts, members and
   threads are projections written in the same transaction. Listeners hear of an event only after its
-  commit.
+  commit. The file is the only copy; `daemon backup` makes another ([Backups](#backups)).
 - **Delivery is log-driven.** Each member has a durable `board_cursor`. A member is woken when a post
   after its cursor is deliverable to it. The cursor moves only when a run settles, in the same
   transaction as `run_settled`. A run cut short by a crash settles `interrupted` without moving it, so
@@ -169,6 +169,7 @@ daemon job stop b1 j3 --reason "not needed"          # stop it; the member that 
 daemon board archive b1                              # stop its agents and hide it (nothing is deleted)
 daemon board list --all                              # archived boards too
 daemon board restore b1                              # back, and interrupted runs pick up again
+daemon backup                                        # a checked copy of the database, also while the daemon runs
 ```
 
 ### Claude Code members
@@ -481,6 +482,52 @@ It needs an X11 session (GNOME on Xorg, not Wayland) with `xdotool`, `wmctrl` an
   desktop worker only when the real screen is needed, with one focused task.
 - The member is told to ask on the board before anything that sends, buys, deletes or needs a
   password. That is an instruction, not a sandbox: it is your real desktop.
+
+### Backups
+
+Everything a board is (members, posts, traces) is in one file,
+`~/.local/state/daemon-harness/daemon.db`, and it is the only copy. A copy made by hand while the
+daemon writes can be torn. This one is not:
+
+```sh
+daemon backup                           # a checked copy in ~/.local/state/daemon-harness/backups/
+daemon backup --out /mnt/disk/daemon --keep 10   # into another folder (made if missing), keeping the newest 10 there
+daemon backup list                      # the backups, newest first, with size and time (--out <dir>: that folder's)
+daemon backup verify <file>             # checks one backup and says what it holds; exit 1 when it is not sound
+```
+
+- It works whether the daemon runs or not, asks the daemon nothing and does not hold its writes back.
+  The copy holds what was committed when it began.
+- A backup is `daemon-YYYYMMDD-HHMMSS.db` (local time; `-2`, `-3`, … within one second), mode 0600,
+  in a folder made with mode 0700. It is written under a temporary name, checked with SQLite's
+  `PRAGMA integrity_check`, and only then given its name. When the copy or the check fails, no backup
+  is left and the command exits 1 with the reason.
+- `--keep <n>` (default 5, at least 1) keeps the backup just written and the newest n - 1 others of
+  the folder, by the time in their names, and removes the older ones, after the new one passed its
+  check. It removes only files with a backup's name, never anything else in the folder.
+- It prints the file, its size, how many boards, events and trace events it holds, and the older
+  backups it removed. `--json` prints the same as one JSON object.
+- **A backup holds every post and every trace in plain text**, with anything secret a member
+  printed: a key in a command's output, a file it read. Keep a backup as you keep the database.
+  The default folder is kept from members as the database is (the same deny rules and file-tool
+  check, which are hints and no sandbox); a folder you name with `--out` is yours to guard.
+- **A backup does not hold** the job logs (`jobs/`), the logs of milestone-1 threads (`threads/`),
+  the config (`~/.daemon/config.toml`) or the memory files (`~/.daemon/memory/`,
+  `<project>/.agents/memory/`). Copy those yourself if you need them.
+
+There is no restore command. To restore by hand, stop the daemon, move the database and its `-wal`
+and `-shm` files aside, copy the backup to `daemon.db`, and start the daemon:
+
+```sh
+daemon daemon stop
+cd ~/.local/state/daemon-harness
+mkdir aside && mv daemon.db* aside/     # daemon.db, and daemon.db-wal and daemon.db-shm when they are there
+cp backups/daemon-20261225-101500.db daemon.db
+daemon daemon run &                     # with the service: systemctl --user start daemon-harness.service
+```
+
+The daemon then goes on from what the backup holds: what was written after it is not there, and a
+run or a job that was under way when it was taken is treated as after a crash.
 
 ## Commands
 

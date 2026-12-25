@@ -63,8 +63,20 @@ describe("the daemon's own files", () => {
     await writeFile(join(ctx.home, ".daemon", "config.toml"), 'api_key = "secret"\n');
     await writeFile(join(state, "token"), "owner-token\n");
     await writeFile(join(state, "daemon.db"), "db");
+    // A backup is a whole copy of the database.
+    await mkdir(join(state, "backups"), { recursive: true });
+    await writeFile(join(state, "backups", "daemon-20261225-101500.db"), "db");
     const refused = /EPERM|not a member's to read or change/;
-    for (const path of ["~/.daemon/config.toml", join(ctx.home, ".daemon", "config.toml"), "../home/.daemon/config.toml", join(state, "token"), join(state, "daemon.db"), join(state, "daemon.db-wal")]) {
+    for (const path of [
+      "~/.daemon/config.toml",
+      join(ctx.home, ".daemon", "config.toml"),
+      "../home/.daemon/config.toml",
+      join(state, "token"),
+      join(state, "daemon.db"),
+      join(state, "daemon.db-wal"),
+      join(state, "backups", "daemon-20261225-101500.db"),
+      "~/.local/state/daemon-harness/backups/daemon-20261225-101500.db",
+    ]) {
       await expect(readTool(ctx, { path }), path).rejects.toThrow(refused);
     }
     await expect(writeTool(ctx, { path: "~/.daemon/config.toml", content: "x" })).rejects.toThrow(refused);

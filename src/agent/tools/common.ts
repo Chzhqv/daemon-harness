@@ -22,8 +22,9 @@ export function resolvePath(ctx: ToolContext, path: string): string {
 
 /**
  * Resolves a path for the file tools, refusing the daemon's own files: its config (which holds API
- * keys), its owner token, its database and the per-run tool configs. A member's `shell` is not
- * checked: this stops the file tools only.
+ * keys), its owner token, its database, the database's backups in the state folder (`daemon
+ * backup` without `--out`; each is a whole copy of it) and the per-run tool configs. A member's
+ * `shell` is not checked: this stops the file tools only.
  */
 export function memberPath(ctx: ToolContext, path: string): string {
   const file = resolvePath(ctx, path);
@@ -33,7 +34,9 @@ export function memberPath(ctx: ToolContext, path: string): string {
     file === config ||
     file.startsWith(`${config}/`) ||
     file === `${state}/token` ||
-    file.startsWith(`${state}/daemon.db`);
+    file.startsWith(`${state}/daemon.db`) ||
+    file === `${state}/backups` ||
+    file.startsWith(`${state}/backups/`);
   if (own) throw new ToolError("EPERM", "the daemon's own files (its config, token and database) are not a member's to read or change");
   return file;
 }
