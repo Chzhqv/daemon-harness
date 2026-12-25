@@ -244,3 +244,76 @@ export function nowNote(prev: NowNote | null, events: readonly Raw[]): NowNote |
   }
   return note;
 }
+
+// ------------------------------------------------------------ search
+
+/** How many posts the search box asks the daemon for, the newest first. */
+export const SEARCH_SHOWN = 30;
+/** The search box waits this long after the last key before it asks. */
+export const SEARCH_WAIT_MS = 250;
+/** How long a post opened from the results stays marked. */
+export const FOUND_MARK_MS = 2000;
+
+/** The text the daemon is asked for: what was typed, without the blanks around it. Empty: nothing is asked. */
+export const searchText = (typed: string): string => typed.trim();
+
+/** The forms a character is matched in, as the daemon matches it: itself, and its lower and upper case where that is one character too. */
+function caseForms(ch: string): string[] {
+  return [...new Set([ch, ch.toLowerCase(), ch.toUpperCase()])].filter((f) => [...f].length === 1);
+}
+
+/**
+ * `line` in parts, with each match of `text` marked. The match is the daemon's (`board.search`):
+ * literal text, letter case ignored. A run of blanks in the query matches any run in the line,
+ * since a snippet is the body on one line. Nothing is marked for an empty query.
+ */
+export function highlight(line: string, text: string): { text: string; hit: boolean }[] {
+  const query = searchText(text);
+  if (line === "") return [];
+  if (query === "") return [{ text: line, hit: false }];
+  const word = (w: string): string =>
+    [...w]
+      .map((ch) => {
+        const f = caseForms(ch);
+        // Only the characters a pattern reads: with the `u` flag, escaping any other is an error.
+        return f.length > 1 ? `[${f.join("")}]` : ch.replace(/[\\^$.*+?()[\]{}|]/, "\\$&");
+      })
+      .join("");
+  const found = new RegExp(query.split(/\s+/).map(word).join("\\s+"), "gu");
+  const parts: { text: string; hit: boolean }[] = [];
+  let at = 0;
+  for (const m of line.matchAll(found)) {
+    if (m[0] === "") continue;
+    if (m.index > at) parts.push({ text: line.slice(at, m.index), hit: false });
+    parts.push({ text: m[0], hit: true });
+    at = m.index + m[0].length;
+  }
+  if (at < line.length) parts.push({ text: line.slice(at), hit: false });
+  return parts;
+}
+
+/** Where a found post is, for its line in the results: "#main · @lead · 12:58 PM". */
+export function foundWhere(r: { thread_slug: string; author: string; at_ms: number }, now = Date.now()): string {
+  return `#${r.thread_slug} · @${r.author} · ${clock(r.at_ms, now)}`;
+}
+
+/** The line over the results: how many posts have the text, and how many of them are shown. */
+export function foundNote(shown: number, total: number): string {
+  if (total === 0) return "No post has this text.";
+  if (shown >= total) return total === 1 ? "1 post" : `${total} posts`;
+  return `The newest ${shown} of ${total} posts`;
+}
+
+/** The result an arrow key moves to: from the field to the first (or up to the last), and no further than the ends. */
+export function moveChoice(chosen: number | null, count: number, key: "ArrowDown" | "ArrowUp"): number | null {
+  if (count === 0) return null;
+  if (chosen === null) return key === "ArrowDown" ? 0 : count - 1;
+  return Math.max(0, Math.min(count - 1, chosen + (key === "ArrowDown" ? 1 : -1)));
+}
+
+/** Whether "/" should go to the search box: not while the human types somewhere, and not over a dialog. */
+export function slashSearches(target: { tagName?: string; isContentEditable?: boolean } | null, dialogOpen: boolean): boolean {
+  if (dialogOpen) return false;
+  const tag = (target?.tagName ?? "").toUpperCase();
+  return !(tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable === true);
+}

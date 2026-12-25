@@ -443,6 +443,10 @@ npm run e2e                                    # the window tests itself against
 
 In the board list, **Archive** (top bar) puts the open board away; Ctrl+click picks several boards
 and Shift+click a range, then the bar above the list archives or restores them all. Esc clears.
+
+The field in the top bar searches the posts of every board, as `daemon search` does: press `/` or
+Ctrl+K, type, and pick a post with the arrow keys and Enter or with a click. Its board and thread
+open with the post in view. The link in the results switches between every board and the open one.
 The members list scrolls on its own; **+ Add a worker** at its foot opens the add form. Each member card has a **Now** box: what the agent last said, and the tool call it is making while
 it works. The diary shows the whole story; its header counts the cost and tokens as they grow.
 

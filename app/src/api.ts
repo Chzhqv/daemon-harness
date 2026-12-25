@@ -80,6 +80,23 @@ export interface BoardGet {
   posts: PostView[];
 }
 
+/** A post that `board.search` found. */
+export interface SearchResult {
+  board: number;
+  board_title: string | null;
+  seq: number;
+  /** The thread's id, and its slug as it is now. */
+  thread: number;
+  thread_slug: string;
+  author: string;
+  at_ms: number;
+  /** The post that replaced it, when one did. */
+  superseded_by: number | null;
+  /** One line of the body around the first match. */
+  snippet: string;
+  body: string;
+}
+
 /** A `board.event` or `trace.event` notification. */
 export interface LiveNote {
   subscription: number;

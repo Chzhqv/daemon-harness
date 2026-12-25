@@ -4,10 +4,11 @@
  * fed by the daemon's live events.
  */
 import "./style.css";
-import { Daemon, loadConnection, RpcError, type BoardGet, type BoardInfo, type Connection, type LinkState, type LiveNote, type MemberInfo, type PostView } from "./api.ts";
+import { Daemon, loadConnection, RpcError, type BoardGet, type BoardInfo, type Connection, type LinkState, type LiveNote, type MemberInfo, type PostView, type SearchResult } from "./api.ts";
 import { $, h } from "./dom.ts";
 import { pickFolder } from "./folders.ts";
 import { baseName, clock, count, nowNote, runOpen, type NowNote, selectClick, tokensOf, costOf, defaultWake, modelLabel, money, traceLines } from "./view.ts";
+import { FOUND_MARK_MS, foundNote, foundWhere, highlight, moveChoice, SEARCH_SHOWN, SEARCH_WAIT_MS, searchText, slashSearches } from "./view.ts";
 
 // ------------------------------------------------------------ state
 
@@ -73,6 +74,25 @@ function layout(): void {
         h("span", { id: "link", class: "link connecting", title: "connection to the daemon" }),
         h("span", { id: "board-title", class: "board-title" }),
         h("span", { id: "board-cwd", class: "board-cwd" }),
+        h(
+          "div",
+          { id: "search", class: "search" },
+          h("input", {
+            id: "search-text",
+            type: "search",
+            placeholder: "Search posts…",
+            title: "Search the posts of every board ( / or Ctrl+K )",
+            maxLength: 200,
+            autocomplete: "off",
+            spellcheck: "false",
+            dataset: { e2e: "search" },
+            oninput: onSearchInput,
+            onfocus: onSearchFocus,
+            onkeydown: onSearchKey,
+          }),
+          // A press on a result must not take the focus from the field before the click lands.
+          h("div", { id: "search-results", class: "search-results", hidden: true, dataset: { e2e: "search-results" }, onmousedown: (e: Event) => e.preventDefault() }),
+        ),
         h("span", { id: "board-actions", class: "board-actions" }),
       ),
       h(
@@ -114,6 +134,7 @@ function layout(): void {
     h("div", { id: "toasts" }),
     h("dialog", { id: "new-board" }),
     h("dialog", { id: "folder-picker" }),
+    h("dialog", { id: "found-post" }),
   );
 }
 
@@ -755,6 +776,190 @@ function openNewBoard(): void {
   cwd.focus();
 }
 
+// ------------------------------------------------------------ search
+
+/**
+ * The search box in the top bar: the text it asked the daemon for, the answer, and the result the
+ * arrow keys are on. Per window and kept nowhere: the daemon searches its log at every question.
+ */
+interface Search {
+  /** The text the results are for. */
+  text: string;
+  /** The posts found, the newest first; null until the daemon has answered for `text`. */
+  results: SearchResult[] | null;
+  /** How many posts have the text in all. */
+  total: number;
+  chosen: number | null;
+  /** Every board the list shows, or only the open one. */
+  scope: "all" | "board";
+  open: boolean;
+  /** Why the last read failed. */
+  failed: string | null;
+}
+
+const search: Search = { text: "", results: null, total: 0, chosen: null, scope: "all", open: false, failed: null };
+/** Counts the questions: an answer to an earlier one than the latest is dropped. */
+let searchAsked = 0;
+let searchTimer: number | undefined;
+
+function onSearchInput(): void {
+  const text = searchText($<HTMLInputElement>("#search-text").value);
+  if (text === search.text) return;
+  clearTimeout(searchTimer);
+  searchAsked += 1; // an answer on its way is for another text
+  Object.assign(search, { text, results: null, total: 0, chosen: null, failed: null, open: text !== "" });
+  renderSearch();
+  // Not at every key: the daemon reads the posts of every board for each question.
+  if (text !== "") searchTimer = window.setTimeout(() => void readSearch(), SEARCH_WAIT_MS);
+}
+
+function onSearchFocus(): void {
+  if (search.text === "" || search.open) return;
+  search.open = true;
+  renderSearch();
+}
+
+async function readSearch(): Promise<void> {
+  const asked = ++searchAsked;
+  const board = search.scope === "board" ? state.boardId : null;
+  try {
+    // Archived boards are searched when the list shows them. One board is searched whatever it is.
+    const r = await daemon.call<{ results: SearchResult[]; total: number }>("board.search", { text: search.text, limit: SEARCH_SHOWN, all: state.showArchived, ...(board !== null ? { board } : {}) });
+    if (asked !== searchAsked) return;
+    Object.assign(search, { results: r.results, total: r.total, failed: null });
+  } catch (err) {
+    if (asked !== searchAsked) return;
+    Object.assign(search, { results: [], total: 0, failed: err instanceof Error ? err.message : String(err) });
+  }
+  search.chosen = null;
+  renderSearch();
+}
+
+/** Every board, or only the open one: the same text is asked again. */
+function switchScope(): void {
+  search.scope = search.scope === "all" ? "board" : "all";
+  if (search.text !== "") {
+    clearTimeout(searchTimer);
+    Object.assign(search, { results: null, total: 0, chosen: null, failed: null });
+    void readSearch();
+  }
+  renderSearch();
+}
+
+function closeSearch(): void {
+  if (!search.open) return;
+  search.open = false;
+  renderSearch();
+}
+
+function renderSearch(): void {
+  const box = $("#search-results");
+  box.hidden = !search.open;
+  if (!search.open) return void box.replaceChildren();
+  const note = search.failed !== null ? `The search failed: ${search.failed}` : search.results === null ? "Searching…" : foundNote(search.results.length, search.total);
+  const scope =
+    state.boardId === null
+      ? null
+      : h("button", { type: "button", class: "as-link small", title: "Search every board, or only the open one", dataset: { e2e: "search-scope" }, onclick: switchScope }, search.scope === "all" ? "in every board" : "in this board");
+  box.replaceChildren(
+    h("div", { class: "search-note muted small" }, h("span", { dataset: { e2e: "search-note" } }, note), scope),
+    ...(search.results ?? []).map((r, i) =>
+      h(
+        "button",
+        // `at`: the result the arrow keys are on (`chosen` is the folder picker's class).
+        { type: "button", class: `search-item ${i === search.chosen ? "at" : ""}`, dataset: { e2e: "search-item" }, onclick: () => void openFound(r) },
+        h(
+          "div",
+          { class: "search-where" },
+          h("span", { class: "board-name" }, r.board_title ?? `b${r.board}`),
+          h("span", { class: "muted" }, foundWhere(r)),
+          r.superseded_by !== null ? h("span", { class: "badge", title: `A later post, #${r.superseded_by}, replaced it` }, "superseded") : null,
+        ),
+        h("div", { class: "search-snippet" }, ...highlight(r.snippet, search.text).map((p) => (p.hit ? h("mark", {}, p.text) : p.text))),
+      ),
+    ),
+  );
+  box.querySelector(".search-item.at")?.scrollIntoView({ block: "nearest" });
+}
+
+function onSearchKey(e: KeyboardEvent): void {
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    if (search.text !== "") search.open = true;
+    search.chosen = moveChoice(search.chosen, search.results?.length ?? 0, e.key);
+    renderSearch();
+  } else if (e.key === "Enter") {
+    e.preventDefault();
+    const r = search.results?.[search.chosen ?? 0];
+    if (r !== undefined) void openFound(r);
+    else if (search.results === null && search.text !== "") {
+      // Enter before the wait is over: asked at once.
+      clearTimeout(searchTimer);
+      void readSearch();
+    }
+  } else if (e.key === "Escape") {
+    // The first closes the results, the second leaves the field. Not the board selection's Escape.
+    e.stopPropagation();
+    if (search.open) closeSearch();
+    else $("#search-text").blur();
+  }
+}
+
+/** Opens a found post: its board and thread, with the post in view and marked for a moment. */
+async function openFound(r: SearchResult): Promise<void> {
+  closeSearch();
+  $("#search-text").blur();
+  if (state.boardId !== r.board || state.data === null) await openBoard(r.board);
+  if (state.boardId !== r.board || state.data === null) return; // it could not be opened, and the toast said why
+  const thread = state.data.threads.find((t) => t.id === r.thread);
+  if (thread !== undefined && thread.slug !== state.thread) {
+    state.thread = thread.slug;
+    resetWake();
+    renderThreads();
+    renderFeed();
+    renderWakeChips();
+  }
+  const el = $("#feed").querySelector<HTMLElement>(`[data-seq="${r.seq}"]`);
+  // The app loads a board's newest 500 posts. An older one is shown by itself: the search has its text.
+  if (el === null) return showFoundPost(r);
+  el.scrollIntoView({ block: "center" });
+  el.classList.add("found");
+  window.setTimeout(() => el.classList.remove("found"), FOUND_MARK_MS);
+}
+
+/** A found post that the feed has not loaded, in a dialog: who wrote it, where and when, and its whole text. */
+function showFoundPost(r: SearchResult): void {
+  const dlg = $<HTMLDialogElement>("#found-post");
+  dlg.replaceChildren(
+    h(
+      "form",
+      { method: "dialog", class: "dialog" },
+      h("h2", {}, `#${r.seq} · ${r.board_title ?? `b${r.board}`}`),
+      h("div", { class: "muted small" }, `${foundWhere(r)} · older than the posts the feed has loaded`),
+      h("div", { class: "body found-body", dataset: { e2e: "found-body" } }, ...highlight(r.body, search.text).map((p) => (p.hit ? h("mark", {}, p.text) : p.text))),
+      h("div", { class: "dialog-row" }, h("button", { type: "submit", class: "primary" }, "Close")),
+    ),
+  );
+  dlg.showModal();
+}
+
+/** "/" (when the human is not typing somewhere) and Ctrl+K go to the search box; a press outside it closes its results. */
+function searchKeys(): void {
+  document.addEventListener("keydown", (e) => {
+    const dialog = document.querySelector("dialog[open]") !== null;
+    const slash = e.key === "/" && !e.ctrlKey && !e.metaKey && !e.altKey && slashSearches(e.target as HTMLElement | null, dialog);
+    const ctrlK = e.key.toLowerCase() === "k" && (e.ctrlKey || e.metaKey) && !e.altKey && !dialog;
+    if (!slash && !ctrlK) return;
+    e.preventDefault();
+    const field = $<HTMLInputElement>("#search-text");
+    field.focus();
+    field.select();
+  });
+  document.addEventListener("mousedown", (e) => {
+    if (search.open && !$("#search").contains(e.target as Node)) closeSearch();
+  });
+}
+
 // ------------------------------------------------------------ start
 
 async function start(): Promise<void> {
@@ -769,6 +974,7 @@ async function start(): Promise<void> {
   daemon.onLink = showLink;
   layout();
   renderMembers();
+  searchKeys();
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && state.selected.size > 0 && document.querySelector("dialog[open]") === null) {
       clearSelection();
