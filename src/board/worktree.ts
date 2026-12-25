@@ -25,7 +25,8 @@ export class WorktreeError extends Error {}
 
 const GIT_TIMEOUT_MS = 60_000;
 
-function git(cwd: string, args: string[]): Promise<{ ok: boolean; out: string; err: string }> {
+/** Runs git in `cwd`. `out` is trimmed at both ends, so output whose first field may start with a blank does not go through it. */
+export function git(cwd: string, args: string[]): Promise<{ ok: boolean; out: string; err: string }> {
   return new Promise((done) => {
     execFile("git", ["-C", cwd, ...args], { timeout: GIT_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) => {
       done({ ok: error === null, out: String(stdout).trim(), err: String(stderr).trim() || (error?.message ?? "") });

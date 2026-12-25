@@ -2,9 +2,9 @@
  * The right column's tab bar and its Cost, Jobs and Branches tabs. Each function takes what the daemon
  * returned, and callbacks, and returns elements. Every word and number comes from `view.ts`.
  */
-import type { BoardInfo, BoardLedger, BranchView, JobLog, JobView } from "./api.ts";
+import type { BoardInfo, BoardLedger, BranchChanges, BranchView, JobLog, JobView } from "./api.ts";
 import { h, type Child } from "./dom.ts";
-import { branchesTotal, branchRows, budgetLine, costRows, costTotal, earlier, jobRows, logView, runRows, tabLabel, TABS, type BranchRow, type CostRow, type JobRow, type RunRow, type Tab, type Tone } from "./view.ts";
+import { branchesTotal, branchRows, budgetLine, changesView, costRows, costTotal, earlier, jobRows, logView, runRows, tabLabel, TABS, UNCOMMITTED_MARK, type BranchRow, type CostRow, type FileRow, type JobRow, type RunRow, type Tab, type Tone } from "./view.ts";
 
 /** What `board.cost` returned, and when. */
 export interface LedgerRead {
@@ -160,7 +160,17 @@ export interface BranchesRead {
   data: readonly BranchView[];
 }
 
+/** The list of changes open in a member's card. `data` and `error` are null until `board.changes` has answered. */
+export interface OpenChanges {
+  handle: string;
+  data: BranchChanges | null;
+  /** Why the last read failed. */
+  error: string | null;
+}
+
 export interface BranchActions {
+  /** A click on Changes: opens the member's list, or closes it. */
+  changes: (handle: string) => void;
   refresh: () => void;
   /** Puts a merge command on the clipboard. */
   copy: (command: string) => void;
@@ -169,22 +179,32 @@ export interface BranchActions {
 /**
  * The Branches tab: the members' worktrees and branches that are still there, those with work to
  * merge or commit first. `read` is null before the first answer. `reading`: a read is on its way.
+ * `open`: the card whose changes are listed. `canList`: false for a daemon without `board.changes`.
  */
-export function branchesPanel(read: BranchesRead | null, reading: boolean, on: BranchActions): HTMLElement[] {
+export function branchesPanel(read: BranchesRead | null, reading: boolean, open: OpenChanges | null, canList: boolean, on: BranchActions): HTMLElement[] {
   const refresh = h("button", { class: "small", disabled: reading, dataset: { e2e: "branches-refresh" }, onclick: on.refresh }, reading ? "Reading…" : "Refresh");
   const head = (say: string): HTMLElement => h("div", { class: "member branches-total", dataset: { e2e: "branches-total" } }, h("div", { class: "cost-head" }, h("span", { class: "muted small" }, say), refresh));
   if (read === null) return [head(reading ? "Reading the members' branches…" : "The branches were not read.")];
   if (read.data.length === 0) return [head("No member's worktree or branch is left.")];
-  return [head(branchesTotal(read.data)), ...branchRows(read.data).map((b) => branchCard(b, on))];
+  return [head(branchesTotal(read.data)), ...branchRows(read.data).map((b) => branchCard(b, open?.handle === b.handle ? open : null, canList && b.changes, on))];
 }
 
-function branchCard(b: BranchRow, on: BranchActions): HTMLElement {
+function branchCard(b: BranchRow, open: OpenChanges | null, canList: boolean, on: BranchActions): HTMLElement {
+  const work = h("div", { class: `small tone-${b.tone}` }, b.uncommitted !== null ? `${b.commits} · ${b.uncommitted}` : b.commits);
   return h(
     "div",
     { class: "member branch", dataset: { branch: b.handle } },
     h("div", { class: "member-head" }, h("span", { class: "author" }, `@${b.handle}`), b.retired ? h("span", { class: "badge" }, "retired") : null, b.disk !== null ? h("span", { class: "muted small branch-disk" }, b.disk) : null),
     h("div", { class: "job-cmd", title: `${b.branch} in ${b.repoPath}` }, b.branch, h("span", { class: "muted" }, ` in ${b.repo}`)),
-    h("div", { class: `small tone-${b.tone}` }, b.uncommitted !== null ? `${b.commits} · ${b.uncommitted}` : b.commits),
+    canList
+      ? h(
+          "div",
+          { class: "branch-work" },
+          work,
+          h("button", { class: "small", title: open !== null ? "Closes the list" : "Lists the commits and files", "aria-expanded": String(open !== null), dataset: { changes: b.handle }, onclick: (e: Event) => on.changes((e.currentTarget as HTMLElement).dataset["changes"] ?? "") }, "Changes"),
+        )
+      : work,
+    canList && open !== null ? changesBlock(open) : null,
     // Cut at its start when it is too long (the style sheet): the end of a path says which worktree it is.
     b.path !== null ? h("div", { class: "muted branch-path", title: b.path }, h("bdi", {}, b.path)) : null,
     // The command is in the button's HTML: a button that a refresh keeps then copies what it shows.
@@ -197,6 +217,39 @@ function branchCard(b: BranchRow, on: BranchActions): HTMLElement {
         )
       : null,
     b.note !== null ? h("div", { class: "muted small" }, b.note) : null,
+  );
+}
+
+/** What a branch changed, inside its card: the commits, then the files, in a block that scrolls. */
+function changesBlock(open: OpenChanges): HTMLElement {
+  const box = (...inside: Child[]): HTMLElement => h("div", { class: "branch-changes small", dataset: { e2e: "branch-changes" } }, ...inside);
+  if (open.error !== null) return box(h("div", { class: "tone-bad change-error" }, open.error));
+  if (open.data === null) return box(h("div", { class: "muted" }, "Reading its changes…"));
+  const v = changesView(open.data);
+  const more = (text: string | null): Child => (text !== null ? h("div", { class: "muted" }, text) : null);
+  return box(
+    h("div", { class: "muted" }, h("span", {}, v.total), v.uncommitted !== null ? h("span", {}, " · ", h("span", { class: "tone-warn" }, UNCOMMITTED_MARK), ` ${v.uncommitted}`) : null),
+    v.commits.length + v.files.length > 0
+      ? h(
+          "div",
+          { class: "change-list", dataset: { keep: `changes-${open.handle}` } },
+          ...v.commits.map((c) => h("div", { class: "change", dataset: { commit: c.sha } }, h("span", { class: "change-subject", title: c.subject }, c.subject), h("code", { class: "muted" }, c.sha))),
+          more(v.moreCommits),
+          ...v.files.map(fileLine),
+          more(v.moreFiles),
+        )
+      : null,
+  );
+}
+
+function fileLine(f: FileRow): HTMLElement {
+  return h(
+    "div",
+    { class: "change", title: f.hover, dataset: { file: f.path } },
+    h("code", { class: `tone-${f.tone}` }, f.letter),
+    h("div", { class: "branch-path" }, h("bdi", {}, f.path)),
+    h("span", { class: "num muted" }, f.lines),
+    f.uncommitted ? h("span", { class: "tone-warn" }, UNCOMMITTED_MARK) : null,
   );
 }
 

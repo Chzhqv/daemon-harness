@@ -3,8 +3,8 @@
  * what `h` and `put` use. It proves which elements are built, kept and replaced, not how they look.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import type { BoardLedger, BranchView, JobView } from "./api.ts";
-import { branchesPanel, costPanel, jobsPanel, put, tabBar, type BranchActions, type JobActions, type OpenLog, type Stops } from "./panels.ts";
+import type { BoardLedger, BranchChanges, BranchView, JobView } from "./api.ts";
+import { branchesPanel, costPanel, jobsPanel, put, tabBar, type BranchActions, type BranchesRead, type JobActions, type OpenChanges, type OpenLog, type Stops } from "./panels.ts";
 import { clock } from "./view.ts";
 
 type Listener = (e: { stopPropagation(): void; currentTarget: unknown }) => void;
@@ -350,17 +350,18 @@ describe("the Branches tab's elements", () => {
   const branch = (over: Partial<BranchView> = {}): BranchView => ({ handle: "w1", retired: false, repo: "/home/u/shop", branch: "daemon/b1-w1", target: "main", path: "/home/u/.daemon/worktrees/b1/w1", ahead: 0, uncommitted: 0, bytes: 12_000_000, merge: null, ...over });
   const actions = (): { on: BranchActions; done: string[] } => {
     const done: string[] = [];
-    return { done, on: { refresh: () => done.push("refresh"), copy: (command) => done.push(`copy ${command}`) } };
+    return { done, on: { changes: (handle) => done.push(`changes ${handle}`), refresh: () => done.push("refresh"), copy: (command) => done.push(`copy ${command}`) } };
   };
+  const panel = (read: BranchesRead | null, reading: boolean, on: BranchActions, open: OpenChanges | null = null, canList = true): HTMLElement[] => branchesPanel(read, reading, open, canList, on);
 
   it("says that it is reading, that it was not read, and that no branch is left, each with Refresh", () => {
     const { on, done } = actions();
     const box = new FakeElement("div");
-    show(box, branchesPanel(null, true, on));
+    show(box, panel(null, true, on));
     expect([box.children.length, marked(box, "branches-total").textContent, marked(box, "branches-refresh").attrs.has("disabled")]).toEqual([1, "Reading the members' branches…Reading…", true]);
-    show(box, branchesPanel(null, false, on));
+    show(box, panel(null, false, on));
     expect(marked(box, "branches-total").textContent).toBe("The branches were not read.Refresh");
-    show(box, branchesPanel({ data: [] }, false, on));
+    show(box, panel({ data: [] }, false, on));
     expect(marked(box, "branches-total").textContent).toBe("No member's worktree or branch is left.Refresh");
     marked(box, "branches-refresh").click();
     expect(done).toEqual(["refresh"]);
@@ -370,10 +371,10 @@ describe("the Branches tab's elements", () => {
     const { on, done } = actions();
     const box = new FakeElement("div");
     const merge = "git -C /home/u/shop merge daemon/b1-w2";
-    show(box, branchesPanel({ data: [branch(), branch({ handle: "w2", branch: "daemon/b1-w2", ahead: 3, uncommitted: 1, merge }), branch({ handle: "w3", retired: true, path: null, bytes: null })] }, false, on));
+    show(box, panel({ data: [branch(), branch({ handle: "w2", branch: "daemon/b1-w2", ahead: 3, uncommitted: 1, merge }), branch({ handle: "w3", retired: true, path: null, bytes: null })] }, false, on));
     expect(box.children.map((c) => c.dataset["branch"])).toEqual([undefined, "w2", "w1", "w3"]);
     expect(marked(box, "branches-total").textContent).toBe("3 branches · 1 with work to merge or commit · 24 MB on diskRefresh");
-    expect(texts(box.children[1]!)).toEqual(["@w212 MB", "daemon/b1-w2 in shop", "3 commits not in main · 1 file not committed", "/home/u/.daemon/worktrees/b1/w1", `${merge}Copy`]);
+    expect(texts(box.children[1]!)).toEqual(["@w212 MB", "daemon/b1-w2 in shop", "3 commits not in main · 1 file not committedChanges", "/home/u/.daemon/worktrees/b1/w1", `${merge}Copy`]);
     expect(texts(box.children[2]!)).toEqual(["@w112 MB", "daemon/b1-w1 in shop", "nothing to merge into main", "/home/u/.daemon/worktrees/b1/w1"]);
     expect(texts(box.children[3]!)).toEqual(["@w3retiredworktree gone", "daemon/b1-w1 in shop", "nothing to merge into main", "Merged and clean: the daemon removes it when its member's retire is done, or at its next start."]);
     marked(box, "branch-copy").click();
@@ -385,17 +386,88 @@ describe("the Branches tab's elements", () => {
     const box = new FakeElement("div");
     const first = "git -C /home/u/shop merge daemon/b1-w1";
     const second = "git -C /home/u/shop-2 merge daemon/b1-w1";
-    show(box, branchesPanel({ data: [branch({ ahead: 1, merge: first })] }, false, on));
+    show(box, panel({ data: [branch({ ahead: 1, merge: first })] }, false, on));
     const card = box.children[1]!;
     const button = marked(box, "branch-copy");
-    show(box, branchesPanel({ data: [branch({ ahead: 1, merge: first })] }, false, on));
+    show(box, panel({ data: [branch({ ahead: 1, merge: first })] }, false, on));
     expect([box.children[1] === card, marked(box, "branch-copy") === button]).toEqual([true, true]);
     button.click();
     // Another command for the same branch, with every other word of the card as before: a button
     // that had kept the first command in its listener, and stayed, would copy the first again.
-    show(box, branchesPanel({ data: [branch({ ahead: 1, merge: second })] }, false, on));
+    show(box, panel({ data: [branch({ ahead: 1, merge: second })] }, false, on));
     expect(box.children[1] === card).toBe(true);
     marked(box, "branch-copy").click();
     expect(done).toEqual([`copy ${first}`, `copy ${second}`]);
+  });
+
+  const file = { path: "src/a.ts", state: "changed" as const, added: 3, removed: 1, committed: true, uncommitted: false };
+  const changes: BranchChanges = {
+    handle: "w1",
+    branch: "daemon/b1-w1",
+    target: "main",
+    commits: [{ sha: "0123456789abcdef", subject: "Add a cart", at_ms: 0 }],
+    commits_more: 0,
+    files: [file, { ...file, path: "src/new.ts", from: "src/old.ts", state: "renamed", uncommitted: true }],
+    files_more: 12,
+  };
+  const work = { data: [branch({ ahead: 1 }), branch({ handle: "w2", uncommitted: 1 }), branch({ handle: "w3" })] };
+  const buttons = (box: FakeElement): (string | undefined)[][] => box.querySelectorAll("[data-changes]").map((b) => [b.dataset["changes"], b.attrs.get("aria-expanded")]);
+
+  it("has a Changes button on the cards with work, and none for a daemon that cannot list them", () => {
+    const { on, done } = actions();
+    const box = new FakeElement("div");
+    show(box, panel(work, false, on));
+    expect(buttons(box)).toEqual([["w1", "false"], ["w2", "false"]]);
+    box.querySelectorAll("[data-changes]")[1]!.click();
+    expect(done).toEqual(["changes w2"]);
+    show(box, panel(work, false, on, { handle: "w1", data: changes, error: null }, false));
+    expect([buttons(box), marked(box, "branch-changes")]).toEqual([[], undefined]);
+    expect(texts(box.children[1]!)[2]).toBe("1 commit not in main");
+  });
+
+  it("lists the commits and the files inside the open card, and says how many more there are", () => {
+    const { on, done } = actions();
+    const box = new FakeElement("div");
+    show(box, panel(work, false, on, { handle: "w1", data: null, error: null }));
+    expect(marked(box, "branch-changes").textContent).toBe("Reading its changes…");
+    show(box, panel(work, false, on, { handle: "w1", data: changes, error: null }));
+    expect(buttons(box)).toEqual([["w1", "true"], ["w2", "false"]]);
+    const block = marked(box.children[1]!, "branch-changes");
+    expect(box.querySelectorAll("[data-e2e]").filter((e) => e.dataset["e2e"] === "branch-changes")).toEqual([block]);
+    expect(block.children[0]!.textContent).toBe("1 commit · 14 files · ● 1 of those listed not committed");
+    const list = one(block, "data-keep");
+    expect(list.children.map(texts)).toEqual([["Add a cart", "0123456"], ["M", "src/a.ts", "+3 −1"], ["R", "src/old.ts → src/new.ts", "+3 −1", "●"], []]);
+    expect(list.children[3]!.textContent).toBe("and 12 more files");
+    // The path is in the element that the style sheet cuts at its start; the hover has it whole.
+    expect([list.children[1]!.children[1]!.className, list.children[1]!.attrs.get("title")]).toEqual(["branch-path", "changed, committed: src/a.ts"]);
+    // The same button closes it.
+    one(box, "data-changes").click();
+    expect(done).toEqual(["changes w1"]);
+    show(box, panel(work, false, on));
+    expect(marked(box, "branch-changes")).toBeUndefined();
+  });
+
+  it("says why a read failed, and that nothing differs", () => {
+    const { on } = actions();
+    const box = new FakeElement("div");
+    show(box, panel(work, false, on, { handle: "w1", data: null, error: "EINVALID: @w1: git log failed" }));
+    expect(marked(box, "branch-changes").textContent).toBe("EINVALID: @w1: git log failed");
+    show(box, panel(work, false, on, { handle: "w1", data: { ...changes, commits: [], files: [], files_more: 0 }, error: null }));
+    expect(texts(marked(box, "branch-changes"))).toEqual(["Nothing differs from main."]);
+  });
+
+  it("keeps an open list and its scroll position through a refresh, and through a change of the list", () => {
+    const { on } = actions();
+    const box = new FakeElement("div");
+    const open = { handle: "w1", data: changes, error: null };
+    show(box, panel(work, false, on, open));
+    const block = marked(box, "branch-changes");
+    const list = one(box, "data-keep");
+    list.scrollTop = 80;
+    show(box, panel(work, true, on, open)); // Refresh reads "Reading…" meanwhile
+    show(box, panel({ data: [...work.data] }, false, on, { ...open, data: structuredClone(changes) }));
+    expect([marked(box, "branch-changes") === block, one(box, "data-keep") === list, list.scrollTop]).toEqual([true, true, 80]);
+    show(box, panel(work, false, on, { ...open, data: { ...changes, commits: [] } }));
+    expect([one(box, "data-keep").children[0]!.dataset["file"], one(box, "data-keep").scrollTop]).toEqual(["src/a.ts", 80]);
   });
 });

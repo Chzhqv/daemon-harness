@@ -1,7 +1,7 @@
 /**
  * Pure helpers for what the app shows: no DOM, no Tauri, so they are tested on their own.
  */
-import type { BoardInfo, BoardLedger, BranchView, JobLog, JobView, LedgerRun } from "./api.ts";
+import type { BoardInfo, BoardLedger, BranchChanges, BranchView, ChangedFile, JobLog, JobView, LedgerRun } from "./api.ts";
 
 export type TraceLineKind = "run" | "context" | "model" | "call" | "result" | "error" | "note";
 
@@ -533,6 +533,8 @@ export interface BranchRow {
   merge: string | null;
   /** What happens to a retired member's branch that is merged and clean. Null for any other. */
   note: string | null;
+  /** It holds commits to merge or files to commit, so there are changes to list. */
+  changes: boolean;
 }
 
 /** True when a branch holds work that is nowhere else: commits to merge, or files to commit. */
@@ -554,6 +556,7 @@ function branchRow(b: BranchView): BranchRow {
     path: b.path,
     merge: b.merge,
     note: awaitsRemoval(b) ? "Merged and clean: the daemon removes it when its member's retire is done, or at its next start." : null,
+    changes: holdsWork(b),
   };
 }
 
@@ -573,6 +576,74 @@ export const BRANCH_SETTLE_READS = 5;
 /** The Branches tab's rows: the branches that hold work first, each group in the daemon's order. */
 export function branchRows(branches: readonly BranchView[]): BranchRow[] {
   return [...branches.filter(holdsWork), ...branches.filter((b) => !holdsWork(b))].map(branchRow);
+}
+
+/** One changed file, as a line of a card's open list. */
+export interface FileRow {
+  /** A, M, D or R, as git and `daemon board changes` have it. */
+  letter: string;
+  tone: Tone;
+  /** The path; a renamed file's as "old → new". */
+  path: string;
+  /** "+3 −1", "binary", or "not counted". */
+  lines: string;
+  uncommitted: boolean;
+  /** The hover text: the state in words, the whole path, and where the change is. */
+  hover: string;
+}
+
+/** What `board.changes` returned, as a card's open list words it. */
+export interface ChangesView {
+  /** "2 commits · 3 files", or that nothing differs. */
+  total: string;
+  /** "1 not committed", beside the mark that such a file has. Null: none. */
+  uncommitted: string | null;
+  commits: { sha: string; subject: string }[];
+  /** "and 3 more commits", "and 12 more files". Null: the list is whole. */
+  moreCommits: string | null;
+  files: FileRow[];
+  moreFiles: string | null;
+}
+
+/** The mark of a file that has changes in the worktree that are not committed. */
+export const UNCOMMITTED_MARK = "●";
+
+const FILE_STATES = {
+  added: { letter: "A", tone: "live" },
+  changed: { letter: "M", tone: "plain" },
+  deleted: { letter: "D", tone: "bad" },
+  renamed: { letter: "R", tone: "plain" },
+} as const;
+
+function fileRow(f: ChangedFile): FileRow {
+  const path = f.from !== undefined ? `${f.from} → ${f.path}` : f.path;
+  const where = f.uncommitted ? (f.committed ? "committed, with more changes not committed" : "not committed") : "committed";
+  return {
+    ...FILE_STATES[f.state],
+    path,
+    lines: f.added !== null ? `+${f.added} −${f.removed ?? 0}` : f.removed === null ? "binary" : "not counted",
+    uncommitted: f.uncommitted,
+    hover: `${f.state}, ${where}: ${path}`,
+  };
+}
+
+export function changesView(c: BranchChanges): ChangesView {
+  const more = (n: number, what: string): string | null => (n > 0 ? `and ${count(n)} more ${what}${n === 1 ? "" : "s"}` : null);
+  const loose = c.files.filter((f) => f.uncommitted).length;
+  return {
+    total: c.commits.length === 0 && c.files.length === 0 ? `Nothing differs from ${c.target}.` : `${some(c.commits.length + c.commits_more, "commit")} · ${some(c.files.length + c.files_more, "file")}`,
+    // Of a list that was cut, only the marks that are listed are known.
+    uncommitted: loose === 0 ? null : `${count(loose)}${c.files_more > 0 ? " of those listed" : ""} not committed`,
+    commits: c.commits.map((k) => ({ sha: k.sha.slice(0, 7), subject: k.subject })),
+    moreCommits: more(c.commits_more, "commit"),
+    files: c.files.map(fileRow),
+    moreFiles: more(c.files_more, "file"),
+  };
+}
+
+/** Whether the list open under `handle`'s card stays after the branches were read again: its card is there and still has changes. */
+export function changesStay(handle: string, branches: readonly BranchView[]): boolean {
+  return branches.some((b) => b.handle === handle && holdsWork(b));
 }
 
 /** The line above the rows: "3 branches · 2 with work to merge or commit · 340 MB on disk". */

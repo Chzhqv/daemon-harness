@@ -54,6 +54,7 @@ Rules everything else follows:
 |             | `hub.ts`                                                         | **BoardHub**: every loaded board; model resolution from config; the drain before a restart or an upgrade, its note and the `[restart]` posts after it |
 |             | `slots.ts` | **RunSlots**: the cap on runs at once over every board, and the queue for a slot |
 |             | `ledger.ts`                                                      | **The ledger**: each run's calls, tokens, cost and time, read from the traces                 |
+|             | `changes.ts` | What a member's branch and worktree changed: commits and files, read from git for `board.changes` |
 | | `sql.ts` | **board_sql**: read-only SQL over one board, in a worker thread with a time limit |
 |             | `subscription.ts`                                                | **LogPump**: gapless live streaming of events to clients                                      |
 | `agent/`  | `loop.ts`                                                        | **runLoop**: model call, tool calls, repeat; retries, fallback, compaction                    |
@@ -76,10 +77,10 @@ methods as the CLI, over the network door.
 | `app/src-tauri/src/main.rs` | Tauri 2 shell: opens the window; `connection` (reads `[server] http` and the token file), `list_dirs` (folders for the picker) and `e2e_report` (self-test only) |
 | `app/src/api.ts` | `Daemon`: calls over `POST /rpc`; live views over one WebSocket, each resuming from its last seq after a reconnect |
 | `app/src/main.ts`, `style.css` | The screens: boards, threads, feed, composer with wake chips, members (add, retire), a member's live diary; the right column's open tab, and the calls and timers that read the Cost, Jobs and Branches tabs |
-| `app/src/panels.ts` | The right column's tab bar and its Cost, Jobs and Branches tabs, built from what `board.cost`, `job.list`, `job.read` and `board.branches` returned; `put` brings the column up to date in place, changing only what differs (unit-tested against a stand-in for the DOM) |
+| `app/src/panels.ts` | The right column's tab bar and its Cost, Jobs and Branches tabs, built from what `board.cost`, `job.list`, `job.read`, `board.branches` and `board.changes` returned; `put` brings the column up to date in place, changing only what differs (unit-tested against a stand-in for the DOM) |
 | `app/src/folders.ts` | The folder picker: walk folders, filter, choose |
 | `app/src/dom.ts` | The tiny `h()` element helper the screens share |
-| `app/src/view.ts` | Pure helpers: trace events as plain lines, cost, model labels, default wake, breadcrumbs, list multi-select; a board's ledger and jobs as the Cost and Jobs tabs word them: durations, shares, the order, the cut at 50, a job's state, a log's end; a member's branch as the Branches tab words it (unit-tested) |
+| `app/src/view.ts` | Pure helpers: trace events as plain lines, cost, model labels, default wake, breadcrumbs, list multi-select; a board's ledger and jobs as the Cost and Jobs tabs word them: durations, shares, the order, the cut at 50, a job's state, a log's end; a member's branch, and what it changed, as the Branches tab words them (unit-tested) |
 | `app/scripts/start.sh` | `npm start`: starts the daemon if needed, then the window |
 | `app/src/e2e.ts`, `app/scripts/e2e.sh` | The self-test that drives the real window against the real daemon (`DAEMON_APP_E2E=1`) |
 
@@ -1247,6 +1248,19 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
 - **Branches.** `board.branches` reads git and `du` for each member with a recorded worktree and changes
   nothing. `ahead` counts the commits the main worktree's branch does not have. The CLI prints it
   (`daemon board branches`) and the app's Branches tab shows it.
+- **Changes** (`changes.ts`). `board.changes {board, handle}` says what one member's branch and worktree
+  hold, the member retired or not: the commits the main checkout's HEAD does not have (newest first, at
+  most 50) and every file that differs between the merge base with that HEAD and what the worktree
+  holds now (in path order, at most 200), each list with the count of what was cut. A file is added,
+  changed, deleted or renamed, with its line counts, and says whether a commit on the branch touches it
+  and whether the worktree has it uncommitted. An untracked file is read to count its lines, up to
+  1 MB; an ignored one is not listed. A file that was committed and then changed back in the worktree
+  does not differ, so it is not listed, though a merge would bring the committed version. With the
+  folder gone, the branch alone answers. Nothing is written: the comparison is `git diff-index`, which
+  does not refresh the index, and `git status` runs with `--no-optional-locks`. Names are read with
+  `-z`. An unknown member is `ENOTFOUND`; one with no worktree, one whose worktree and branch are both
+  gone, and a git that fails are `EINVALID`. The CLI prints it (`daemon board changes`), and the app's
+  Branches tab opens it in a card.
 
 ### Budget and run cap (`board.ts`, `slots.ts`)
 
@@ -1340,7 +1354,7 @@ the tests' daemons have none, so they never show one.
 | ------- | ----------------------------------------------------------------------------------------------------------------------------- |
 | Daemon  | `initialize`, `daemon.status`, `daemon.shutdown`                                                                        |
 | Threads | `thread.create`, `thread.get`, `thread.events`, `thread.subscribe`, `thread.unsubscribe`                            |
-| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.budget`, `board.branches` |
+| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.budget`, `board.branches`, `board.changes` |
 | Members | `member.add`, `member.retire`, `member.tool` (member token only)                                                          |
 | Jobs    | `job.list`, `job.read`, `job.stop` (the human's job control, section 7)                                                   |
 | Traces  | `trace.events`, `trace.subscribe`                                                                                         |
@@ -1415,6 +1429,7 @@ check, timed on the monotonic clock):
 daemon daemon run | status [--json] | stop [--force] | restart [--force] | upgrade [--now] [--wait <s>] [--always]
 daemon board new [--cwd <dir>] [--model <id>] [--driver daemon|claude] [--title <t>] [--no-lead] [--] ["<first message>"]
 daemon board list | show <board> | watch <board> | wait <board> | cost <board> | branches <board> [--json]
+daemon board changes <board> <handle> [--json]
 daemon board budget <board> [<usd>|none]
 daemon setup [claude|service [--remove]]
 daemon board pin <board> <seq>  ·  daemon board unpin <board> <seq>
@@ -1944,3 +1959,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-22 | `scripts/first-install.sh` goes from a fresh clone to a `daemon` command: the pinned Node (checked against its published SHA-256), the build and the launcher. GitHub Actions runs the typecheck and the unit tests on `main` and on pull requests |
 | 2026-12-25 | The desktop app's right column has tabs: `Members`, `Cost` (the ledger of `board.cost`: the total with the budget, a card a member, the newest 50 runs; read when the tab opens, on Refresh and every 10 s while a run is going) and `Jobs` (`job.list`, the end of a job's log with `job.read`, Stop in two clicks with `job.stop`; read every 2 s and at a `job_*` event while the tab is open, else only the count of running jobs). The tabs are in the new `app/src/panels.ts`, their wording in `app/src/view.ts`. No daemon change |
 | 2026-12-25 | The desktop app's right column has a fourth tab, `Branches`: what `board.branches` returns, the members' worktrees and branches that are still there, those with commits to merge or files to commit first, with the merge command to copy. Read when the tab opens, on Refresh and when a member is added or retired. No daemon change |
+| 2026-12-25 | `daemon board changes <board> <handle>` (RPC `board.changes`) lists what a member's branch and worktree changed: the commits not in the main checkout's branch and each file with its state, its lines added and removed and whether it is uncommitted. It reads git and writes nothing. In the desktop app's Branches tab, a card with work has a **Changes** button that opens the same list in the card. The parsing is in the new `src/board/changes.ts` |

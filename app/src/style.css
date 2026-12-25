@@ -265,6 +265,17 @@ button.danger { color: var(--bad); border-color: var(--bad); }
 /* Branches tab: a card a worktree or branch, with the command that merges it to copy. */
 .branch-disk { margin-left: auto; white-space: nowrap; }
 .branch-path { font-family: var(--mono); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; direction: rtl; text-align: left; }
+.branch-work { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.branch-work button { flex: 0 0 auto; }
+/* What the branch changed, open inside its card: the box of a job's log. */
+.branch-changes { margin: 6px 0; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+.change-list { margin-top: 4px; max-height: 260px; overflow-x: hidden; overflow-y: auto; }
+.change { display: flex; align-items: baseline; gap: 6px; }
+.change code { flex: 0 0 auto; font-family: var(--mono); font-size: 11px; }
+.change-subject { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.change .branch-path { flex: 1 1 auto; min-width: 0; }
+.change .num { flex: 0 0 auto; font-size: 11px; }
+.change-error { overflow-wrap: anywhere; }
 .branch-merge { display: flex; align-items: center; gap: 6px; margin-top: 6px; padding: 4px 4px 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
 .branch-merge code { flex: 1 1 auto; min-width: 0; font-family: var(--mono); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; user-select: all; }
 .branch-merge button { flex: 0 0 auto; }

@@ -158,6 +158,30 @@ export interface BranchView {
   merge: string | null;
 }
 
+/** `board.changes`: what one member's branch and worktree hold that `target` does not. */
+export interface BranchChanges {
+  handle: string;
+  branch: string;
+  target: string;
+  /** Newest first. The daemon cuts both lists and says how many more there are. */
+  commits: { sha: string; subject: string; at_ms: number }[];
+  commits_more: number;
+  files: ChangedFile[];
+  files_more: number;
+}
+
+export interface ChangedFile {
+  path: string;
+  /** The path it had before, of a renamed file. */
+  from?: string;
+  state: "added" | "changed" | "deleted" | "renamed";
+  /** Line counts: both null for a binary file, `added` alone for an untracked file too large to count. */
+  added: number | null;
+  removed: number | null;
+  committed: boolean;
+  uncommitted: boolean;
+}
+
 /** A `board.event` or `trace.event` notification. */
 export interface LiveNote {
   subscription: number;

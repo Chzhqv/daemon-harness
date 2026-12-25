@@ -1,6 +1,6 @@
 /** Phase I: the app's pure helpers (what the diary and panels show). */
 import { describe, expect, it } from "vitest";
-import type { BoardLedger, BranchView, JobView, LedgerRun, LedgerTotals } from "./api.ts";
+import type { BoardLedger, BranchChanges, BranchView, ChangedFile, JobView, LedgerRun, LedgerTotals } from "./api.ts";
 import {
   alreadyEnded,
   awaitsRemoval,
@@ -8,6 +8,8 @@ import {
   branchesTotal,
   branchRows,
   budgetLine,
+  changesStay,
+  changesView,
   clock,
   costOf,
   costRows,
@@ -390,6 +392,7 @@ describe("the Branches tab", () => {
       path: "/wt/b1/w1",
       merge: "git -C /home/u/shop merge daemon/b1-w1",
       note: null,
+      changes: true,
     });
     expect(branchRows([branch({ target: "HEAD" })])[0]).toMatchObject({ commits: "nothing to merge into HEAD", uncommitted: null, tone: "plain", note: null });
     expect(branchRows([branch({ path: null, bytes: null })])[0]).toMatchObject({ disk: "worktree gone", path: null });
@@ -403,6 +406,44 @@ describe("the Branches tab", () => {
     // The two that hold work come first.
     const rows = branchRows([branch({ handle: "a", retired: true }), branch({ handle: "b", retired: true, ahead: 2 }), branch({ handle: "c", retired: true, uncommitted: 1 }), branch({ handle: "d" })]);
     expect(rows.map((r) => [r.handle, r.note])).toEqual([["b", null], ["c", null], ["a", note], ["d", null]]);
+  });
+
+  it("offers the changes of a branch that holds work, and keeps an open list only while it does", () => {
+    const branches = [branch({ handle: "a", ahead: 1 }), branch({ handle: "b", uncommitted: 1 }), branch({ handle: "c" })];
+    expect(branchRows(branches).map((r) => [r.handle, r.changes])).toEqual([["a", true], ["b", true], ["c", false]]);
+    expect(["a", "b", "c", "gone"].map((h) => changesStay(h, branches))).toEqual([true, true, false, false]);
+  });
+
+  it("words what a branch changed: the totals, each file's state, lines and mark, and what was cut", () => {
+    const file: ChangedFile = { path: "a.ts", state: "changed", added: 3, removed: 1, committed: true, uncommitted: false };
+    const changes: BranchChanges = { handle: "w1", branch: "daemon/b1-w1", target: "main", commits: [{ sha: "0123456789", subject: "Add a cart", at_ms: 0 }], commits_more: 0, files: [file], files_more: 0 };
+    expect(changesView(changes)).toEqual({
+      total: "1 commit · 1 file",
+      uncommitted: null,
+      commits: [{ sha: "0123456", subject: "Add a cart" }],
+      moreCommits: null,
+      files: [{ letter: "M", tone: "plain", path: "a.ts", lines: "+3 −1", uncommitted: false, hover: "changed, committed: a.ts" }],
+      moreFiles: null,
+    });
+    const rows = changesView({
+      ...changes,
+      files: [
+        { ...file, state: "added", added: null, removed: null, committed: false, uncommitted: true },
+        { ...file, state: "added", added: null, removed: 0, committed: false, uncommitted: true },
+        { ...file, state: "deleted", added: 0, removed: 9 },
+        { ...file, state: "renamed", from: "b.ts", uncommitted: true },
+      ],
+    });
+    expect([rows.total, rows.uncommitted]).toEqual(["1 commit · 4 files", "3 not committed"]);
+    expect(rows.files.map((f) => [f.letter, f.tone, f.path, f.lines, f.uncommitted, f.hover])).toEqual([
+      ["A", "live", "a.ts", "binary", true, "added, not committed: a.ts"],
+      ["A", "live", "a.ts", "not counted", true, "added, not committed: a.ts"],
+      ["D", "bad", "a.ts", "+0 −9", false, "deleted, committed: a.ts"],
+      ["R", "plain", "b.ts → a.ts", "+3 −1", true, "renamed, committed, with more changes not committed: b.ts → a.ts"],
+    ]);
+    const cut = changesView({ ...changes, commits_more: 1, files: [{ ...file, uncommitted: true }], files_more: 12 });
+    expect([cut.total, cut.uncommitted, cut.moreCommits, cut.moreFiles]).toEqual(["2 commits · 13 files", "1 of those listed not committed", "and 1 more commit", "and 12 more files"]);
+    expect(changesView({ ...changes, commits: [], files: [] }).total).toBe("Nothing differs from main.");
   });
 
   it("puts the branches that hold work first, each group in the order the daemon gave", () => {
