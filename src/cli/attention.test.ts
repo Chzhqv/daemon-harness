@@ -17,7 +17,7 @@ import { ago, itemLine, renderAttention } from "./attention.js";
 describe("what waits for the human, as text", () => {
   const now = new Date(2026, 11, 25, 12, 0).getTime();
   const MIN = 60_000;
-  const item = (over: Partial<AttentionItem>): AttentionItem => ({ board: 3, title: "Shop", kind: "post", from: "lead", thread: "main", seq: 12, at_ms: now - 5 * MIN, text: "Merge it?", resumes_ms: null, ...over });
+  const item = (over: Partial<AttentionItem>): AttentionItem => ({ board: 3, title: "Shop", kind: "post", from: "lead", thread: "main", seq: 12, at_ms: now - 5 * MIN, text: "Merge it?", resumes_ms: null, from_retired: false, ...over });
 
   it("says how long ago in the largest unit that fits", () => {
     expect([0, 59_999, MIN, 59 * MIN, 60 * MIN, 47 * 60 * MIN + 59 * MIN, 48 * 60 * MIN, 30 * 24 * 60 * MIN].map(ago)).toEqual([
@@ -55,6 +55,9 @@ describe("what waits for the human, as text", () => {
     expect(text[3]).toBe(`  line one line two ${"x".repeat(181)}…`); // 200 characters of the text, on one line
     expect(text[3]!.length).toBe(202);
     expect(text[4]).toBe('  answer: daemon post b3 --thread auth --wake w1 -- "<your answer>"');
+    // A member retired since cannot be woken: the answer goes to its thread without it.
+    expect(renderAttention([item({ from: "w1", thread: "auth", from_retired: true })], now)[4]).toBe('  answer: daemon post b3 --thread auth -- "<your answer>"');
+    expect(renderAttention([item({ from_retired: true })], now)[4]).toBe('  answer: daemon post b3 -- "<your answer>"');
     // A post of the daemon has no answer to give.
     expect(text.slice(5)).toEqual(["", "b5 Shop · @system in #main · #7 · 5 min ago", "  [health] @w1 run 3 failed: no route", "", "seen the posts? daemon attention clear [<board>]"]);
   });
@@ -190,7 +193,37 @@ describe("daemon attention", () => {
     expect((await cli("attention", "--all")).code).toBe(2);
     expect((await cli("attention", "clear", "b1", "b2")).code).toBe(2);
     expect((await cli("attention", "clear", "one")).code).toBe(2);
-    // A board that is not there has nothing waiting; the RPC itself refuses to mark it.
-    expect(await cli("attention", "clear", "b99")).toEqual({ code: 0, out: "b99: nothing waits for you", err: "" });
+    // A board that is not there is said so, as `daemon board show` says it, and not "nothing waits".
+    expect(await cli("attention", "clear", "b99")).toEqual({ code: 1, out: "", err: (await cli("board", "show", "b99")).err });
+    expect((await cli("attention", "clear", "b99")).err).toMatch(/b99 not found/);
+    // A board that is there with nothing waiting, archived or not, has nothing to clear.
+    const b = hub.create({ cwd: home, title: "Quiet", lead: false });
+    expect(await cli("attention", "clear", `b${b.id}`)).toEqual({ code: 0, out: `b${b.id}: nothing waits for you`, err: "" });
+    expect((await cli("board", "archive", `b${b.id}`)).code).toBe(0);
+    expect(await cli("attention", "clear", `b${b.id}`)).toEqual({ code: 0, out: `b${b.id}: nothing waits for you`, err: "" });
+  });
+
+  it("prints an answer command that the daemon takes, also when the member that asked has been retired", async () => {
+    const b = hub.create({ cwd: home, title: "Shop", lead: false });
+    b.addMember({ handle: "lead", permission: "orchestrator" });
+    b.addMember({ handle: "w1", permission: "orchestrator" });
+    // @w1 asks in #general and ends its run.
+    fake.enqueueFor("You are @w1", { toolCalls: [{ id: "c1", name: "board_post", arguments: { thread: "general", body: "Which port?", wake: ["human"] } }] }, { text: "done" });
+    expect((await cli("post", `b${b.id}`, "--thread", "general", "--wake", "w1", "go")).code).toBe(0);
+    expect((await cli("board", "wait", `b${b.id}`)).code).toBe(0);
+    const answerOf = async (): Promise<string[]> => {
+      const line = (await cli("attention")).out.split("\n").find((l) => l.startsWith("  answer: ")) ?? "";
+      // The line as a shell would cut it, with an answer in place of the placeholder.
+      return line.slice("  answer: daemon ".length).replace(' -- "<your answer>"', "").split(" ");
+    };
+    expect(await answerOf()).toEqual(["post", `b${b.id}`, "--thread", "general", "--wake", "w1"]);
+
+    expect((await cli("member", "retire", `b${b.id}`, "w1")).code).toBe(0);
+    // Waking the retired member is refused, so the line no longer names it.
+    expect((await cli("post", `b${b.id}`, "--thread", "general", "--wake", "w1", "--", "8080")).code).toBe(1);
+    const args = await answerOf();
+    expect(args).toEqual(["post", `b${b.id}`, "--thread", "general"]);
+    expect((await cli(...args, "--", "8080")).code).toBe(0);
+    expect(await cli("attention")).toEqual({ code: 0, out: "nothing waits for you", err: "" });
   });
 });

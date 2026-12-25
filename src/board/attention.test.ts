@@ -73,7 +73,7 @@ it("lists a post that woke the human until they answer in its thread", async () 
   expect(b.attention()).toEqual([]);
   await ask("Merge it?");
   expect(b.attention()).toEqual([
-    { board: b.id, title: "Shop", kind: "post", from: "w1", thread: "general", seq: seq("Merge it?"), at_ms: expect.any(Number), text: "Merge it?", resumes_ms: null },
+    { board: b.id, title: "Shop", kind: "post", from: "w1", thread: "general", seq: seq("Merge it?"), at_ms: expect.any(Number), text: "Merge it?", resumes_ms: null, from_retired: false },
   ]);
   // What the human writes in another thread answers nothing here; nor does a post that does not wake them.
   b.post({ author: "human", thread: "main", body: "noted, elsewhere", wake: [] });
@@ -148,7 +148,7 @@ it("lists a member on hold at a usage limit for as long as the hold lasts, seen 
   expect(b.attention()).toEqual([]);
   // The hold as the Claude Code driver records it: the run settles `error` with `held_through`.
   const settled = store.appendTrace(b.id, "w1", { type: "run_settled", run: 9, reason: "error", error: "usage limit reached", held_through: began, held_until: 5_000_000_000_000 });
-  const hold = { board: b.id, title: "Shop", kind: "hold", from: "w1", thread: null, seq: began, at_ms: settled.at_ms, text: "usage limit reached", resumes_ms: 5_000_000_000_000 };
+  const hold = { board: b.id, title: "Shop", kind: "hold", from: "w1", thread: null, seq: began, at_ms: settled.at_ms, text: "usage limit reached", resumes_ms: 5_000_000_000_000, from_retired: false };
   expect(began).toBeLessThan(b.fold.seenThrough);
   expect(b.attention(4_000_000_000_000)).toEqual([hold]);
 

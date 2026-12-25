@@ -1295,10 +1295,14 @@ inbox of section 5, which is what a working member is told mid-run.) Two things 
 
 - **A post that woke the human and has no answer.** A post by anyone else with `human` in its
   `wake`, not superseded, with no post by the human or a client (their own session) after it in its
-  thread. It is the rule a topic thread is kept open by (`threadSettled`). A `[health]` or
-  `[budget]` post is such a post, by `system`.
-- **A member on hold at a usage limit**, which no post says: a member in no run whose last
-  `run_settled` has `held_through`, until `held_until` has passed. `BoardStore.lastSettle` reads
+  thread. A topic thread is kept open by the same test (`threadSettled`), but by that test alone:
+  a post that was superseded, or that the human has marked seen (below), leaves this list and
+  still keeps its topic thread open until the human posts in it. A `[health]` or `[budget]` post
+  is such a post, by `system`. Each item says whether the post's author has been retired since
+  (`from_retired`): an answer cannot wake such a member.
+- **A member on hold at a usage limit**: a member in no run whose last `run_settled` has
+  `held_through`, until `held_until` has passed. The daemon says each hold in a `[health]` post,
+  but that post wakes nobody, so the first rule does not list it. `BoardStore.lastSettle` reads
   that one row from the end of the trace, not the trace.
 
 An answer is not always owed: a final report wakes the human and wants none. So the human can say
@@ -1308,22 +1312,29 @@ tells no member anything, wakes nobody and makes no notice. It is not a change o
 the fold does not move `updated_ms` for it, so marking an old board seen does not make it the
 project's latest, which is the one a new session of the human's joins (section 7, sessions).
 
-A hold cannot be marked seen. It is a state, not an event of the board, so no board seq says when
-it began: `held_through` is where the held run started to read, and the run may have posted, and the
-human may have marked those posts seen, before the limit stopped it. A hold is listed for as long as
-it lasts: until the member runs again, is retired, or `held_until` passes.
+A hold cannot be marked seen. It is a state that ends by itself, and the item's seq is not when it
+began: `held_through` is where the held run started to read, and the run may have posted, and the
+human may have marked those posts seen, before the limit stopped it. (The `[health]` post of the
+hold is written when it begins, but not when the daemon is stopping or the post fails, so the list
+does not lean on it.) A hold is listed for as long as it lasts: until the member runs again, is
+retired, or `held_until` passes.
 
 - `markSeen()` with no seq marks through the last post that waits now, and writes nothing when
   none waits or the human had seen that far: marking twice writes once. A seq the board does not
   have is refused, and so is an archived board.
 - `daemon attention [--json]` prints each item with the start of its text and the `daemon post`
-  line that answers it. `daemon attention clear [<board>]` reads the list and marks each board
+  line that answers it: outside `#main` the line wakes the member that asked, and leaves `--wake`
+  out when that member has been retired since, because a post that wakes a retired member is
+  refused. `daemon attention clear [<board>]` reads the list and marks each board
   through the last post it read, so a post that comes in meanwhile stays; it prints each post it
   cleared (`seen: …`) and each member that stays listed (`still on hold: …`).
 - The desktop app shows the same list as "Waiting for you" (`docs/desktop-ui.md`). It reads
   `board.attention` every 2 s with the board list and keeps no list of its own. Its "Seen" calls
   `board.seen` with one post's seq, and its "Seen all" marks each board through its last listed
   post, one call a board, as `clear` does.
+  cleared (`seen: …`) and each member that stays listed (`still on hold: …`). For a board with
+  nothing listed it asks the daemon for the board (`board.get`), so a board that is not there is
+  `not found` with exit 1, as in every other command, and not "nothing waits for you".
 
 ## 8. Models (`config.ts`, `provider.ts`, `loop.ts`)
 
@@ -1981,3 +1992,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-22 | `scripts/first-install.sh` goes from a fresh clone to a `daemon` command: the pinned Node (checked against its published SHA-256), the build and the launcher. GitHub Actions runs the typecheck and the unit tests on `main` and on pull requests |
 | 2026-12-25 | `daemon attention` (`board.attention`) lists what waits for the human over every board, oldest first: the posts that woke them and have no answer of theirs after them in their thread, and the members on hold at a usage limit. `daemon attention clear` (`board.seen`) writes `human_seen`, which takes the posts out without an answer; a hold stays listed until it ends |
 | 2026-12-25 | The desktop app lists what waits for the human ("Waiting for you", `board.attention` every 2 s): a click opens the post in its thread or, for a hold, the member's diary; "Seen" and "Seen all" call `board.seen`; each board's row and the window's title show the count. No change to the daemon |
+| 2026-12-25 | `daemon attention`: the `answer:` line leaves `--wake` out when the member that asked has been retired since (`from_retired` on each item), and `daemon attention clear <board>` says `not found` with exit 1 for a board that is not there |

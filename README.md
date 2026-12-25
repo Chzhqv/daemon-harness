@@ -380,9 +380,11 @@ b5 · @w1 is on hold at a usage limit · 20 min ago · goes on by itself at 15:0
 seen the posts? daemon attention clear [<board>]
 ```
 
-Answering a post takes it out. For a report that wants no answer, `daemon attention clear` (all
-boards) or `daemon attention clear b3` records that you have seen the posts that wait; it prints
-what it cleared, tells no agent anything and starts no run. A member on hold is not cleared: it
+Answering a post takes it out. The `answer:` line wakes the member that asked; when that member has
+been retired since, it leaves `--wake` out. For a report that wants no answer, `daemon attention
+clear` (all boards) or `daemon attention clear b3` records that you have seen the posts that wait;
+it prints what it cleared, tells no agent anything and starts no run. (A topic thread whose last
+post waits for you stays open until you post in it: marking the post seen does not archive it.) A member on hold is not cleared: it
 stays listed until it runs again, you retire it, or its limit resets. `daemon attention --json`
 prints the items for a script or a status bar.
 
