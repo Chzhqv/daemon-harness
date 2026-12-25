@@ -4,10 +4,11 @@
  * fed by the daemon's live events.
  */
 import "./style.css";
-import { Daemon, loadConnection, RpcError, type BoardGet, type BoardInfo, type Connection, type LinkState, type LiveNote, type MemberInfo, type PostView } from "./api.ts";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { Daemon, loadConnection, RpcError, type AttentionItem, type BoardGet, type BoardInfo, type Connection, type LinkState, type LiveNote, type MemberInfo, type PostView } from "./api.ts";
 import { $, h } from "./dom.ts";
 import { pickFolder } from "./folders.ts";
-import { baseName, clock, count, nowNote, runOpen, type NowNote, selectClick, tokensOf, costOf, defaultWake, modelLabel, money, traceLines } from "./view.ts";
+import { attentionByBoard, attentionLine, attentionNote, baseName, clock, count, nowNote, postsWaiting, replyWake, runOpen, type NowNote, seenThrough, selectClick, tokensOf, costOf, defaultWake, modelLabel, money, traceLines, windowTitle } from "./view.ts";
 
 // ------------------------------------------------------------ state
 
@@ -32,9 +33,15 @@ interface State {
   anchor: number | null;
   /** The selection bar is asking "are you sure?". */
   confirmMany: boolean;
+  /** What waits for the human over every board, as `board.attention` last gave it: replaced at each read, never changed here. */
+  attention: AttentionItem[];
+  /** "Seen all" is asking "are you sure?". */
+  confirmSeen: boolean;
 }
 
-const state: State = { boards: [], boardId: null, data: null, posts: new Map(), thread: "main", diary: null, wake: new Set(), link: "connecting", showArchived: false, confirmArchive: false, selected: new Set(), anchor: null, confirmMany: false };
+const state: State = { boards: [], boardId: null, data: null, posts: new Map(), thread: "main", diary: null, wake: new Set(), link: "connecting", showArchived: false, confirmArchive: false, selected: new Set(), anchor: null, confirmMany: false, attention: [], confirmSeen: false };
+/** The page's own title (index.html): the window's title while nothing waits. */
+const plainTitle = document.title;
 let daemon: Daemon;
 let boardLive: { close(): void } | null = null;
 let diaryLive: { close(): void } | null = null;
@@ -78,6 +85,7 @@ function layout(): void {
       h(
         "aside",
         { class: "left" },
+        h("section", { id: "attention", hidden: true, dataset: { e2e: "attention" } }),
         h("div", { class: "section-head" }, h("span", {}, "Boards"), h("button", { class: "small", dataset: { e2e: "new-board" }, onclick: openNewBoard }, "+ New")),
         h("nav", { id: "boards", dataset: { e2e: "boards" } }),
         h("div", { class: "section-head" }, h("span", {}, "Threads")),
@@ -125,12 +133,203 @@ function showLink(s: LinkState): void {
   el.title = s === "open" ? "live" : s === "connecting" ? "connecting…" : "disconnected: reconnecting";
 }
 
+// ------------------------------------------------------------ what waits for the human
+
+/** One read of `board.attention`: `n` counts the reads in the order they started; `items` is null when it failed. */
+interface AttentionRead {
+  n: number;
+  items: AttentionItem[] | null;
+}
+
+let attentionReads = 0;
+/** The `n` of the read that is shown. */
+let attentionShown = 0;
+
+/**
+ * Reads what waits for the human over every board. It never rejects (an older daemon has no such
+ * method): it is read next to the board list, which must not fail with it.
+ */
+async function readAttention(): Promise<AttentionRead> {
+  const n = ++attentionReads;
+  try {
+    return { n, items: (await daemon.call<{ items: AttentionItem[] }>("board.attention")).items };
+  } catch {
+    return { n, items: null };
+  }
+}
+
+/**
+ * Shows a read of the list: the section, the marks on the board rows, the window title. After a
+ * failed read the last one stays shown, as the boards do. A read that started before the one shown
+ * is dropped: "Seen" reads the list again, and a refresh that began earlier must not bring the post
+ * back.
+ */
+function showAttention(read: AttentionRead): void {
+  if (read.items !== null && read.n > attentionShown) {
+    attentionShown = read.n;
+    state.attention = read.items;
+  }
+  renderAttention();
+  renderBoards();
+}
+
+/** The native window does not follow the page's title, so it is set through Tauri (`core:window:allow-set-title`). */
+async function setWindowTitle(title: string): Promise<void> {
+  try {
+    await getCurrentWindow().setTitle(title);
+  } catch {
+    // the section still says what waits
+  }
+}
+
+function renderAttention(): void {
+  const items = state.attention;
+  const title = windowTitle(items.length, plainTitle);
+  if (title !== document.title) {
+    document.title = title;
+    void setWindowTitle(title);
+  }
+  const box = $("#attention");
+  const posts = postsWaiting(items);
+  if (posts === 0) state.confirmSeen = false;
+  box.hidden = items.length === 0;
+  if (items.length === 0) {
+    box.replaceChildren();
+    return;
+  }
+  const now = Date.now();
+  // The list is drawn again at every refresh: it keeps its place.
+  const top = box.querySelector(".attention-list")?.scrollTop ?? 0;
+  const list = h("nav", { class: "attention-list" }, ...items.map((i) => attentionItem(i, now)));
+  box.replaceChildren(
+    h(
+      "div",
+      { class: "section-head" },
+      h("span", { title: attentionNote(items.length), dataset: { e2e: "attention-count" } }, `Waiting for you (${items.length})`),
+      posts > 0 && !state.confirmSeen
+        ? h(
+            "button",
+            {
+              class: "small",
+              dataset: { e2e: "seen-all" },
+              title: "Marks every post listed here seen. A member on hold stays until its hold ends.",
+              // One post needs no second click; more do, since a seen mark cannot be taken back.
+              onclick: () => (posts > 1 ? ((state.confirmSeen = true), renderAttention()) : void seenAll()),
+            },
+            "Seen all",
+          )
+        : null,
+    ),
+    ...(state.confirmSeen
+      ? [h(
+          "div",
+          { class: "select-bar", dataset: { e2e: "seen-all-bar" } },
+          h("span", {}, `Mark ${posts} post${posts === 1 ? "" : "s"} seen? They leave this list; nothing is deleted.`),
+          h("div", { class: "row" },
+            h("button", { class: "small danger", dataset: { e2e: "seen-all-yes" }, onclick: () => void seenAll() }, "Seen all"),
+            h("button", { class: "small", onclick: () => ((state.confirmSeen = false), renderAttention()) }, "Cancel"),
+          ),
+        )]
+      : []),
+    list,
+  );
+  list.scrollTop = top;
+}
+
+/** One item: a click opens it; a post has a "Seen" button, a hold has none (it stays until it ends). */
+function attentionItem(i: AttentionItem, now: number): HTMLElement {
+  const l = attentionLine(i, now);
+  return h(
+    "div",
+    {
+      class: "attention-item",
+      role: "button",
+      tabindex: "0",
+      title: i.kind === "post" ? "Open this post in its thread" : "Open this member's diary",
+      dataset: { e2e: "attention-item", attention: `b${i.board}:${i.kind === "post" ? `#${i.seq}` : `@${i.from}`}` },
+      onclick: () => void openAttention(i),
+      onkeydown: (e: KeyboardEvent) => {
+        if (e.key === "Enter" && e.target === e.currentTarget) void openAttention(i);
+      },
+    },
+    h("div", { class: "attention-head" }, h("span", { class: "board-name" }, l.board), h("span", { class: "muted" }, l.ago)),
+    h(
+      "div",
+      { class: "attention-what" },
+      h("span", {}, l.what),
+      i.kind === "post"
+        ? h(
+            "button",
+            {
+              class: "small",
+              dataset: { e2e: "seen" },
+              title: "Seen: this post leaves the list, with any earlier post of this board that waits.",
+              onclick: (e: Event) => (e.stopPropagation(), void seen(i)),
+            },
+            "Seen",
+          )
+        : null,
+    ),
+    l.text !== "" ? h("div", { class: "attention-text muted" }, l.text) : null,
+  );
+}
+
+/** A click on an item: its board, then its post in its thread, or for a hold the member's diary. */
+async function openAttention(i: AttentionItem): Promise<void> {
+  if (state.boardId !== i.board) await openBoard(i.board);
+  // It did not open (the toast said why), or another board was opened meanwhile.
+  if (state.boardId !== i.board || state.data?.board.id !== i.board) return;
+  if (i.kind === "hold") {
+    if (state.diary !== i.from) openDiary(i.from);
+    return;
+  }
+  if (i.thread !== null && i.thread !== state.thread) selectThread(i.thread);
+  // An answer goes back to the member that asked: it is chosen in "Wakes", and the text field is ready.
+  state.wake = new Set(replyWake(state.thread, state.data.members, i.from));
+  renderWakeChips();
+  showPost(i.seq);
+  $<HTMLTextAreaElement>("#compose-text").focus();
+}
+
+/** Brings a post of the open thread into view and marks it for a moment. */
+function showPost(seq: number): void {
+  const feed = $("#feed");
+  const post = feed.querySelector<HTMLElement>(`[data-seq="${seq}"]`);
+  if (post === null) {
+    toast(`Post #${seq} is not loaded here. The app loads a board's newest 500 posts.`, "info");
+    return;
+  }
+  // Only the feed is moved (the page never scrolls): the post to its middle, or its top when it is taller.
+  feed.scrollTop += post.getBoundingClientRect().top - feed.getBoundingClientRect().top - Math.max(0, (feed.clientHeight - post.offsetHeight) / 2);
+  post.classList.add("found");
+  setTimeout(() => post.classList.remove("found"), 2000);
+}
+
+/** "Seen" on a post: the daemon records it, and the list is read again. Nothing is taken out here. */
+async function seen(i: AttentionItem): Promise<void> {
+  await guard("Marking the post seen", () => daemon.call("board.seen", { board: i.board, through: i.seq }));
+  showAttention(await readAttention());
+}
+
+/** "Seen all": each board through its last listed post, one call a board, then the list is read again. */
+async function seenAll(): Promise<void> {
+  state.confirmSeen = false;
+  const marks = seenThrough(state.attention);
+  const results = await Promise.allSettled(marks.map((m) => daemon.call("board.seen", m)));
+  const failed = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+  if (failed.length > 0) {
+    const why: unknown = failed[0]!.reason;
+    toast(`Marking seen failed on ${failed.length} of ${marks.length} board${marks.length === 1 ? "" : "s"}: ${why instanceof Error ? why.message : String(why)}`);
+  }
+  showAttention(await readAttention());
+}
+
 // ------------------------------------------------------------ boards
 
 async function loadBoards(): Promise<void> {
-  const r = await daemon.call<{ boards: BoardInfo[] }>("board.list");
+  const [r, waiting] = await Promise.all([daemon.call<{ boards: BoardInfo[] }>("board.list"), readAttention()]);
   state.boards = r.boards.sort((a, b) => b.updated_ms - a.updated_ms);
-  renderBoards();
+  showAttention(waiting);
 }
 
 /** The boards as the list shows them, top to bottom. */
@@ -202,7 +401,9 @@ function selectionBar(): HTMLElement | null {
   );
 }
 
-function boardItem(b: BoardInfo): HTMLElement {
+/** A board's row. `waits`: how many things wait for the human on each board. */
+function boardItem(b: BoardInfo, waits: ReadonlyMap<number, number>): HTMLElement {
+  const n = waits.get(b.id) ?? 0;
   return h(
     "button",
     {
@@ -213,6 +414,7 @@ function boardItem(b: BoardInfo): HTMLElement {
     },
     h("span", { class: "board-name" }, b.title ?? `b${b.id}`),
     h("span", { class: "muted" }, `b${b.id}`),
+    n > 0 ? h("span", { class: "badge attention", title: `${attentionNote(n)} on this board`, dataset: { e2e: "board-attention" } }, String(n)) : null,
     b.working > 0 ? h("span", { class: "badge working", title: "members working now" }, `${b.working} working`) : null,
     b.budget?.held === true ? h("span", { class: "badge", title: `no new run starts; raise it with: daemon board budget b${b.id} <usd>` }, "budget spent") : null,
   );
@@ -225,9 +427,10 @@ function renderBoards(): void {
   // Boards gone from the list (another client archived them) leave the selection.
   for (const id of state.selected) if (!state.boards.some((b) => b.id === id)) state.selected.delete(id);
   const bar = selectionBar();
+  const waits = attentionByBoard(state.attention);
   nav.replaceChildren(
     ...(bar !== null ? [bar] : []),
-    ...(live.length === 0 ? [h("p", { class: "empty" }, "No boards yet. Make one with + New.")] : live.map(boardItem)),
+    ...(live.length === 0 ? [h("p", { class: "empty" }, "No boards yet. Make one with + New.")] : live.map((b) => boardItem(b, waits))),
     ...(archived.length === 0
       ? []
       : [h(
@@ -242,7 +445,7 @@ function renderBoards(): void {
           },
           `${state.showArchived ? "▾" : "▸"} Archived (${archived.length})`,
         )]),
-    ...(state.showArchived ? archived.map(boardItem) : []),
+    ...(state.showArchived ? archived.map((b) => boardItem(b, waits)) : []),
   );
 }
 
@@ -327,17 +530,17 @@ async function readNotes(board: number, members: readonly MemberInfo[]): Promise
   );
 }
 
-/** Members' working/waiting state is not a board event, so it is read every few seconds. */
+/** Members' working/waiting state is not a board event, so it is read every few seconds; so are the board list and what waits for the human. */
 async function refresh(): Promise<void> {
   if (state.boardId === null) return;
   try {
     const id = state.boardId;
-    const [data, list] = await Promise.all([daemon.call<BoardGet>("board.get", { board: id, posts: 0 }), daemon.call<{ boards: BoardInfo[] }>("board.list")]);
+    const [data, list, waiting] = await Promise.all([daemon.call<BoardGet>("board.get", { board: id, posts: 0 }), daemon.call<{ boards: BoardInfo[] }>("board.list"), readAttention()]);
     await readNotes(id, data.members).catch(() => undefined);
     if (id !== state.boardId || state.data === null) return;
     state.data = { ...state.data, board: data.board, members: data.members, threads: data.threads };
     state.boards = list.boards.sort((a, b) => b.updated_ms - a.updated_ms);
-    renderBoards();
+    showAttention(waiting);
     renderThreads();
     renderBoardActions();
     if (state.diary === null) renderMembers();
@@ -375,6 +578,15 @@ function renderBoard(): void {
   renderBoardActions();
 }
 
+/** Shows a thread of the open board: its feed, and who a post there wakes by default. */
+function selectThread(slug: string): void {
+  state.thread = slug;
+  resetWake();
+  renderThreads();
+  renderFeed();
+  renderWakeChips();
+}
+
 function renderThreads(): void {
   const d = state.data;
   if (d === null) return;
@@ -386,13 +598,7 @@ function renderThreads(): void {
           class: `thread-item ${t.slug === state.thread ? "active" : ""} ${t.archived === true ? "archived" : ""}`,
           dataset: { thread: t.slug },
           ...(t.archived === true ? { title: "Archived. A post here opens it again." } : {}),
-          onclick: () => {
-            state.thread = t.slug;
-            resetWake();
-            renderThreads();
-            renderFeed();
-            renderWakeChips();
-          },
+          onclick: () => selectThread(t.slug),
         },
         `#${t.slug}`,
         t.title ? h("span", { class: "muted" }, t.title) : null,

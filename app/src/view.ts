@@ -1,6 +1,7 @@
 /**
  * Pure helpers for what the app shows: no DOM, no Tauri, so they are tested on their own.
  */
+import type { AttentionItem } from "./api.ts";
 
 export type TraceLineKind = "run" | "context" | "model" | "call" | "result" | "error" | "note";
 
@@ -145,6 +146,16 @@ export function defaultWake(threadSlug: string, members: readonly { handle: stri
   return members.filter((m) => m.permission === "orchestrator" && m.status.state !== "retired").map((m) => m.handle);
 }
 
+/**
+ * Who an answer to a waiting post wakes: the thread's default, and the member that asked when it is
+ * still on the board. A post of the daemon itself (`system`) has nobody to answer.
+ */
+export function replyWake(threadSlug: string, members: readonly { handle: string; permission: string; status: { state: string } }[], from: string): string[] {
+  const wake = defaultWake(threadSlug, members);
+  const asked = members.some((m) => m.handle === from && m.status.state !== "retired");
+  return asked && !wake.includes(from) ? [...wake, from] : wake;
+}
+
 /** The steps of a path, for breadcrumbs: "/home/me/x" → "/", "home", "me", "x" (each with its full path). */
 export function crumbs(path: string): { name: string; path: string }[] {
   const out = [{ name: "/", path: "/" }];
@@ -181,6 +192,75 @@ export function selectClick(selected: ReadonlySet<number>, order: readonly numbe
   if (next.has(id)) next.delete(id);
   else next.add(id);
   return next;
+}
+
+// ------------------------------------------------------------ what waits for the human
+
+/** How long ago, in the largest unit that fits: `just now`, `5 min ago`, `3 h ago`, `2 d ago`. The CLI's list says it the same way. */
+export function ago(ms: number): string {
+  const min = Math.floor(ms / 60_000);
+  if (min < 1) return "just now";
+  if (min < 60) return `${min} min ago`;
+  const hours = Math.floor(min / 60);
+  return hours < 48 ? `${hours} h ago` : `${Math.floor(hours / 24)} d ago`;
+}
+
+/** One item of the "Waiting for you" list, in the parts its row shows. */
+export interface AttentionLine {
+  /** The board's title, or its id when it has none. */
+  board: string;
+  /** Who and where: "@w1 in #general"; for a hold, that the member is on hold and when it goes on by itself. */
+  what: string;
+  ago: string;
+  /** The start of the post, or of what the provider said of the limit, on one line. */
+  text: string;
+}
+
+/** An item as its row shows it. A hold's time is worded by `clock`, as the diary words it. */
+export function attentionLine(item: AttentionItem, now: number): AttentionLine {
+  let what = `@${item.from} in #${item.thread ?? "?"}`;
+  if (item.kind === "hold") {
+    what = `@${item.from} is on hold at a usage limit`;
+    if (item.resumes_ms !== null) what += `, goes on by itself at ${clock(item.resumes_ms, now)}`;
+  }
+  return {
+    board: item.title === null || item.title.trim() === "" ? `b${item.board}` : oneLine(item.title, 60),
+    what,
+    ago: ago(Math.max(0, now - item.at_ms)),
+    text: oneLine(item.text, 120),
+  };
+}
+
+/** How many things wait on each board, for the mark on its row in the board list. */
+export function attentionByBoard(items: readonly AttentionItem[]): Map<number, number> {
+  const out = new Map<number, number>();
+  for (const i of items) out.set(i.board, (out.get(i.board) ?? 0) + 1);
+  return out;
+}
+
+/** "1 thing waits for you", "3 things wait for you": the hover text of a count. */
+export function attentionNote(n: number): string {
+  return n === 1 ? "1 thing waits for you" : `${n} things wait for you`;
+}
+
+/** How many of the items are posts: what "Seen all" marks. With more than one it asks first. */
+export function postsWaiting(items: readonly AttentionItem[]): number {
+  return items.filter((i) => i.kind === "post").length;
+}
+
+/**
+ * What "Seen all" sends: for each board, the seq of its last listed post, so a post that comes in
+ * after the list was read stays. A hold is left out: it cannot be marked seen.
+ */
+export function seenThrough(items: readonly AttentionItem[]): { board: number; through: number }[] {
+  const last = new Map<number, number>();
+  for (const i of items) if (i.kind === "post") last.set(i.board, Math.max(last.get(i.board) ?? 0, i.seq));
+  return [...last].map(([board, through]) => ({ board, through }));
+}
+
+/** The window's title: `(n) daemon` while n things wait, so a taskbar shows it; else the app's plain title. */
+export function windowTitle(n: number, plain: string): string {
+  return n > 0 ? `(${n}) daemon` : plain;
 }
 
 /** Tokens in these trace events: what the model read (fresh and cached) and wrote. Updated each step. */

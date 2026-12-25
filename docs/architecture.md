@@ -86,10 +86,10 @@ methods as the CLI, over the network door.
 | --- | --- |
 | `app/src-tauri/src/main.rs` | Tauri 2 shell: opens the window; `connection` (reads `[server] http` and the token file), `list_dirs` (folders for the picker) and `e2e_report` (self-test only) |
 | `app/src/api.ts` | `Daemon`: calls over `POST /rpc`; live views over one WebSocket, each resuming from its last seq after a reconnect |
-| `app/src/main.ts`, `style.css` | The screens: boards, threads, feed, composer with wake chips, members (add, retire), a member's live diary |
+| `app/src/main.ts`, `style.css` | The screens: what waits for the human ("Waiting for you", with its count in the window's title), boards, threads, feed, composer with wake chips, members (add, retire), a member's live diary |
 | `app/src/folders.ts` | The folder picker: walk folders, filter, choose |
 | `app/src/dom.ts` | The tiny `h()` element helper the screens share |
-| `app/src/view.ts` | Pure helpers: trace events as plain lines, cost, model labels, default wake, breadcrumbs, list multi-select (unit-tested) |
+| `app/src/view.ts` | Pure helpers: trace events as plain lines, cost, model labels, default wake, breadcrumbs, list multi-select, and for what waits for the human: an item's line, "ago", the count per board, the `through` per board of "Seen all", who an answer to a waiting post wakes, the window title (unit-tested) |
 | `app/scripts/start.sh` | `npm start`: starts the daemon if needed, then the window |
 | `app/src/e2e.ts`, `app/scripts/e2e.sh` | The self-test that drives the real window against the real daemon (`DAEMON_APP_E2E=1`) |
 
@@ -1569,6 +1569,10 @@ it lasts: until the member runs again, is retired, or `held_until` passes.
   line that answers it. `daemon attention clear [<board>]` reads the list and marks each board
   through the last post it read, so a post that comes in meanwhile stays; it prints each post it
   cleared (`seen: …`) and each member that stays listed (`still on hold: …`).
+- The desktop app shows the same list as "Waiting for you" (`docs/desktop-ui.md`). It reads
+  `board.attention` every 2 s with the board list and keeps no list of its own. Its "Seen" calls
+  `board.seen` with one post's seq, and its "Seen all" marks each board through its last listed
+  post, one call a board, as `clear` does.
 
 ### Keeping the computer awake (`daemon/power.ts`)
 
@@ -2443,3 +2447,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-25 | `daemon doctor [--json]` checks the install and says how to fix what is wrong: Node, the build's id, the config (never its values), the state folder, the database (read-only `quick_check`, schema, boards), the daemon's build, `claude`, `git`, desktop notifications, the service, the session plugin and free disk space. It changes nothing and needs no daemon; exit 1 when a check failed |
 | 2026-12-25 | `daemon recap [--hours <n>] [--board <board>] [--json]` (`board.recap`) says what each board did in the last n hours, 12 by default, and its state now (`working`, `waits for you`, `on hold`, `finished`, `idle`, `archived`): posts by whom, runs started and how runs ended, the model calls, tokens and cost of the window, jobs, members, threads, the last post of a member and the daemon's `[health]` and `[budget]` posts, then the totals. It is read from the logs; no model is called and nothing is kept. Each fact is counted at its own time, so a run that started before the window and ended in it counts by its end and by the calls it made in the window. Only the window's trace rows are read (`BoardStore.traceSince`): about 11 ms where the whole traces of a made-up board of 30,040 rows took about 175 ms |
 | 2026-12-25 | `daemon completion bash` prints a tab completion script for bash, written from one table of every command line (`cli/completion.ts`): commands and subcommands, a command line's flags once `--` is typed, the values of `--driver`, a folder after `--cwd` and `--repo`, and the ids of the open boards, read at Tab through the hidden `daemon __complete boards` (which waits 2 seconds at most for the daemon). A test holds the table to the usage text and the parser. `daemon thread <id> show` reads its flags before its id, as the other commands do |
+| 2026-12-25 | The desktop app lists what waits for the human ("Waiting for you", `board.attention` every 2 s): a click opens the post in its thread or, for a hold, the member's diary; "Seen" and "Seen all" call `board.seen`; each board's row and the window's title show the count. No change to the daemon |

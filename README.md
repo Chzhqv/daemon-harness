@@ -688,6 +688,12 @@ and Shift+click a range, then the bar above the list archives or restores them a
 The members list scrolls on its own; **+ Add a worker** at its foot opens the add form. Each member card has a **Now** box: what the agent last said, and the tool call it is making while
 it works. The diary shows the whole story; its header counts the cost and tokens as they grow.
 
+While something waits for you, **Waiting for you** is at the top of the left column: the list
+`daemon attention` prints. A click opens the post in its thread, or the diary of a member on hold.
+**Seen** takes a post out, with any earlier post of its board that waits; **Seen all** takes out
+every post listed. A member on hold stays until its hold ends. Each board's row and the window's
+title show the count.
+
 ## Local install
 
 - `~/.local/bin/daemon` is a small launcher that runs `dist/cli/main.js` with `.tools/node`. Rebuild with
