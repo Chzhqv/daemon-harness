@@ -1305,7 +1305,8 @@ section 10). Only the human sets one; no member has a tool for it.
   schedule, after the waits, `#fireLaters` reads the wall clock and makes each later post whose slot
   has come, soonest first. A timer that a change of the clock brought early finds nothing due and
   is set again. While a later post is open the timer is set at most a minute ahead
-  (`LATER_CHECK_MS`): a timer counts only the time the machine was awake, so after a suspend, or a
+  (`LATER_CHECK_MS`), and one that was set before, for a wait's time limit or a hold's end, is set
+  again that short: a timer counts only the time the machine was awake, so after a suspend, or a
   step forward of the wall clock, one set for the whole way would be that much late. The slot is
   then made within a minute. An interval is a fixed length of time (`every_ms`), not a time of
   day: a post every `1d` moves by an hour on the local clock when the clocks change. The post goes through the checks and the write of `post()` itself (`#checkPost`,

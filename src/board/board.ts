@@ -237,7 +237,7 @@ export const LATER_RETRY_MS = 1_000;
 export const LATER_CHECK_MS = 60_000;
 
 /** What the board's timer is set for when it is set for nothing (`#timerAt`). */
-const NO_TIMER: Readonly<{ wall: number; mono: number }> = { wall: Infinity, mono: Infinity };
+const NO_TIMER: Readonly<{ wall: number; mono: number; short: boolean }> = { wall: Infinity, mono: Infinity, short: false };
 /** A member in a run that nothing has been heard from for this long is reported to its owner, once. */
 export const HEALTH_STALL_MS = 10 * 60_000;
 /** The context kinds a new or compacted session is given again: the project's, then the board's. */
@@ -495,7 +495,8 @@ export class BoardRuntime {
   /**
    * What the timer is set for, each on its own clock: the next time limit of a wait, end of a hold
    * or slot of a later post on the wall clock (`Date.now()`), as the log stores it, and the next
-   * end of a delay on the monotonic clock (`performance.now()`). Infinity: none.
+   * end of a delay on the monotonic clock (`performance.now()`). Infinity: none. `short`: it was
+   * set while a later post was open, so no further ahead than `LATER_CHECK_MS`.
    */
   #timerAt = NO_TIMER;
   /**
@@ -2273,16 +2274,19 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
     for (const l of this.fold.laters.values()) wall = Math.min(wall, l.next_ms > now ? l.next_ms : now + LATER_RETRY_MS);
     let mono = Infinity;
     for (const d of this.#delays.values()) mono = Math.min(mono, d.due);
-    if (wall === this.#timerAt.wall && mono === this.#timerAt.mono) return;
+    // With a later post open the timer is short (`LATER_CHECK_MS`), so the slot is not missed by
+    // the time a suspended machine did not count. A timer set before the later post, for a time
+    // limit that is hours away, is not short: it is set again, although its time has not changed.
+    const short = this.fold.laters.size > 0;
+    if (wall === this.#timerAt.wall && mono === this.#timerAt.mono && short === this.#timerAt.short) return;
     clearTimeout(this.#timer);
     this.#timer = undefined;
-    this.#timerAt = { wall, mono };
+    this.#timerAt = { wall, mono, short };
     if ((wall === Infinity && mono === Infinity) || this.#stopping) return;
     // The earlier of the two, each from its own clock's now. A timer longer than Node's limit would
-    // fire at once; one that fires early only sets the next. With a later post open it is short
-    // (`LATER_CHECK_MS`), so the slot is not missed by the time a suspended machine did not count.
+    // fire at once; one that fires early only sets the next.
     const ms = Math.min(wall - Date.now(), mono - performance.now());
-    const most = this.fold.laters.size > 0 ? LATER_CHECK_MS : 2 ** 31 - 1;
+    const most = short ? LATER_CHECK_MS : 2 ** 31 - 1;
     this.#timer = setTimeout(() => {
       this.#timer = undefined;
       this.#timerAt = NO_TIMER;
