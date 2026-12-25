@@ -213,10 +213,10 @@ button.danger { color: var(--bad); border-color: var(--bad); }
 .now.open .now-said { -webkit-line-clamp: unset; display: block; }
 .now.open .now-doing { white-space: pre-wrap; }
 
-/* The right column's tabs. The Cost and Jobs tabs share one box that scrolls on its own; the open
-   tab's part of the column is shown and the rest is hidden. */
-.tabs { display: flex; gap: 4px; margin: 6px 0 8px; }
-.tab { border: 0; background: none; padding: 4px 10px; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; white-space: nowrap; }
+/* The right column's tabs. The Cost, Jobs and Branches tabs share one box that scrolls on its own;
+   the open tab's part of the column is shown and the rest is hidden. */
+.tabs { display: flex; gap: 2px; margin: 6px 0 8px; }
+.tab { border: 0; background: none; padding: 4px 8px; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; white-space: nowrap; }
 .tab:hover { background: var(--bg); }
 .tab.active { background: var(--accent-soft); color: var(--accent); }
 .panel { flex: 1 1 auto; min-height: 0; overflow-x: hidden; overflow-y: auto; padding-right: 2px; display: flex; flex-direction: column; gap: 8px; }
@@ -261,3 +261,10 @@ button.danger { color: var(--bad); border-color: var(--bad); }
 .job-log-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .job-log-text { margin: 0; max-height: 260px; overflow-x: hidden; overflow-y: auto; font-family: var(--mono); font-size: 11.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .job-log-head + .job-log-text { margin-top: 4px; }
+
+/* Branches tab: a card a worktree or branch, with the command that merges it to copy. */
+.branch-disk { margin-left: auto; white-space: nowrap; }
+.branch-path { font-family: var(--mono); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; direction: rtl; text-align: left; }
+.branch-merge { display: flex; align-items: center; gap: 6px; margin-top: 6px; padding: 4px 4px 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
+.branch-merge code { flex: 1 1 auto; min-width: 0; font-family: var(--mono); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; user-select: all; }
+.branch-merge button { flex: 0 0 auto; }

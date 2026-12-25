@@ -75,11 +75,11 @@ methods as the CLI, over the network door.
 | --- | --- |
 | `app/src-tauri/src/main.rs` | Tauri 2 shell: opens the window; `connection` (reads `[server] http` and the token file), `list_dirs` (folders for the picker) and `e2e_report` (self-test only) |
 | `app/src/api.ts` | `Daemon`: calls over `POST /rpc`; live views over one WebSocket, each resuming from its last seq after a reconnect |
-| `app/src/main.ts`, `style.css` | The screens: boards, threads, feed, composer with wake chips, members (add, retire), a member's live diary; the right column's open tab, and the calls and timers that read the Cost and Jobs tabs |
-| `app/src/panels.ts` | The right column's tab bar and its Cost and Jobs tabs, built from what `board.cost`, `job.list` and `job.read` returned; `put` brings the column up to date in place, changing only what differs (unit-tested against a stand-in for the DOM) |
+| `app/src/main.ts`, `style.css` | The screens: boards, threads, feed, composer with wake chips, members (add, retire), a member's live diary; the right column's open tab, and the calls and timers that read the Cost, Jobs and Branches tabs |
+| `app/src/panels.ts` | The right column's tab bar and its Cost, Jobs and Branches tabs, built from what `board.cost`, `job.list`, `job.read` and `board.branches` returned; `put` brings the column up to date in place, changing only what differs (unit-tested against a stand-in for the DOM) |
 | `app/src/folders.ts` | The folder picker: walk folders, filter, choose |
 | `app/src/dom.ts` | The tiny `h()` element helper the screens share |
-| `app/src/view.ts` | Pure helpers: trace events as plain lines, cost, model labels, default wake, breadcrumbs, list multi-select; a board's ledger and jobs as the Cost and Jobs tabs word them: durations, shares, the order, the cut at 50, a job's state, a log's end (unit-tested) |
+| `app/src/view.ts` | Pure helpers: trace events as plain lines, cost, model labels, default wake, breadcrumbs, list multi-select; a board's ledger and jobs as the Cost and Jobs tabs word them: durations, shares, the order, the cut at 50, a job's state, a log's end; a member's branch as the Branches tab words it (unit-tested) |
 | `app/scripts/start.sh` | `npm start`: starts the daemon if needed, then the window |
 | `app/src/e2e.ts`, `app/scripts/e2e.sh` | The self-test that drives the real window against the real daemon (`DAEMON_APP_E2E=1`) |
 
@@ -1245,7 +1245,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   and discards the worktree and its branch, in which nobody has worked. A worktree that a crash left
   before its member was added is removed by the next spawn of that handle when it is clean and merged.
 - **Branches.** `board.branches` reads git and `du` for each member with a recorded worktree and changes
-  nothing. `ahead` counts the commits the main worktree's branch does not have.
+  nothing. `ahead` counts the commits the main worktree's branch does not have. The CLI prints it
+  (`daemon board branches`) and the app's Branches tab shows it.
 
 ### Budget and run cap (`board.ts`, `slots.ts`)
 
@@ -1942,3 +1943,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-22 | `daemon setup service` installs a systemd user service that starts the daemon at login and again after a failure; `daemon daemon restart` of such a daemon goes through systemd |
 | 2026-12-22 | `scripts/first-install.sh` goes from a fresh clone to a `daemon` command: the pinned Node (checked against its published SHA-256), the build and the launcher. GitHub Actions runs the typecheck and the unit tests on `main` and on pull requests |
 | 2026-12-25 | The desktop app's right column has tabs: `Members`, `Cost` (the ledger of `board.cost`: the total with the budget, a card a member, the newest 50 runs; read when the tab opens, on Refresh and every 10 s while a run is going) and `Jobs` (`job.list`, the end of a job's log with `job.read`, Stop in two clicks with `job.stop`; read every 2 s and at a `job_*` event while the tab is open, else only the count of running jobs). The tabs are in the new `app/src/panels.ts`, their wording in `app/src/view.ts`. No daemon change |
+| 2026-12-25 | The desktop app's right column has a fourth tab, `Branches`: what `board.branches` returns, the members' worktrees and branches that are still there, those with commits to merge or files to commit first, with the merge command to copy. Read when the tab opens, on Refresh and when a member is added or retired. No daemon change |

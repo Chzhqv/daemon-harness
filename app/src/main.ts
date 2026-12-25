@@ -4,10 +4,10 @@
  * fed by the daemon's live events.
  */
 import "./style.css";
-import { Daemon, loadConnection, RpcError, type BoardGet, type BoardInfo, type BoardLedger, type Connection, type JobLog, type JobView, type LinkState, type LiveNote, type MemberInfo, type PostView } from "./api.ts";
+import { Daemon, loadConnection, RpcError, type BoardGet, type BoardInfo, type BoardLedger, type BranchView, type Connection, type JobLog, type JobView, type LinkState, type LiveNote, type MemberInfo, type PostView } from "./api.ts";
 import { $, h } from "./dom.ts";
 import { pickFolder } from "./folders.ts";
-import { costPanel, jobsPanel, put, tabBar, type JobsRead, type LedgerRead, type OpenLog } from "./panels.ts";
+import { branchesPanel, costPanel, jobsPanel, put, tabBar, type BranchesRead, type JobsRead, type LedgerRead, type OpenLog } from "./panels.ts";
 import { alreadyEnded, baseName, clock, count, ledgerDue, logAfterRead, LOG_LINES, nowNote, runningJobs, runOpen, type NowNote, selectClick, type Tab, tokensOf, costOf, defaultWake, modelLabel, money, traceLines } from "./view.ts";
 
 // ------------------------------------------------------------ state
@@ -359,6 +359,8 @@ function onBoardNote(note: LiveNote): void {
     if (post.thread === currentThread()?.id) appendPost(post);
   } else if (!String(e.type).startsWith("job_")) {
     void refresh();
+    // A member that comes or goes changes which worktrees there are.
+    if (e.type === "member_added" || e.type === "member_retired") void readBranches(false);
   } else if (tabs.open === "jobs") {
     // A job's start and end change only what the Jobs tab shows, and a member's commands come many
     // a minute: the board is not read again, and the jobs only while that tab is open.
@@ -653,14 +655,19 @@ interface Tabs {
   /** The job whose Stop button asks "Sure?", and the jobs a `job.stop` is on its way for. */
   sure: number | null;
   stopping: Set<number>;
+  branches: BranchesRead | null;
+  /** A read of the branches is on its way, and one more is owed after it: something changed meanwhile. */
+  branchesReading: boolean;
+  branchesOwed: boolean;
 }
 
-const noTabs = (): Tabs => ({ open: "members", running: 0, ledger: null, reading: false, worked: false, jobs: null, jobsRead: 0, log: null, sure: null, stopping: new Set() });
+const noTabs = (): Tabs => ({ open: "members", running: 0, ledger: null, reading: false, worked: false, jobs: null, jobsRead: 0, log: null, sure: null, stopping: new Set(), branches: null, branchesReading: false, branchesOwed: false });
 let tabs = noTabs();
 let costTimer: number | undefined;
 let sureTimer: number | undefined;
 const costActions = { refresh: (): void => void readCost(true) };
 const jobActions = { log: toggleLog, stop: stopJob, refreshLog: (job: number): void => void readLog(job) };
+const branchActions = { refresh: (): void => void readBranches(true), copy: (command: string): void => void copyCommand(command) };
 
 /** A newly opened board starts on Members, with nothing of the board before it. */
 function closeTabs(): void {
@@ -683,6 +690,7 @@ function openTab(tab: Tab): void {
     }, 10_000);
   }
   if (tab === "jobs") void readJobs();
+  if (tab === "branches") void readBranches(true);
   renderTabs();
 }
 
@@ -696,7 +704,52 @@ function renderTabs(): void {
   // Another tab than the one shown: its content starts at the top.
   if (right.dataset["shows"] !== tabs.open) box.replaceChildren();
   right.dataset["shows"] = tabs.open;
-  put(box, tabs.open === "cost" ? costPanel(tabs.ledger, d.board, tabs.reading, costActions) : tabs.open === "jobs" ? jobsPanel(tabs.jobs, tabs.log, tabs, jobActions) : []);
+  put(
+    box,
+    tabs.open === "cost"
+      ? costPanel(tabs.ledger, d.board, tabs.reading, costActions)
+      : tabs.open === "jobs"
+        ? jobsPanel(tabs.jobs, tabs.log, tabs, jobActions)
+        : tabs.open === "branches"
+          ? branchesPanel(tabs.branches, tabs.branchesReading, branchActions)
+          : [],
+  );
+}
+
+/**
+ * Reads the members' worktrees and branches for the Branches tab, one read at a time: the daemon
+ * runs git and `du` for each. It is read when the tab opens, on Refresh, and when a member is
+ * added or retired while the tab is open; it does not follow a member's commits. `asked`: the
+ * human asked for it, so a failure is said.
+ */
+async function readBranches(asked: boolean): Promise<void> {
+  const mine = tabs;
+  const id = state.boardId;
+  if (id === null || mine.open !== "branches") return;
+  if (mine.branchesReading) {
+    mine.branchesOwed = true;
+    return;
+  }
+  mine.branchesReading = true;
+  mine.branchesOwed = false;
+  renderTabs();
+  const call = (): Promise<{ branches: BranchView[] }> => daemon.call("board.branches", { board: id });
+  const r = asked ? await guard("Reading the branches", call) : await call().catch(() => undefined);
+  mine.branchesReading = false;
+  if (mine !== tabs) return; // another tab or board was opened meanwhile
+  if (r !== undefined) mine.branches = { data: r.branches };
+  renderTabs();
+  if (mine.branchesOwed) void readBranches(false);
+}
+
+/** Puts a branch's merge command on the clipboard, for the human to run in a shell. */
+async function copyCommand(command: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(command);
+    toast("Copied. Run it in a shell to merge the branch.", "info");
+  } catch {
+    toast("The command could not be copied. Click it to select it, then copy it.");
+  }
 }
 
 /**

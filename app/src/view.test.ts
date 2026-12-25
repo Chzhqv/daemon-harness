@@ -1,9 +1,11 @@
 /** Phase I: the app's pure helpers (what the diary and panels show). */
 import { describe, expect, it } from "vitest";
-import type { BoardLedger, JobView, LedgerRun, LedgerTotals } from "./api.ts";
+import type { BoardLedger, BranchView, JobView, LedgerRun, LedgerTotals } from "./api.ts";
 import {
   alreadyEnded,
   baseName,
+  branchesTotal,
+  branchRows,
   budgetLine,
   clock,
   costOf,
@@ -31,6 +33,7 @@ import {
   runRow,
   runRows,
   selectClick,
+  sizeText,
   share,
   tabLabel,
   TABS,
@@ -172,8 +175,8 @@ const job = (over: Partial<JobView> = {}): JobView => ({ id: 1, owner: "lead", c
 
 describe("the right column's tabs", () => {
   it("labels the tabs, and the Jobs tab with the number of running jobs", () => {
-    expect(TABS.map((t) => tabLabel(t, 0))).toEqual(["Members", "Cost", "Jobs"]);
-    expect(TABS.map((t) => tabLabel(t, 2))).toEqual(["Members", "Cost", "Jobs 2"]);
+    expect(TABS.map((t) => tabLabel(t, 0))).toEqual(["Members", "Cost", "Jobs", "Branches"]);
+    expect(TABS.map((t) => tabLabel(t, 2))).toEqual(["Members", "Cost", "Jobs 2", "Branches"]);
   });
 
   it("words a time span in short words, rounded down", () => {
@@ -361,5 +364,53 @@ describe("jobs tab", () => {
 
   it("says that a job to stop had ended before", () => {
     expect(alreadyEnded(job({ id: 9, end: end({ exit_code: 1, ms: 400 }) }), now)).toBe("j9 had already ended: exited 1 after 0.4s");
+  });
+});
+
+describe("the Branches tab", () => {
+  const branch = (over: Partial<BranchView> = {}): BranchView => ({ handle: "w1", retired: false, repo: "/home/u/shop", branch: "daemon/b1-w1", target: "main", path: "/wt/b1/w1", ahead: 0, uncommitted: 0, bytes: 1, merge: null, ...over });
+
+  it("words a size as the CLI does: whole megabytes rounded up, gigabytes with one decimal", () => {
+    expect([0, 1, 1_000_000, 1_000_001, 999_999_999, 1_000_000_000, 2_540_000_000].map(sizeText)).toEqual(["0 MB", "1 MB", "1 MB", "2 MB", "1000 MB", "1.0 GB", "2.5 GB"]);
+  });
+
+  it("words what a branch holds: commits to merge, files to commit, its size or that its worktree is gone", () => {
+    const [row] = branchRows([branch({ ahead: 1, uncommitted: 2, bytes: 3_400_000, merge: "git -C /home/u/shop merge daemon/b1-w1" })]);
+    expect(row).toEqual({
+      handle: "w1",
+      retired: false,
+      branch: "daemon/b1-w1",
+      repo: "shop",
+      repoPath: "/home/u/shop",
+      commits: "1 commit not in main",
+      uncommitted: "2 files not committed",
+      disk: "4 MB",
+      tone: "warn",
+      path: "/wt/b1/w1",
+      merge: "git -C /home/u/shop merge daemon/b1-w1",
+      note: null,
+    });
+    expect(branchRows([branch({ target: "HEAD" })])[0]).toMatchObject({ commits: "nothing to merge into HEAD", uncommitted: null, tone: "plain", note: null });
+    expect(branchRows([branch({ path: null, bytes: null })])[0]).toMatchObject({ disk: "worktree gone", path: null });
+    expect(branchRows([branch({ bytes: null })])[0]!.disk).toBeNull();
+    expect(branchRows([branch({ uncommitted: 1 })])[0]).toMatchObject({ commits: "nothing to merge into main", uncommitted: "1 file not committed", tone: "warn" });
+  });
+
+  it("says what becomes of a retired member's branch only when it is merged and clean", () => {
+    const note = "Merged and clean: the next retire or daemon start removes it.";
+    // The two that hold work come first.
+    const rows = branchRows([branch({ handle: "a", retired: true }), branch({ handle: "b", retired: true, ahead: 2 }), branch({ handle: "c", retired: true, uncommitted: 1 }), branch({ handle: "d" })]);
+    expect(rows.map((r) => [r.handle, r.note])).toEqual([["b", null], ["c", null], ["a", note], ["d", null]]);
+  });
+
+  it("puts the branches that hold work first, each group in the order the daemon gave", () => {
+    const rows = branchRows([branch({ handle: "a" }), branch({ handle: "b", ahead: 1 }), branch({ handle: "c" }), branch({ handle: "d", uncommitted: 4 })]);
+    expect(rows.map((r) => r.handle)).toEqual(["b", "d", "a", "c"]);
+  });
+
+  it("sums them up in one line, with the size of the worktrees that were measured", () => {
+    expect(branchesTotal([branch({ bytes: 4_000_000 })])).toBe("1 branch · nothing to merge or commit · 4 MB on disk");
+    expect(branchesTotal([branch({ ahead: 1, bytes: 600_000_000 }), branch({ uncommitted: 1, bytes: 700_000_000 }), branch({ path: null, bytes: null })])).toBe("3 branches · 2 with work to merge or commit · 1.3 GB on disk");
+    expect(branchesTotal([branch({ path: null, bytes: null })])).toBe("1 branch · nothing to merge or commit");
   });
 });

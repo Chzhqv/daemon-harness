@@ -436,12 +436,15 @@ and Shift+click a range, then the bar above the list archives or restores them a
 The members list scrolls on its own; **+ Add a worker** at its foot opens the add form. Each member card has a **Now** box: what the agent last said, and the tool call it is making while
 it works. The diary shows the whole story; its header counts the cost and tokens as they grow.
 
-The right column has three tabs. **Members** is the list above. **Cost** shows what `daemon board
+The right column has four tabs. **Members** is the list above. **Cost** shows what `daemon board
 cost` does: the board's total and its budget, each member's runs, model calls, tokens, cost and
 time, and the newest 50 runs; it is read when the tab opens, by **Refresh**, and every 10 s while a
 run is going. **Jobs** shows what `daemon job list --all` does, the running jobs first; its label
 counts the running ones (`Jobs 2`). Click a job to read the end of its log (`daemon job read`), and
-stop a running one with **Stop**, then **Sure?** (`daemon job stop`).
+stop a running one with **Stop**, then **Sure?** (`daemon job stop`). **Branches** shows what
+`daemon board branches` does: each member's worktree and branch that is still there, the ones with
+commits to merge or files to commit first, its size, and the merge command with a **Copy** button.
+It is read when the tab opens, by **Refresh**, and when a member is added or retired.
 
 ## Local install
 
