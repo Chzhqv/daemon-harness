@@ -43,10 +43,14 @@ export function itemLine(i: AttentionItem, now: number): string {
   return `${boardName(i)} · @${i.from} in #${i.thread ?? "?"} · #${i.seq} · ${since}`;
 }
 
-/** The command that answers a post; none for a post of the daemon, which nobody reads an answer to. */
+/**
+ * The command that answers a post; none for a post of the daemon, which nobody reads an answer to.
+ * Outside #main it wakes the member that asked, unless that member has been retired since: a post
+ * that wakes a retired member is refused, so the answer then wakes whom the thread wakes anyway.
+ */
 function answer(i: AttentionItem): string | null {
   if (i.kind !== "post" || i.from === SYSTEM) return null;
-  const where = i.thread === null || i.thread === "main" ? "" : ` --thread ${i.thread} --wake ${i.from}`;
+  const where = i.thread === null || i.thread === "main" ? "" : ` --thread ${i.thread}${i.from_retired ? "" : ` --wake ${i.from}`}`;
   return `daemon post ${formatBoardId(i.board)}${where} -- "<your answer>"`;
 }
 
@@ -87,6 +91,9 @@ export async function attentionClear(paths: StatePaths, opts: { board?: BoardId 
     const { items } = await client.call("board.attention", {});
     const mine = opts.board === undefined ? items : items.filter((i) => i.board === opts.board);
     if (mine.length === 0) {
+      // A board that is not there is said so, as every other command says it: the list alone
+      // cannot tell it from a board with nothing waiting.
+      if (opts.board !== undefined) await client.call("board.get", { board: opts.board, posts: 0 });
       output.out(opts.board === undefined ? "nothing waits for you" : `${formatBoardId(opts.board)}: nothing waits for you`);
       return 0;
     }
