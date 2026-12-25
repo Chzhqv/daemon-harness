@@ -78,6 +78,15 @@ describe("what a board event changes", () => {
     expect(pinChanges((seq) => posts.get(seq), posted(7, { supersedes: 1 })).posts.map((p) => p.seq)).toEqual([7]);
   });
 
+  it("marks the post a new one supersedes also when the new post was loaded before its event came (a read of the dossier gave it)", () => {
+    // #9 came with the dossier, which holds pinned posts only: #3 is still as it was loaded, pinned.
+    const posts = new Map([[3, post(3, { pinned: true })], [9, post(9, { pinned: true, supersedes: 3, body: "as board.get gave it" })]]);
+    expect(apply(posts, posted(9, { supersedes: 3, pinned: true }))).toEqual([null]);
+    expect(posts.get(3)).toMatchObject({ pinned: false, superseded_by: 9 });
+    expect(posts.get(9)?.body).toBe("as board.get gave it");
+    expect(dossierOf(posts.values()).map((p) => p.seq)).toEqual([9]);
+  });
+
   it("pins and unpins a loaded post, leaves a superseded one, and reports a pinned post that is not loaded", () => {
     const posts = new Map([[3, post(3)], [4, post(4, { superseded_by: 6 })]]);
     expect(apply(posts, pin(7, 3, true))).toEqual([null]);

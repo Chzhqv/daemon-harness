@@ -40,6 +40,8 @@ interface State {
 }
 
 const state: State = { boards: [], boardId: null, data: null, posts: new Map(), from: 0, thread: "main", pins: false, diary: null, wake: new Set(), link: "connecting", showArchived: false, confirmArchive: false, selected: new Set(), anchor: null, confirmMany: false };
+/** What the dossier is, and how much of it a member gets: the daemon's `dossierText` gives 4 KiB of it. */
+const DOSSIER_NOTE = "The dossier: the posts pinned now, oldest first. Members are given the oldest of them whole, up to 4 KiB, and are pointed to the rest.";
 /** How many of a board's newest posts the app loads. */
 const POSTS_LOADED = 500;
 let daemon: Daemon;
@@ -454,7 +456,7 @@ function renderThreads(): void {
   $("#threads").replaceChildren(
     // The dossier, above the threads, while something is pinned (and while it is open, to see it empty).
     ...(pinned > 0 || state.pins
-      ? [h("button", { class: `thread-item pinned-item ${state.pins ? "active" : ""}`, title: "The dossier: the posts pinned now. Every member is given them.", dataset: { e2e: "pinned" }, onclick: openPins }, pinnedLabel(pinned))]
+      ? [h("button", { class: `thread-item pinned-item ${state.pins ? "active" : ""}`, title: DOSSIER_NOTE, dataset: { e2e: "pinned" }, onclick: openPins }, pinnedLabel(pinned))]
       : []),
     ...d.threads.map((t) =>
       h(
@@ -493,7 +495,7 @@ function postEl(p: PostView, inPins = false): HTMLElement {
       h("span", { class: "author" }, `@${p.author}`),
       thread !== undefined ? h("button", { type: "button", class: "post-link", title: "Show it in its thread", dataset: { e2e: "pinned-thread" }, onclick: () => revealPost(p.seq, true) }, `#${thread.slug}`) : null,
       p.kind !== "chat" ? h("span", { class: `badge kind-${p.kind}` }, p.kind) : null,
-      m.pinned ? h("span", { class: "badge pinned", title: "In the dossier: every member is given it" }, "pinned") : null,
+      m.pinned ? h("span", { class: "badge pinned", title: "In the dossier, which members are given" }, "pinned") : null,
       p.wake.length > 0 ? h("span", { class: "wakes" }, `→ ${p.wake.map((w) => `@${w}`).join(" ")}`) : null,
       m.replyTo !== null ? link("reply to", m.replyTo) : null,
       m.supersedes !== null ? link("supersedes", m.supersedes) : null,
@@ -505,7 +507,7 @@ function postEl(p: PostView, inPins = false): HTMLElement {
             {
               type: "button",
               class: "small pin-btn",
-              title: act === "pin" ? "Pin it into the dossier, which every member is given" : "Take it out of the dossier",
+              title: act === "pin" ? "Pin it into the dossier, which members are given" : "Take it out of the dossier",
               dataset: { e2e: act },
               onclick: () => void setPin(p.seq, act === "pin"),
             },
@@ -582,7 +584,7 @@ function renderFeed(stay = false): void {
     const at = feed.scrollTop;
     const posts = dossierOf(state.posts.values());
     feed.replaceChildren(
-      h("p", { class: "feed-note muted", dataset: { e2e: "pinned-note" } }, "The dossier: the posts pinned now, oldest first. Every member is given them."),
+      h("p", { class: "feed-note muted", dataset: { e2e: "pinned-note" } }, DOSSIER_NOTE),
       ...(posts.length === 0 ? [h("p", { class: "empty" }, "Nothing is pinned now.")] : posts.map((p) => postEl(p, true))),
     );
     // It is read from its top: the oldest pin is the first a member reads.

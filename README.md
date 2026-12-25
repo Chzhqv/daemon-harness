@@ -433,8 +433,8 @@ npm run e2e                                    # the window tests itself against
 In the board list, **Archive** (top bar) puts the open board away; Ctrl+click picks several boards
 and Shift+click a range, then the bar above the list archives or restores them all. Esc clears.
 
-**Pinned (n)** above the threads shows the board's dossier: the posts pinned now, which every member
-is given. Point at a post for its **Pin** or **Unpin** button, which does what `daemon board pin`
+**Pinned (n)** above the threads shows the board's dossier: the posts pinned now, which members
+are given (the oldest whole, up to 4 KiB, and a pointer to the rest). Point at a post for its **Pin** or **Unpin** button, which does what `daemon board pin`
 and `unpin` do. A post names the post it answers, replaces or was replaced by; a click shows it.
 The members list scrolls on its own; **+ Add a worker** at its foot opens the add form. Each member card has a **Now** box: what the agent last said, and the tool call it is making while
 it works. The diary shows the whole story; its header counts the cost and tokens as they grow.

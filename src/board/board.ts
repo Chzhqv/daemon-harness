@@ -714,7 +714,7 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
     return all.slice(Math.max(0, all.length - limit)).map((p) => ({ ...p, wake: [...p.wake], refs: [...p.refs] }));
   }
 
-  /** The dossier: the posts pinned now, oldest first, as every member is given them. */
+  /** The dossier: the posts pinned now, oldest first, whole. A member is given 4 KiB of it (`dossierText`). */
   dossier(): PostView[] {
     return this.fold.dossier.map((p) => ({ ...p, wake: [...p.wake], refs: [...p.refs] }));
   }
