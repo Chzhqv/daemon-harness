@@ -160,6 +160,7 @@ daemon trace b1 lead                                 # what the lead did, call b
 daemon board cost b1                                 # tokens, cost and time of every run, per member and in all
 daemon board usage --days 7                          # the same over every board: by driver, model, board and day, and what came from the prompt cache
 daemon attention                                     # what waits for you on every board; `daemon attention clear` once you have seen it
+daemon board export b1 --out b1.md                   # the whole board as one Markdown file, mode 0600 (no --out: printed; --force replaces a file)
 daemon member add b1 w2 --worktree                    # a worker in its own git checkout and branch
 daemon member retire b1 w1
 daemon job list b1                                   # the members' running commands (--all: the ended ones too)

@@ -2,12 +2,14 @@
  * The board commands of the CLI. Each returns its exit code and prints only through `Output`.
  * Exit codes: 0 fine, 1 refused or failed, 2 usage or the daemon cannot be reached.
  */
+import { closeSync, fchmodSync, fstatSync, openSync, writeFileSync } from "node:fs";
 import type { StatePaths } from "../paths.js";
-import { formatBoardId, type BoardId, type BoardLedger, type UsageReport } from "../proto/board.js";
+import { BoardEventSchema, formatBoardId, type BoardEnvelope, type BoardId, type BoardLedger, type UsageReport } from "../proto/board.js";
 import { nativeParts } from "../proto/events.js";
 import { notify } from "../proto/rpc.js";
 import { NO_DAEMON_MESSAGE, NoDaemon, connectDaemon } from "./connect.js";
 import { describeError, withDaemon, type Output } from "./commands.js";
+import { renderBoardExport } from "./export.js";
 
 const delay = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
@@ -379,6 +381,57 @@ export async function boardUsage(paths: StatePaths, opts: { days?: number; json:
     const { usage } = await client.call("board.usage", opts.days !== undefined ? { since_ms: sinceDays(opts.days) } : {});
     if (opts.json) output.out(JSON.stringify(usage));
     else for (const line of renderUsage(usage)) output.out(line);
+    return 0;
+  });
+}
+
+/**
+ * `daemon board export`: the whole board as one Markdown document (`export.ts`), on standard output
+ * or in the file `out`. The file is made with mode 0600; one that is there is replaced only with
+ * `force`, and without it nothing is written and the exit code is 1. An archived board is exported
+ * as any other.
+ */
+export async function boardExport(paths: StatePaths, opts: { board: BoardId; out?: string; force: boolean }, output: Output): Promise<number> {
+  return withDaemon(paths, output, 2, async ({ client }) => {
+    // The ledger first: every member it names is then in the events read after it.
+    const { ledger } = await client.call("board.cost", { board: opts.board });
+    const events: BoardEnvelope[] = [];
+    let after = 0;
+    for (;;) {
+      const page = (await client.call("board.events", { board: opts.board, after_seq: after, limit: 500 })).events;
+      if (page.length === 0) break;
+      for (const raw of page) {
+        after = raw.seq;
+        // An event of a type this build does not know is skipped, as the daemon's own read of the log skips it.
+        const parsed = BoardEventSchema.safeParse(raw.event);
+        if (parsed.success) events.push({ board: raw.board, seq: raw.seq, at_ms: raw.at_ms, event: parsed.data });
+      }
+    }
+    const text = renderBoardExport({ events, ledger });
+    if (opts.out === undefined) {
+      output.out(text);
+      return 0;
+    }
+    try {
+      const fd = openSync(opts.out, opts.force ? "w" : "wx", 0o600);
+      try {
+        // A file that was there keeps its mode when it is opened: set it before anything is written.
+        // Not on a device such as /dev/null, whose mode is not this command's to change.
+        if (fstatSync(fd).isFile()) fchmodSync(fd, 0o600);
+        writeFileSync(fd, `${text}\n`);
+      } finally {
+        closeSync(fd);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EEXIST") {
+        output.err(`daemon board export: ${opts.out} exists; give --force to replace it`);
+        return 1;
+      }
+      output.err(`daemon board export: cannot write ${opts.out}: ${describeError(err)}`);
+      return 1;
+    }
+    const posts = events.filter((e) => e.event.type === "posted").length;
+    output.out(`${formatBoardId(opts.board)} exported to ${opts.out}: ${posts} post${posts === 1 ? "" : "s"}`);
     return 0;
   });
 }

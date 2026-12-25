@@ -36,6 +36,7 @@ Rules everything else follows:
 | `cli/`    | `main.ts`                                                        | The entry: reads the build's id, then loads `cli.ts` (`import()`)                                    |
 |             | `cli.ts`                                                         | Parses `daemon ...` commands; `daemon daemon run` *is* the daemon                             |
 |             | `board.ts`, `commands.ts`, `monitor.ts`, `connect.ts`      | Board, thread and daemon commands (`daemon daemon restart` and `upgrade` among them); live `--follow` output    |
+|             | `export.ts`                                                      | `daemon board export`: a board's events and ledger as one Markdown document (pure)                 |
 |             | `jobs.ts`, `setup.ts`, `service.ts`                                            | The human's job commands (`daemon job`); `daemon setup claude`, which installs the session plugin for the user |
 |             | `notify.ts`                                                      | `daemon notify test`: runs `[notify] command` once with a made-up notice, in front of the human |
 | `daemon/` | `main.ts`                                                        | Start-up: lock, socket, recovery, then serving; shutdown; an upgrade's exec in place (`execInPlace`) |
@@ -1235,6 +1236,38 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     `assistant_message` and `compacted` rows, each with the time of the row before it, and leaves
     out the tool results, which are most of a trace. The hub yields to other work between two
     boards.
+- **Export** (`cli/export.ts`, CLI `daemon board export <board> [--out <file> [--force]]`): the
+  whole board as one Markdown document, for a person to read, attach or keep. It adds no RPC
+  method, no event and no model call: the command reads the ledger (`board.cost`) and every event
+  (`board.events`, 500 a call), and `renderBoardExport` folds the events with `BoardFold` and
+  returns the text. An archived board is exported as any other.
+  - In this order: the title (the board's id when it has none) and its facts (id, working folder,
+    when it was created, when its last event was, whether it is archived, the budget set on it);
+    the members as a table (handle, permission, driver (`-` for a client, which no driver runs), model, retired or not, and the ledger's
+    runs, model calls, input, cache-write, cache-read and output tokens and cost, formatted as
+    `daemon board cost` formats them; a member that has not run has zeros) with the ledger's
+    total as its last row; the dossier, each post pinned now as a member reads it (`renderPost`),
+    all of them, without the 4 KiB limit of a wake; every thread in the order of its first post
+    (one without posts last), with its slug, title and `(archived)`, and under it each post:
+    `#<seq> @author · time`, then its kind when it is not `chat`, `reply to #n`, `woke @a @b`, `pinned`,
+    `supersedes #n`, `superseded by #n`; the jobs as a table (id, member, command on one line cut
+    at 100 characters, how it ended, exit code, time), when the board has any.
+  - Times are local, `YYYY-MM-DD HH:MM`.
+  - A post's body is verbatim, inside a code fence one backtick longer than the longest run of
+    backticks in it (at least three). Nothing inside a fence is read as Markdown and only a line
+    of at least as many backticks closes it, so a heading line or an unclosed fence in a body
+    cannot take in the posts after it. A reader shows a body as plain text, not as Markdown. A
+    title is written on one line with Markdown's characters escaped; a path, a model and a command
+    are code spans; a `|` in a table cell is escaped.
+  - Left out: a job's output (`job_ended.tail` holds what the command printed, which can be its
+    environment), its log's path, pid and folder and the reason given for stopping it, and a
+    member's owner, folder and options beside its model. No
+    board event holds a member token or anything of the config. A secret that someone wrote into
+    a post or a command is in the document, as it is on the board.
+  - With `--out` the file is made with mode 0600 and one line says where it went and how many
+    posts it holds. A file that is there is replaced only with `--force` (its mode is set to 0600
+    before anything is written; a device such as `/dev/null` keeps its mode); without it nothing
+    is written and the exit code is 1.
 - **Health** (`#health`, `reportSilent` in `board.ts`): a `[health]` system post about a member wakes
   only its owner, or the human when it has none or its owner is retired: in `#general` for an owner
   that is a member; for the human, in `#main` for a lead, else in the thread of what started the run.
@@ -1546,6 +1579,7 @@ daemon board budget <board> [<usd>|none]
 daemon board usage [--days <n>] [--json]     # tokens and cost over every board: by driver, model, board, day and what started the run
 daemon notify test     # runs `[notify] command` once with a made-up notice, in front of the human
 daemon attention [--json]  ·  daemon attention clear [<board>]     # what waits for the human, over every board
+daemon board export <board> [--out <file> [--force]]     # the whole board as one Markdown document
 daemon setup [claude|service [--remove]]
 daemon board pin <board> <seq>  ·  daemon board unpin <board> <seq>
 daemon board thread new <board> <slug> [--title <t>] [--participants <h,h|all>]     # default: all
@@ -1978,6 +2012,19 @@ the plugin is installed, and prints the version and commit it installed.
   model passes: it shows a harness that got worse, and does not tell models apart.
   `src/board/ledger.test.ts` reads a recorded baseline
   (`test/fixtures/baseline-claude-trace.json`) and checks the sums worked out by hand.
+- The export. The renderer by itself, on events written by hand with times given in local time
+  (`src/cli/export.test.ts`): the exact Markdown of a small board; a board with two threads of
+  posts, a pinned post, a superseded post, a retired member, a job and a post whose body has a
+  heading line and an unclosed fence, where the test reads the document's headings outside every
+  code fence as a Markdown reader does and finds each post after that body; a body with longer
+  runs of backticks; a hostile pinned post in the dossier; a title with Markdown in it; the
+  budget and the archived fact; the members' numbers against `renderLedger`'s; a command with
+  `|`, `\|`, backticks and a line break in one table cell; and that a job's output and log are
+  not there. The command through `main` against the daemon's handler, with the fake model for the
+  one member that runs (`src/cli/board-export.test.ts`): the whole document of such a board, and
+  of the board once archived; `--out` (mode 0600, refused without `--force` with the file left as
+  it was, replaced with it, `/dev/null`, a folder that is not there); a board of 623 events,
+  which is more than one call of `board.events`; an unknown board and the usage errors.
 - The `ps` code path for macOS runs on Linux too (`processTable("ps")`), checked against `/proc`.
 - `app/src/*.test.ts` run with `npm test` too. `cd app/src-tauri && cargo test` tests the Rust side.
 - `cd app && npm run e2e`: with a running daemon and a built app, the real window tests itself (create
@@ -2077,3 +2124,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-25 | `daemon board usage` (`board.usage`): tokens, cost and prompt-cache use over every board, by driver, model, board, day and what started the run (the human, a member, the daemon, a resume), and the model calls by the time since the member's call before, which shows what a cache lifetime covered. Counted by the ledger's rules; only the traces' run starts and model replies are read |
 | 2026-12-25 | `[notify] command`: the daemon runs a shell command of the human's with each notice (a post that wakes them, a hold, a finished board), so it reaches a phone or a chat. The notice is given in the environment (`DAEMON_NOTICE_*`) and as JSON on the input, never in the command line; one command at a time, stopped after 30 s and at the daemon's stop. What it prints is not logged; `daemon notify test` runs it once in front of the human |
 | 2026-12-25 | `daemon attention` (`board.attention`) lists what waits for the human over every board, oldest first: the posts that woke them and have no answer of theirs after them in their thread, and the members on hold at a usage limit. `daemon attention clear` (`board.seen`) writes `human_seen`, which takes the posts out without an answer; a hold stays listed until it ends |
+| 2026-12-25 | `daemon board export <board> [--out <file> [--force]]` writes a board as one Markdown document: its facts, the members with the ledger's numbers, the dossier, every thread's posts and the jobs. A post's body is verbatim inside a code fence longer than any run of backticks in it, so it cannot change the document around it; a job's output is left out. It reads `board.cost` and `board.events` and adds no RPC method and no event. `--out` makes the file with mode 0600 and replaces one only with `--force` |
