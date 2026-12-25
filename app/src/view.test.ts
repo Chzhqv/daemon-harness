@@ -20,6 +20,7 @@ import {
   jobState,
   ledgerDue,
   LOG_LINES,
+  logAfterRead,
   logView,
   modelLabel,
   money,
@@ -331,12 +332,31 @@ describe("jobs tab", () => {
     expect(logView({ job: 1, text: "b\nc", cut: true, log }, true)).toEqual({ text: "b\nc", note: "Earlier output is left out.", hover });
     expect(logView({ job: 1, text: "", cut: false, log }, true)).toEqual({ text: "", note: "No output yet.", hover });
     expect(logView({ job: 1, text: "", cut: false, log }, false)).toEqual({ text: "", note: "No output, or the log file is gone.", hover });
-    expect(logView({ job: 1, text: "", cut: false, log: null }, false)).toEqual({
-      text: "",
-      note: "The log is gone.",
-      hover: "The daemon removes a job's log once every member that started or joined the job was given the whole output, and when the board is archived.",
-    });
+    const gone = "The daemon removes a job's log at the job's end once every member that started or joined the job was given the whole output.";
+    expect(logView({ job: 1, text: "", cut: false, log: null }, false)).toEqual({ text: "", note: "The log is gone.", hover: gone });
+    // Text with no file: what the app read while the job ran.
+    expect(logView({ job: 1, text: "a\nb\n", cut: true, log: null }, false)).toEqual({ text: "a\nb", note: "The log is gone. This is what it held when it was last read.", hover: gone });
+    // A log of one empty line is text, not "no output".
+    expect(logView({ job: 1, text: "\n", cut: false, log }, false)).toEqual({ text: "", note: null, hover });
     expect(LOG_LINES).toBe(200);
+  });
+
+  it("keeps what was read of a log when the job's end has taken the log away", () => {
+    const log = "/state/jobs/b3/j1.log";
+    const shown = { job: 1, text: "line 1\nline 2\n", cut: false, log };
+    const removed = { job: 1, text: "", cut: false, log: null };
+    // The daemon removed the log at the job's end: the text stays, without the path of a file that is not there.
+    expect(logAfterRead(shown, removed)).toEqual({ job: 1, text: "line 1\nline 2\n", cut: false, log: null });
+    expect(logView(logAfterRead(shown, removed), false).text).toBe("line 1\nline 2");
+    // And stays at every later read.
+    expect(logAfterRead(logAfterRead(shown, removed), removed)).toEqual({ job: 1, text: "line 1\nline 2\n", cut: false, log: null });
+    // Nothing was read before, or nothing was in it: the log is gone, and that is all.
+    expect(logAfterRead(null, removed)).toBe(removed);
+    expect(logAfterRead({ job: 1, text: "", cut: false, log }, removed)).toBe(removed);
+    // Any answer with a file replaces what was shown, a shorter or an empty one too.
+    const more = { job: 1, text: "line 2\nline 3\n", cut: true, log };
+    const empty = { job: 1, text: "", cut: false, log };
+    expect([logAfterRead(shown, more), logAfterRead(shown, empty), logAfterRead(null, more)]).toEqual([more, empty, more]);
   });
 
   it("says that a job to stop had ended before", () => {

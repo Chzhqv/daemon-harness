@@ -8,7 +8,7 @@ import { Daemon, loadConnection, RpcError, type BoardGet, type BoardInfo, type B
 import { $, h } from "./dom.ts";
 import { pickFolder } from "./folders.ts";
 import { costPanel, jobsPanel, put, tabBar, type JobsRead, type LedgerRead, type OpenLog } from "./panels.ts";
-import { alreadyEnded, baseName, clock, count, ledgerDue, LOG_LINES, nowNote, runningJobs, runOpen, type NowNote, selectClick, type Tab, tokensOf, costOf, defaultWake, modelLabel, money, traceLines } from "./view.ts";
+import { alreadyEnded, baseName, clock, count, ledgerDue, logAfterRead, LOG_LINES, nowNote, runningJobs, runOpen, type NowNote, selectClick, type Tab, tokensOf, costOf, defaultWake, modelLabel, money, traceLines } from "./view.ts";
 
 // ------------------------------------------------------------ state
 
@@ -644,7 +644,7 @@ interface Tabs {
   ledger: LedgerRead | null;
   /** A read of the ledger is on its way. */
   reading: boolean;
-  /** A member was seen working since the ledger was last read. */
+  /** A member was seen working since the ledger was last read, or that read failed: it is read again. */
   worked: boolean;
   jobs: JobsRead | null;
   /** Counts the reads of the jobs: an answer to an earlier read than the latest is dropped. */
@@ -715,6 +715,8 @@ async function readCost(asked: boolean): Promise<void> {
   mine.reading = false;
   if (mine !== tabs) return; // another tab or board was opened meanwhile
   if (r !== undefined) mine.ledger = { data: r.ledger, read_ms: Date.now() };
+  // A read that failed is owed: the next tick reads again, so a run seen before it is not lost.
+  else mine.worked = true;
   renderTabs();
 }
 
@@ -758,8 +760,9 @@ async function readLog(job: number): Promise<void> {
   renderTabs();
   const r = await guard("Reading the job's log", () => daemon.call<JobLog>("job.read", { board: id, job, lines: LOG_LINES }));
   if (mine !== tabs || mine.log !== open) return; // closed, or read again, meanwhile
-  // A read that failed leaves what was shown; with nothing to show, the block closes.
-  mine.log = r !== undefined ? { ...open, data: r } : open.data !== null ? open : null;
+  // A read that failed leaves what was shown; with nothing to show, the block closes. So does a
+  // read at the job's end that finds the log removed: the text read while it ran stays.
+  mine.log = r !== undefined ? { ...open, data: logAfterRead(open.data, r) } : open.data !== null ? open : null;
   renderTabs();
   const text = document.querySelector<HTMLElement>("#panel [data-keep]");
   if (text !== null) toBottom(text);
