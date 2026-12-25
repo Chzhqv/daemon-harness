@@ -1177,6 +1177,17 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     tokens, cost, duration, and how it ended (`done`, `error`, `interrupted`, `held` at a usage
     limit, `running`), plus whether it redid an interrupted run (`resumed`), switched to its
     fallback model, or compacted. Then each member's sum and the board's.
+  - How full a member's context was: `prompt_last` and `prompt_max` of a run are what its last
+    call, and its largest, gave the model to read (that one call's input, cache-read and
+    cache-write tokens together). A member's `prompt_last` is that of its last run that made a
+    call, so it says how large its history is now; a call that compacts counts, and the call after
+    it is small again. The table's `prompt` column shows `prompt_last`; a line under it names each
+    member whose largest prompt was more (`largest prompt: @lead 212,345`). It is the measurement
+    rule 9 asks for before the daemon gets a compaction pass of its own. Only a row that is one
+    model call says a prompt's size: a Claude Code row without a message id (the calls of a turn
+    that had no line of their own, written as one row with their tokens together) is left out, so
+    a run that has only such rows shows 0. A Claude Code member's sub-agent calls are calls of its
+    run, with prompts of their own.
   - Failed tool calls are split in three, which add up to `failed_calls`: `failed_exit`, a shell
     command (`shell`, or Claude Code's `Bash`) that exited non-zero, 126 and 127 included (its
     result starts with `exit N` or `Exit code N`); `failed_killed`, a shell command that was
@@ -1938,3 +1949,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-22 | `daemon board branches` lists the worktrees and branches of a board's members with what is unmerged, the size and the merge command. `[projects."<folder>"] worktree_setup` runs a command in each new worktree, to share packages between them |
 | 2026-12-22 | `daemon setup service` installs a systemd user service that starts the daemon at login and again after a failure; `daemon daemon restart` of such a daemon goes through systemd |
 | 2026-12-22 | `scripts/first-install.sh` goes from a fresh clone to a `daemon` command: the pinned Node (checked against its published SHA-256), the build and the launcher. GitHub Actions runs the typecheck and the unit tests on `main` and on pull requests |
+| 2026-12-25 | The ledger says how full each member's context was: `prompt_last` and `prompt_max` per run and per member (one call's input, cache-read and cache-write tokens together). `daemon board cost` shows the last as a `prompt` column and names each member whose largest was more |

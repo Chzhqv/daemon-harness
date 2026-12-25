@@ -658,6 +658,19 @@ const LedgerTotalsShape = {
 export const LedgerTotalsSchema = z.looseObject(LedgerTotalsShape);
 export type LedgerTotals = z.infer<typeof LedgerTotalsSchema>;
 
+/**
+ * How much a model was given to read at one call: its input, cache-read and cache-write tokens
+ * together. It is how full the member's context was. A call that compacts the history counts, and
+ * the call after it is small again. Only a row that is one model call says it: a Claude Code row
+ * without a message id holds the tokens of several calls together, and is left out.
+ */
+const PromptSizeShape = {
+  /** At the last call that says it; 0 when none does. For a member: of its last run that says one. */
+  prompt_last: Count,
+  /** At the largest call. */
+  prompt_max: Count,
+};
+
 /** One run of one member, as the ledger shows it. */
 export const LedgerRunSchema = z.looseObject({
   handle: HandleSchema,
@@ -677,6 +690,7 @@ export const LedgerRunSchema = z.looseObject({
   cache_write: Count,
   output: Count,
   cost_usd_micros: Count,
+  ...PromptSizeShape,
   /** `held`: stopped at a usage limit, waiting for a new wake. `running`: not settled. */
   outcome: z.enum(["done", "aborted", "error", "interrupted", "held", "running"]),
   /** It redid posts of a run that was interrupted. */
@@ -692,7 +706,7 @@ export const BoardLedgerSchema = z.looseObject({
   /** Every run, in the order they started. */
   runs: z.array(LedgerRunSchema),
   /** Each member that has run, with the sum of its runs. */
-  members: z.array(z.looseObject({ handle: HandleSchema, driver: z.string().nullable(), model: z.string().nullable(), ...LedgerTotalsShape })),
+  members: z.array(z.looseObject({ handle: HandleSchema, driver: z.string().nullable(), model: z.string().nullable(), ...LedgerTotalsShape, ...PromptSizeShape })),
   total: z.looseObject({ ...LedgerTotalsShape, errors: Count, interrupted: Count, held: Count, running: Count, resumed: Count }),
 });
 export type BoardLedger = z.infer<typeof BoardLedgerSchema>;

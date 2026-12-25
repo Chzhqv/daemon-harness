@@ -157,7 +157,7 @@ daemon board thread rename b1 auth --title "Auth v2"  # no --title clears it
 daemon board thread archive b1 auth                  # --unarchive opens it again
 daemon board show b1                                 # threads, members, latest posts
 daemon trace b1 lead                                 # what the lead did, call by call
-daemon board cost b1                                 # tokens, cost and time of every run, per member and in all
+daemon board cost b1                                 # tokens, cost and time of every run, per member and in all; `prompt` is how full the member's context was at its last call
 daemon member add b1 w2 --worktree                    # a worker in its own git checkout and branch
 daemon member retire b1 w1
 daemon job list b1                                   # the members' running commands (--all: the ended ones too)
