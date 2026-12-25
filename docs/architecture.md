@@ -775,7 +775,9 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     no uncommitted changes and the branch is merged into the main checkout's HEAD. Otherwise both are
     kept and a `[worktree]` system post in #general says where and why, waking the retirer when it
     is an active member. It comes after the retire's own note and the removal of the folders.
-  - `BoardHub.startAll` tries again for every retired member, so merging later is enough.
+  - Every retire on the board, and `BoardHub.startAll`, tries again for every retired member, so
+    merging later is enough. A retire's `[worktree]` post names only the members that retire
+    retired: what an earlier post named is not named again.
   - All git calls are asynchronous (`execFile`), so a slow git never blocks the daemon.
 - **Drivers.** `member_added.driver` says who runs a member: `"daemon"` (the daemon's own model loop,
   `#driveNative`) or `"claude"` (Claude Code, `#driveClaude` → `drivers/claude.ts`). It is set by
@@ -2632,3 +2634,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-25 | The desktop app shows the dossier: **Pinned (n)** above the threads, a `pinned` badge and links to the post a post answers, replaces or was replaced by, and **Pin** and **Unpin** on a post (`board.pin`). `board.get` takes `dossier: true` and then gives the posts pinned now, oldest first, also those older than the posts asked for; nothing new is stored |
 | 2026-12-25 | The desktop app sets, lists and cancels later posts: "Later…" beside Send opens a dialog that sets one with what the composer holds (`board.later`), and a strip above the composer lists the open board's (`board.laters`) and cancels them (`board.later_cancel`). It reads the list again at each later post event and when its connection is back. No change in the daemon, the RPC or the CLI |
 | 2026-12-25 | The desktop app's right column has a fourth tab, `Branches`: what `board.branches` returns, the members' worktrees and branches that are still there, those with commits to merge or files to commit first, with the merge command to copy. Read when the tab opens, on Refresh and when a member is added or retired. No daemon change |
+| 2026-12-25 | A retire tries again to remove the worktree of every retired member of the board, not only of the members it retired: one that was merged since an earlier retire goes at the next retire, as the `[worktree]` post says. Before, only a daemon start tried again |
