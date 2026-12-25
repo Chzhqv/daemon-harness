@@ -714,6 +714,11 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
     return all.slice(Math.max(0, all.length - limit)).map((p) => ({ ...p, wake: [...p.wake], refs: [...p.refs] }));
   }
 
+  /** The dossier: the posts pinned now, oldest first, as every member is given them. */
+  dossier(): PostView[] {
+    return this.fold.dossier.map((p) => ({ ...p, wake: [...p.wake], refs: [...p.refs] }));
+  }
+
   /** Where the board's tokens, money and time went: every run of every member, read from the traces. */
   ledger(now = Date.now()): BoardLedger {
     // A shell command's time is its job's, read from the board's log.

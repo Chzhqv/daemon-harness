@@ -187,6 +187,27 @@ dialog::backdrop { background: rgb(0 0 0 / 0.35); }
 button.danger { color: var(--bad); border-color: var(--bad); }
 .composer.disabled { opacity: 0.6; }
 
+/* pinned posts, the dossier, and what a post answers or replaces */
+.post-head { flex-wrap: wrap; }
+.badge.pinned { color: var(--accent); border-color: var(--accent); }
+.post.pinned { border-left: 3px solid var(--accent); }
+.post.superseded { opacity: 0.55; }
+.post.superseded:hover, .post.superseded:focus-within { opacity: 1; }
+.post-link { border: 0; background: none; padding: 0; color: var(--accent); font-size: 12px; }
+.post-link:hover { text-decoration: underline; }
+/* Pin and Unpin: there when the pointer is on the post, and when the keyboard reaches the button. */
+/* No taller than the line it is in, so a post's head keeps its height. */
+button.pin-btn { margin-left: auto; opacity: 0; padding: 0 8px; font-size: 12px; line-height: 15px; }
+.pin-btn + .time { margin-left: 0; }
+.post:hover button.pin-btn, button.pin-btn:focus-visible { opacity: 1; }
+.feed.no-pins button.pin-btn { display: none; }
+.feed.no-pins .pin-btn + .time { margin-left: auto; }
+.pinned-item { color: var(--accent); }
+.composer[hidden] { display: none; }
+.feed-note { margin: 0 0 2px; font-size: 13px; }
+/* A post a mark led to: marked for a moment. */
+.post.found { outline: 2px solid var(--accent); background: var(--accent-soft); }
+
 /* multi-select */
 .board-item { user-select: none; }
 .board-item.selected { outline: 2px solid var(--accent); outline-offset: -2px; }

@@ -236,13 +236,19 @@ function boardMethods() {
       params: z.looseObject({}).prefault({}),
       result: z.looseObject({ boards: z.array(BoardInfoSchema) }),
     },
+    /**
+     * A board with its threads, members and newest `posts` posts. `dossier: true` adds the posts
+     * pinned now, oldest first, whole: also those older than the posts asked for.
+     */
     "board.get": {
-      params: z.looseObject({ board: BoardIdSchema, posts: CountSchema.max(500).default(50) }),
+      params: z.looseObject({ board: BoardIdSchema, posts: CountSchema.max(500).default(50), dossier: z.boolean().optional() }),
       result: z.looseObject({
         board: BoardInfoSchema,
         threads: z.array(BoardThreadSchema),
         members: z.array(MemberInfoSchema),
         posts: z.array(PostViewSchema),
+        /** Only when asked for. */
+        dossier: z.array(PostViewSchema).optional(),
       }),
     },
     "board.post": {

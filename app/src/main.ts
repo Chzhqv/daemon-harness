@@ -7,6 +7,7 @@ import "./style.css";
 import { Daemon, loadConnection, RpcError, type BoardGet, type BoardInfo, type Connection, type LinkState, type LiveNote, type MemberInfo, type PostView } from "./api.ts";
 import { $, h } from "./dom.ts";
 import { pickFolder } from "./folders.ts";
+import { dossierOf, feedStart, pinAction, pinChanges, pinnedLabel, postMarks, threadPosts, whereIs } from "./pins.ts";
 import { baseName, clock, count, nowNote, runOpen, type NowNote, selectClick, tokensOf, costOf, defaultWake, modelLabel, money, traceLines } from "./view.ts";
 
 // ------------------------------------------------------------ state
@@ -15,9 +16,13 @@ interface State {
   boards: BoardInfo[];
   boardId: number | null;
   data: BoardGet | null;
-  /** Every post of the open board, by seq. */
+  /** The loaded posts of the open board, by seq: its newest, and the pinned ones however old. */
   posts: Map<number, PostView>;
+  /** The seq a thread's feed starts at: an older post is loaded only because it is pinned. */
+  from: number;
   thread: string;
+  /** The feed shows the dossier (the pinned posts of the whole board) in place of a thread. */
+  pins: boolean;
   /** The member whose diary is open, or null for the members list. */
   diary: string | null;
   wake: Set<string>;
@@ -34,7 +39,9 @@ interface State {
   confirmMany: boolean;
 }
 
-const state: State = { boards: [], boardId: null, data: null, posts: new Map(), thread: "main", diary: null, wake: new Set(), link: "connecting", showArchived: false, confirmArchive: false, selected: new Set(), anchor: null, confirmMany: false };
+const state: State = { boards: [], boardId: null, data: null, posts: new Map(), from: 0, thread: "main", pins: false, diary: null, wake: new Set(), link: "connecting", showArchived: false, confirmArchive: false, selected: new Set(), anchor: null, confirmMany: false };
+/** How many of a board's newest posts the app loads. */
+const POSTS_LOADED = 500;
 let daemon: Daemon;
 let boardLive: { close(): void } | null = null;
 let diaryLive: { close(): void } | null = null;
@@ -274,6 +281,8 @@ function renderBoardActions(): void {
   } else {
     box.replaceChildren(h("button", { class: "small", dataset: { e2e: "archive" }, onclick: () => ((state.confirmArchive = true), renderBoardActions()) }, "Archive"));
   }
+  // The daemon pins and unpins nothing on an archived board: its posts have no button for it.
+  $("#feed").classList.toggle("no-pins", d.board.archived === true);
   const composer = $<HTMLFormElement>("#composer");
   composer.classList.toggle("disabled", d.board.archived === true);
   for (const el of composer.querySelectorAll<HTMLTextAreaElement | HTMLButtonElement>("textarea, button")) el.disabled = d.board.archived === true;
@@ -286,11 +295,16 @@ async function openBoard(id: number): Promise<void> {
   state.boardId = id;
   state.confirmArchive = false;
   state.posts.clear();
+  state.from = 0;
   state.thread = "main";
-  const data = await guard("Opening the board", () => daemon.call<BoardGet>("board.get", { board: id, posts: 500 }));
+  state.pins = false;
+  dossierOwed = false;
+  const data = await guard("Opening the board", () => daemon.call<BoardGet>("board.get", { board: id, posts: POSTS_LOADED, dossier: true }));
   if (data === undefined) return;
   state.data = data;
-  for (const p of data.posts) state.posts.set(p.seq, p);
+  state.from = feedStart(data.posts, POSTS_LOADED);
+  // The pinned posts too, however old: a daemon older than the dossier's read gives none.
+  for (const p of [...(data.dossier ?? []), ...data.posts]) state.posts.set(p.seq, p);
   resetWake();
   renderBoards();
   renderBoard();
@@ -342,6 +356,7 @@ async function refresh(): Promise<void> {
     renderBoardActions();
     if (state.diary === null) renderMembers();
     renderWakeChips();
+    if (dossierOwed) void readDossier();
   } catch {
     // the link dot shows trouble; the next tick tries again
   }
@@ -349,14 +364,54 @@ async function refresh(): Promise<void> {
 
 function onBoardNote(note: LiveNote): void {
   const e = note.event;
+  // A post's marks follow the board's events by the fold's rules: nothing is read again for them.
+  const change = pinChanges((seq) => state.posts.get(seq), note);
+  for (const p of change.posts) state.posts.set(p.seq, p);
+  if (e.type === "pin_changed" || (e.type === "posted" && e["supersedes"] !== undefined)) pinNotes += 1;
   if (e.type === "posted") {
-    const post: PostView = { seq: note.seq, thread: Number(e["thread"]), at_ms: note.at_ms, author: String(e["author"]), kind: String(e["kind"]), body: String(e["body"]), wake: (e["wake"] as string[]) ?? [] };
-    state.posts.set(post.seq, post);
-    if (post.thread === currentThread()?.id) appendPost(post);
+    const post = state.posts.get(note.seq);
+    if (post !== undefined && !state.pins && post.thread === currentThread()?.id) appendPost(post);
   } else if (!String(e.type).startsWith("job_")) {
     // A job's start and end change nothing shown here, and a member's commands come many a minute.
     void refresh();
   }
+  const marked = change.posts.filter((p) => p.seq !== note.seq);
+  if (marked.length > 0 || (e.type === "posted" && e["pinned"] === true)) pinsChanged(marked);
+  // A post older than the loaded ones was pinned: only the daemon has its text.
+  if (change.missing !== null) void readDossier();
+}
+
+/** Counts the events that changed a pin, so a read of the dossier knows that it may be older than one. */
+let pinNotes = 0;
+/** A read of the dossier failed: the next refresh reads it again. */
+let dossierOwed = false;
+
+/** Reads the dossier and loads the pinned posts that are not loaded yet. The loaded ones follow the events. */
+async function readDossier(): Promise<void> {
+  const id = state.boardId;
+  if (id === null) return;
+  dossierOwed = false;
+  const seen = pinNotes;
+  const got = await daemon.call<BoardGet>("board.get", { board: id, posts: 0, dossier: true }).catch(() => undefined);
+  if (id !== state.boardId) return;
+  if (got === undefined) return void (dossierOwed = true);
+  // A pin changed while this was read: the answer may be older than that change, so it is read again.
+  if (seen !== pinNotes) return void readDossier();
+  let added = false;
+  for (const p of got.dossier ?? []) {
+    if (state.posts.has(p.seq)) continue;
+    state.posts.set(p.seq, p);
+    added = true;
+  }
+  if (added) pinsChanged([]);
+}
+
+/** The marks of `marked` changed, or the dossier did: the thread list's "Pinned (n)" and the posts shown follow. */
+function pinsChanged(marked: readonly PostView[]): void {
+  renderThreads();
+  if (state.pins) return renderFeed(true);
+  const feed = $("#feed");
+  for (const p of marked) feed.querySelector(`[data-seq="${p.seq}"]`)?.replaceWith(postEl(p));
 }
 
 function currentThread() {
@@ -375,24 +430,40 @@ function renderBoard(): void {
   renderBoardActions();
 }
 
+/** Shows a thread in the feed, in place of another thread or of the dossier. */
+function selectThread(slug: string): void {
+  state.thread = slug;
+  state.pins = false;
+  resetWake();
+  renderThreads();
+  renderFeed();
+  renderWakeChips();
+}
+
+/** Shows the dossier in the feed: the pinned posts of the whole board. */
+function openPins(): void {
+  state.pins = true;
+  renderThreads();
+  renderFeed();
+}
+
 function renderThreads(): void {
   const d = state.data;
   if (d === null) return;
+  const pinned = dossierOf(state.posts.values()).length;
   $("#threads").replaceChildren(
+    // The dossier, above the threads, while something is pinned (and while it is open, to see it empty).
+    ...(pinned > 0 || state.pins
+      ? [h("button", { class: `thread-item pinned-item ${state.pins ? "active" : ""}`, title: "The dossier: the posts pinned now. Every member is given them.", dataset: { e2e: "pinned" }, onclick: openPins }, pinnedLabel(pinned))]
+      : []),
     ...d.threads.map((t) =>
       h(
         "button",
         {
-          class: `thread-item ${t.slug === state.thread ? "active" : ""} ${t.archived === true ? "archived" : ""}`,
+          class: `thread-item ${!state.pins && t.slug === state.thread ? "active" : ""} ${t.archived === true ? "archived" : ""}`,
           dataset: { thread: t.slug },
           ...(t.archived === true ? { title: "Archived. A post here opens it again." } : {}),
-          onclick: () => {
-            state.thread = t.slug;
-            resetWake();
-            renderThreads();
-            renderFeed();
-            renderWakeChips();
-          },
+          onclick: () => selectThread(t.slug),
         },
         `#${t.slug}`,
         t.title ? h("span", { class: "muted" }, t.title) : null,
@@ -403,20 +474,82 @@ function renderThreads(): void {
 
 // ------------------------------------------------------------ feed and composer
 
-function postEl(p: PostView): HTMLElement {
+/** A post. `inPins`: it is shown in the dossier, among posts of every thread, so it names its thread. */
+function postEl(p: PostView, inPins = false): HTMLElement {
+  const m = postMarks(p);
+  const act = pinAction(p);
+  const thread = inPins ? state.data?.threads.find((t) => t.id === p.thread) : undefined;
+  /** A mark that names another post: a click brings that post into view. */
+  const link = (words: string, seq: number): HTMLElement => h("button", { type: "button", class: "post-link", title: `Show #${seq}`, dataset: { goto: String(seq) }, onclick: () => revealPost(seq) }, `${words} #${seq}`);
   return h(
     "article",
-    { class: `post ${p.author === "human" ? "mine" : ""} ${p.author === "system" ? "system" : ""}`, dataset: { seq: String(p.seq), author: p.author } },
+    {
+      class: `post ${p.author === "human" ? "mine" : ""} ${p.author === "system" ? "system" : ""} ${m.pinned ? "pinned" : ""} ${m.supersededBy !== null ? "superseded" : ""}`,
+      dataset: { seq: String(p.seq), author: p.author },
+    },
     h(
       "div",
       { class: "post-head" },
       h("span", { class: "author" }, `@${p.author}`),
+      thread !== undefined ? h("button", { type: "button", class: "post-link", title: "Show it in its thread", dataset: { e2e: "pinned-thread" }, onclick: () => revealPost(p.seq, true) }, `#${thread.slug}`) : null,
       p.kind !== "chat" ? h("span", { class: `badge kind-${p.kind}` }, p.kind) : null,
+      m.pinned ? h("span", { class: "badge pinned", title: "In the dossier: every member is given it" }, "pinned") : null,
       p.wake.length > 0 ? h("span", { class: "wakes" }, `→ ${p.wake.map((w) => `@${w}`).join(" ")}`) : null,
+      m.replyTo !== null ? link("reply to", m.replyTo) : null,
+      m.supersedes !== null ? link("supersedes", m.supersedes) : null,
+      m.supersededBy !== null ? link("superseded by", m.supersededBy) : null,
+      // Shown when the pointer is on the post, and when the keyboard reaches it.
+      act !== null
+        ? h(
+            "button",
+            {
+              type: "button",
+              class: "small pin-btn",
+              title: act === "pin" ? "Pin it into the dossier, which every member is given" : "Take it out of the dossier",
+              dataset: { e2e: act },
+              onclick: () => void setPin(p.seq, act === "pin"),
+            },
+            act === "pin" ? "Pin" : "Unpin",
+          )
+        : null,
       h("span", { class: "time muted" }, `#${p.seq} · ${clock(p.at_ms)}`),
     ),
     h("div", { class: "body" }, p.body),
   );
+}
+
+/** Pins a post or unpins it, as the human. The board's `pin_changed` event then changes the marks; a refusal is its toast. */
+async function setPin(seq: number, pinned: boolean): Promise<void> {
+  const id = state.boardId;
+  if (id === null) return;
+  await guard(pinned ? `Pinning #${seq}` : `Unpinning #${seq}`, () => daemon.call("board.pin", { board: id, seq, pinned }));
+}
+
+/**
+ * Brings post `seq` into view and marks it for a moment: in the feed shown now when it is there,
+ * else in its thread, or among the pinned posts when it is older than its thread's feed.
+ * `inThread`: in its thread, also when it is shown now (a pinned post's thread name).
+ */
+function revealPost(seq: number, inThread = false): void {
+  const feed = $("#feed");
+  const shown = (): HTMLElement | null => feed.querySelector<HTMLElement>(`[data-seq="${seq}"]`);
+  let post = inThread ? null : shown();
+  if (post === null) {
+    const at = whereIs((s) => state.posts.get(s), state.from, seq);
+    const slug = at.in === "thread" ? state.data?.threads.find((t) => t.id === at.thread)?.slug : undefined;
+    if (slug !== undefined) selectThread(slug);
+    else if (at.in === "pinned" && !inThread) openPins();
+    else if (at.in === "pinned") return toast(`Post #${seq} is older than the ${POSTS_LOADED} posts the app loads of a board, so its thread does not show it.`, "info");
+    else return toast(`Post #${seq} is not loaded here. The app loads a board's newest ${POSTS_LOADED} posts.`, "info");
+    post = shown();
+  }
+  if (post === null) return;
+  // Only the feed is moved (the page never scrolls): the post to its middle, or its top when it is taller.
+  feed.scrollTop += post.getBoundingClientRect().top - feed.getBoundingClientRect().top - Math.max(0, (feed.clientHeight - post.offsetHeight) / 2);
+  $("#feed-jump").hidden = nearBottom(feed) || $("#feed-jump").hidden;
+  const el = post;
+  el.classList.add("found");
+  setTimeout(() => el.classList.remove("found"), 2000);
 }
 
 /** Within a few lines of the newest: new lines then keep it pinned to the bottom. */
@@ -440,11 +573,25 @@ function follow(box: HTMLElement, pill: HTMLElement, add: () => void, force = fa
   else pill.hidden = false;
 }
 
-function renderFeed(): void {
-  const t = currentThread();
+/** The feed: a thread's posts, or the dossier. `stay`: what is shown changed in place, so it keeps its scroll position. */
+function renderFeed(stay = false): void {
   const feed = $("#feed");
-  const posts = [...state.posts.values()].filter((p) => p.thread === t?.id).sort((a, b) => a.seq - b.seq);
-  feed.replaceChildren(...(posts.length === 0 ? [h("p", { class: "empty" }, `Nothing in #${state.thread} yet.`)] : posts.map(postEl)));
+  // A post needs a thread: the dossier has no composer.
+  $("#composer").hidden = state.pins;
+  if (state.pins) {
+    const at = feed.scrollTop;
+    const posts = dossierOf(state.posts.values());
+    feed.replaceChildren(
+      h("p", { class: "feed-note muted", dataset: { e2e: "pinned-note" } }, "The dossier: the posts pinned now, oldest first. Every member is given them."),
+      ...(posts.length === 0 ? [h("p", { class: "empty" }, "Nothing is pinned now.")] : posts.map((p) => postEl(p, true))),
+    );
+    // It is read from its top: the oldest pin is the first a member reads.
+    feed.scrollTop = stay ? at : 0;
+    $("#feed-jump").hidden = true;
+    return;
+  }
+  const posts = threadPosts(state.posts.values(), currentThread()?.id, state.from);
+  feed.replaceChildren(...(posts.length === 0 ? [h("p", { class: "empty" }, `Nothing in #${state.thread} yet.`)] : posts.map((p) => postEl(p))));
   toBottom(feed, $("#feed-jump"));
 }
 

@@ -79,6 +79,7 @@ methods as the CLI, over the network door.
 | `app/src/folders.ts` | The folder picker: walk folders, filter, choose |
 | `app/src/dom.ts` | The tiny `h()` element helper the screens share |
 | `app/src/view.ts` | Pure helpers: trace events as plain lines, cost, model labels, default wake, breadcrumbs, list multi-select (unit-tested) |
+| `app/src/pins.ts` | Pure helpers for a post's marks and the dossier: what a `posted` or `pin_changed` event changes in the loaded posts (the fold's rules; its test holds them to `BoardFold` over one history), which posts are the dossier, where a thread's feed starts, where a post can be shown (unit-tested) |
 | `app/scripts/start.sh` | `npm start`: starts the daemon if needed, then the window |
 | `app/src/e2e.ts`, `app/scripts/e2e.sh` | The self-test that drives the real window against the real daemon (`DAEMON_APP_E2E=1`) |
 
@@ -487,6 +488,10 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     `REFUSED`.
   - `board_read`, `daemon board show` and `daemon board watch` mark a post ` · pinned`,
     ` · supersedes #N` and ` · superseded by #M`.
+  - `board.get` with `dossier: true` gives the dossier beside the board's newest posts: the posts
+    pinned now, oldest first and whole, also those older than the posts asked for
+    (`BoardRuntime.dossier`). The desktop app shows it as **Pinned (n)** and pins and unpins with
+    `board.pin` (`docs/desktop-ui.md`).
   - **The section** (`dossier`, before the threads and the roster; section 5, step 3): "The
     dossier of bN: the posts the lead or the human pinned, for every member to keep, oldest
     first.", then the pinned posts, oldest first, each whole, in at most 4 KiB (`DOSSIER_BYTES`).
@@ -1938,3 +1943,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-22 | `daemon board branches` lists the worktrees and branches of a board's members with what is unmerged, the size and the merge command. `[projects."<folder>"] worktree_setup` runs a command in each new worktree, to share packages between them |
 | 2026-12-22 | `daemon setup service` installs a systemd user service that starts the daemon at login and again after a failure; `daemon daemon restart` of such a daemon goes through systemd |
 | 2026-12-22 | `scripts/first-install.sh` goes from a fresh clone to a `daemon` command: the pinned Node (checked against its published SHA-256), the build and the launcher. GitHub Actions runs the typecheck and the unit tests on `main` and on pull requests |
+| 2026-12-25 | The desktop app shows the dossier: **Pinned (n)** above the threads, a `pinned` badge and links to the post a post answers, replaces or was replaced by, and **Pin** and **Unpin** on a post (`board.pin`). `board.get` takes `dossier: true` and then gives the posts pinned now, oldest first, also those older than the posts asked for; nothing new is stored |

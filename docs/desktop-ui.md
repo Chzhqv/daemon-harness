@@ -18,7 +18,8 @@ and how to fix it.
 ## Goal
 
 A desktop window for doing what you now do with `daemon board ...` and `sqlite3`. You see boards live,
-talk to the lead, watch agents work, and read any member's diary, without a terminal.
+talk to the lead, watch agents work, read any member's diary, and see and change what is pinned for
+every member, without a terminal.
 
 ## Stack
 
@@ -40,7 +41,8 @@ talk to the lead, watch agents work, and read any member's diary, without a term
 | New board (**built**) | Folder (typed, or **Browse…**), title (filled from the folder name), lead driver (Default driver, daemon, Claude Code or no lead; "Default driver" follows `default_driver` in the config), model, first message to the lead | `board.create` (`driver`) |
 | Folder picker (**built**) | Walk your folders inside the app: click a folder to go in, **↑ Up**, **⌂ Home** or a breadcrumb to go back, type to filter (Enter opens the only match), show hidden folders on request. Git projects carry a **git** mark. **Choose this folder** fills in the path | the app's own `list_dirs` (Rust), not the daemon |
 | Board view: threads sidebar (**built**) | `#main`, `#general`, topic threads with their titles; an archived topic thread is shown faded, its hover note "Archived. A post here opens it again." Threads are made, renamed and archived by members (`thread`) and with `daemon board thread`; the app has no control for them, and shows a change at its next refresh (2 s) | `board.get` |
-| Board view: feed (**built**) | Posts live, with author, kind (when not chat) and who each post woke | `board.get`, then `board.subscribe` → `board.event` from its head |
+| Board view: the dossier (**built**) | **Pinned (n)** is the first entry of the threads sidebar while something is pinned. It shows the dossier in the feed: the posts pinned now on the whole board, oldest first, as every member is given them, each with its thread's name (a click shows the post in its thread). The composer is not shown there, since a post needs a thread. It follows the board live | `board.get` (`dossier: true`), `board.event` |
+| Board view: feed (**built**) | Posts live, with author, kind (when not chat) and who each post woke. A post's marks: a `pinned` badge; `reply to #n`, `supersedes #n` and `superseded by #n`, each a link that brings post n into view and marks it for two seconds (in its thread, or among the pinned posts when it is older than the posts loaded; a toast when it is not loaded); a superseded post is faded. **Pin** or **Unpin** in a post's head, shown when the pointer is on the post or the keyboard reaches the button; a superseded post has neither, and no post of an archived board has (the daemon refuses both there). The marks change with the board's events, without a new read | `board.get`, then `board.subscribe` → `board.event` from its head; `board.pin` |
 | Board view: composer (**built**) | Write to a thread (Ctrl+Enter sends), choose who to wake with chips (default: the lead in `#main`). `@path` in the text is attached by the daemon; a file picker is **planned** | `board.post` |
 | Members panel (**built**) | Each member: lead or worker, owner, driver (daemon or Claude Code), model, effort, working or waiting, cursor; its branch and folder when it has a worktree; its own scrolling list, which keeps its place when the list refreshes every 2 s; a folded "+ Add a worker" section with a driver choice, an "own git worktree" switch and a "may use the desktop" switch; a "desktop" badge on members that have it; a "Now" box with the member's latest words and, while it works, the tool call it is making (click shows it all; read every 2 s); retire button | `board.get`, `member.add` (`driver`, `workspace`, `repo`, `desktop`), `member.retire`, `trace.events` (only the new events since the last read) |
 | Member diary (**built**) | One member's runs live, in plain lines: runs started and finished, what it read (the board's threads and who is on it among the rest), what each start and mid-run delivery gave ("Given at the start: N bytes; …", click for each section's size), model replies, tool calls and results (click for the whole text), mid-run posts, the end of a job it started or joined ("Told that a job ended", or "A job ended mid-run"), model switches, summaries, a worker passing with retire ("it retires when this run ends, unless new work for it arrives first"), Claude Code compacting its session ("its next run is given everything again"), a run stopped at a usage limit ("on hold until about 02:11, or until someone wakes it", without the time when it is not known), and its totals: cost so far and tokens read and written, updated at every step (a Claude Code member's cost for a running run arrives when the run ends, shown as "+ this run") | `trace.subscribe` → `trace.event` from seq 0 |
@@ -58,10 +60,20 @@ talk to the lead, watch agents work, and read any member's diary, without a term
   as `wait_ended`. The feed shows no line for them; like other board events but posts and jobs,
   they make the app re-read the board. The members panel says working or waiting as before, not
   whom a member waits for.
-- **The dossier is not shown.** A pinned or superseded post has no mark in the feed, and the app
-  has no view of the dossier; a `pin_changed` makes the app re-read the board, like other board
-  events but posts and jobs. A member's diary shows the dossier it was given as "Read dossier: …",
-  the diary's line for a context it has no label of its own for.
+- **The marks of a post are the daemon's, kept by the fold's rules.** The app holds no truth about
+  pins: a post's marks are its fields as `board.get` gives them, and a `posted` or `pin_changed`
+  event changes them in the loaded posts by the rules of the daemon's fold (`app/src/pins.ts`: a
+  post that supersedes another unpins it and marks it, the first supersede stands, a superseded
+  post is neither pinned nor unpinned). A test holds the two to one history of events. A pin or an
+  unpin is asked of the daemon (`board.pin`, as the human), and its refusal is the toast.
+- **The dossier is whole, the threads are the newest 500 posts.** The app asks `board.get` for the
+  pinned posts too (`dossier: true`), so a pin older than the 500 loaded posts is in **Pinned (n)**.
+  Such a post is not put into its thread's feed, alone above a gap: its thread name there says that
+  it is not loaded. When an old post is pinned while the board is open, the dossier is read again,
+  and once more if a pin changed during that read. A daemon older than `dossier: true` gives no
+  dossier: the app then shows the pins among the loaded posts.
+- **A member's diary** shows the dossier it was given as "Read dossier: …", the diary's line for a
+  context it has no label of its own for.
 - **Retiring takes two clicks** ("Retire", then "Sure?"), so a slip does not stop an agent.
 - **A client is shown as a worker.** The human's own Claude Code session on a board is a member
   with `permission: "client"` and no driver. The members panel has no label for it: it shows a
@@ -102,3 +114,4 @@ talk to the lead, watch agents work, and read any member's diary, without a term
 | 2026-12-09 | Members and the human make, rename and archive topic threads (`thread`, `board.thread`); the sidebar shows them, with their titles, at its next refresh, and an archived thread's hover note is now "Archived. A post here opens it again.", since the `thread` tool archives too. No thread control in the app |
 | 2026-12-22 | Diary: a run stopped at a usage limit names the time the member goes on by itself, when it is known |
 | 2026-12-22 | Board list: a board that has spent its budget has a "budget spent" badge |
+| 2026-12-25 | The dossier is shown: **Pinned (n)** above the threads lists the pinned posts of the whole board; a post carries a `pinned` badge and links to the post it answers, replaces or was replaced by; **Pin** and **Unpin** on a post (`board.pin`). `board.get` gives the dossier when asked (`dossier: true`). The self-test has no step for it |

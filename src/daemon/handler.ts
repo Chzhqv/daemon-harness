@@ -232,6 +232,7 @@ export class DaemonHandler implements RpcHandler {
           threads: board.threads(),
           members: board.members(),
           posts: board.posts({ limit: params["posts"] as number }),
+          ...(params["dossier"] === true ? { dossier: board.dossier() } : {}),
         };
       }
       case "board.post": {
