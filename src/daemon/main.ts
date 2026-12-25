@@ -17,13 +17,13 @@ import { openHttpDoor, type HttpDoor } from "./http.js";
 import { openMemberApi, type MemberApi } from "./member-api.js";
 import { MemberTokens, OWNER_TOKEN_FILE, ownerToken } from "./tokens.js";
 import { DaemonHandler, type DaemonControl } from "./handler.js";
-import { desktopNotifier } from "./notify.js";
+import { commandNotifier, desktopNotifier, type CommandNotifier } from "./notify.js";
 import { attachSession } from "./session.js";
 import { acquireDaemonLock, type DaemonLock } from "./lock.js";
 import { sweepOrphans, type SweptJob } from "./orphans.js";
 import { ThreadRegistry } from "./registry.js";
 import { BoardHub, RESTART_DRAIN_MS, takeRestartNote, writeRestartNote } from "../board/hub.js";
-import type { RestartCut } from "../board/board.js";
+import type { Notice, RestartCut } from "../board/board.js";
 import { formatBoardId } from "../proto/board.js";
 import { formatThreadId } from "../proto/ids.js";
 import { GONE_WAIT_MS } from "../agent/tools/processes.js";
@@ -162,6 +162,7 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
   let jobs: Jobs | null = null;
   let boardStore: BoardStore | null = null;
   let hub: BoardHub | null = null;
+  let noticeCommand: CommandNotifier | null = null;
   let door: HttpDoor | null = null;
   let memberApi: MemberApi | null = null;
   // One set of run tokens for both ways a member's process reaches the daemon.
@@ -244,6 +245,8 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
           log(`closing boards failed: ${describe(err)}`);
         }
       }
+      // After the boards: nothing makes a notice any more, and no command of one outlives the daemon.
+      noticeCommand?.stop();
 
       if (live.size > 0) {
         await new Promise<void>((resolve) => {
@@ -438,7 +441,22 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
         },
         log,
       });
-      hub = new BoardHub({ store: boardStore, paths, logMessage: log, jobs: engine, notify: notifyHuman, ...(quickjs !== undefined ? { quickjs } : {}) });
+      const byCommand = commandNotifier({
+        command: () => {
+          try {
+            return loadConfig(paths).notifyCommand;
+          } catch {
+            return undefined; // a config that cannot be read runs nothing
+          }
+        },
+        log,
+      });
+      noticeCommand = byCommand;
+      const notifyBoth = (notice: Notice): void => {
+        notifyHuman(notice);
+        byCommand.send(notice);
+      };
+      hub = new BoardHub({ store: boardStore, paths, logMessage: log, jobs: engine, notify: notifyBoth, ...(quickjs !== undefined ? { quickjs } : {}) });
       const loaded = hub.loadAll(swept);
       log(`loaded ${loaded.boards} board(s), closed ${loaded.interrupted} interrupted run(s), recorded the end of ${loaded.jobs} job(s)`);
     }

@@ -373,6 +373,36 @@ To turn it off, with no restart:
 desktop = false
 ```
 
+### Notifications anywhere else: your own command
+
+To be told on a phone, in a chat or in a file, give the daemon a shell command. It runs it for each
+of the three notices above, with or without a desktop:
+
+```toml
+[notify]
+command = 'curl -s -H "Title: $DAEMON_NOTICE_SUMMARY" -d "$DAEMON_NOTICE_BODY" https://ntfy.example/my-topic'
+```
+
+The command gets the notice in its environment and, whole, as one line of JSON on its input:
+
+| Variable | Holds |
+|---|---|
+| `DAEMON_NOTICE_KIND` | `post` (a post that wakes you), `hold` (a member on hold) or `done` (the board has finished) |
+| `DAEMON_NOTICE_BOARD`, `DAEMON_NOTICE_TITLE` | the board's id (`b3`) and its title (empty when it has none) |
+| `DAEMON_NOTICE_FROM` | who posted or is on hold |
+| `DAEMON_NOTICE_SUMMARY` | the line a desktop notification has as its title: `Shop (b3): @lead wrote to you` |
+| `DAEMON_NOTICE_BODY` | the start of the text, on one line (240 characters) |
+| `DAEMON_NOTICE_TEXT` | the whole text |
+
+- Write the variables in double quotes, as above. The text of a post is an agent's: it is handed to
+  the command as data and is never part of the command line, so it runs nothing unless your command
+  itself runs it (`eval`, or a variable with no quotes).
+- Commands run one at a time, in the order of the notices. One that takes over 30 seconds is stopped;
+  one that fails is logged in `daemon.log` (`notify: …`) and not tried again. With a hundred notices
+  waiting, new ones are dropped.
+- The setting is read at each notice, so a change needs no restart. A command that still runs when
+  the daemon stops is stopped with it.
+
 ### Workers that use the desktop
 
 A worker can be given this computer's screen, mouse and keyboard: it takes screenshots, looks at

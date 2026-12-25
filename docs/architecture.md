@@ -43,7 +43,7 @@ Rules everything else follows:
 |             | `http.ts`, `tokens.ts`                                           | The network door (`POST /rpc`, `/ws`) and its owner and member tokens                               |
 |             | `member-api.ts`, `session.ts`, `session-plugin.ts`               | The member API (a member's own process; the human's own Claude Code session, with the owner token); a session's attach; the session plugin's files |
 |             | `lock.ts`, `orphans.ts`, `recovery.ts`                       | Single-instance lock; the start-up sweep that stops what a dead daemon's jobs and runs left, and reports each job; thread recovery |
-|             | `notify.ts` | Desktop notifications for the human (`notify-send`) |
+|             | `notify.ts` | Notifications for the human: on the desktop (`notify-send`), and through a command of their own (`[notify] command`) |
 |             | `registry.ts`, `thread.ts`, `subscription.ts`, `derive.ts` | Milestone-1 threads (one agent, one prompt, JSONL log)                                              |
 | `board/`  | `store.ts`                                                       | **BoardStore**: the SQLite database. Every write goes through here                            |
 |             | `fold.ts`                                                        | **BoardFold**: pure replay of board events into "who is where" and the dossier, plus `deliverable()` |
@@ -1285,6 +1285,21 @@ hands them to `notify-send`, which it neither waits for nor tries again. With no
 `DBUS_SESSION_BUS_ADDRESS` in its environment, or with `[notify] desktop = false`, it sends nothing;
 the tests' daemons have none, so they never show one.
 
+**The human's own command** (`commandNotifier`). With `[notify] command` set, each notice also runs
+that shell command (`/bin/sh -c`), so a notice can go to a phone, a chat or a file, with or without
+a desktop.
+- The notice is data. It reaches the command as `DAEMON_NOTICE_KIND`, `_BOARD`, `_TITLE`, `_FROM`,
+  `_SUMMARY`, `_BODY` (the two lines a desktop notification shows) and `_TEXT` in its environment,
+  and as one line of JSON with the same fields on its input. It is never put into the command line,
+  so the text of a post, which a model wrote, runs nothing.
+- Commands run one at a time, in the order of the notices, each in its own process group. One that
+  runs over 30 s is killed with its group; a failure is logged (`notify: the command exited 7: …`)
+  and never tried again. At most a hundred notices wait; one more is dropped, and that is logged.
+- The setting is read at each notice. A config that cannot be read runs nothing.
+- The waiting notices are held in memory only: like the desktop notification, a notice is an alert
+  about a post that is in the log, not a fact of its own. The daemon's stop kills the command that
+  runs and forgets the rest, so no command outlives the daemon.
+
 ## 8. Models (`config.ts`, `provider.ts`, `loop.ts`)
 
 - **Ids:** model ids are `<provider>/<model>`, for example
@@ -1938,3 +1953,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-22 | `daemon board branches` lists the worktrees and branches of a board's members with what is unmerged, the size and the merge command. `[projects."<folder>"] worktree_setup` runs a command in each new worktree, to share packages between them |
 | 2026-12-22 | `daemon setup service` installs a systemd user service that starts the daemon at login and again after a failure; `daemon daemon restart` of such a daemon goes through systemd |
 | 2026-12-22 | `scripts/first-install.sh` goes from a fresh clone to a `daemon` command: the pinned Node (checked against its published SHA-256), the build and the launcher. GitHub Actions runs the typecheck and the unit tests on `main` and on pull requests |
+| 2026-12-25 | `[notify] command`: the daemon runs a shell command of the human's with each notice (a post that wakes them, a hold, a finished board), so it reaches a phone or a chat. The notice is given in the environment (`DAEMON_NOTICE_*`) and as JSON on the input, never in the command line; one command at a time, stopped after 30 s and at the daemon's stop |
