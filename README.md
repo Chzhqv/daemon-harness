@@ -765,7 +765,8 @@ title show the count.
 `daemon completion bash` prints a completion script for bash (4.4 or later). With it, Tab completes
 the commands and their subcommands, a command's flags once `--` is typed, the values of `--driver`,
 a folder after `--cwd` and `--repo`, and a board id where a command takes one: the boards that are
-not archived, asked of the running daemon (which gets two seconds to answer).
+not archived (for `daemon board restore`, the archived ones), asked of the running daemon (which
+gets two seconds to answer).
 
 ```sh
 mkdir -p ~/.local/share/bash-completion/completions

@@ -42,6 +42,7 @@ Rules everything else follows:
 |             | `backup.ts`                                                      | `daemon backup`: a checked copy of `daemon.db`, the list of copies and the check of one; it talks to no daemon |
 |             | `doctor.ts`                                                      | `daemon doctor`: the checks of this install, each a function of injected facts, and their lines |
 |             | `completion.ts`                                                  | Tab completion: the table of every command line, the bash script written from it (`daemon completion bash`), and the board ids it asks for (`daemon __complete boards`) |
+|             | `completion.ts`                                                  | Tab completion: the table of every command line, the bash script written from it (`daemon completion bash`), and the board ids it asks for (`daemon __complete boards`, `daemon __complete archived`) |
 | `daemon/` | `main.ts`                                                        | Start-up: lock, socket, recovery, then serving; shutdown; an upgrade's exec in place (`execInPlace`) |
 |             | `pin.ts`                                                         | The `js` tool's QuickJS, copied per build into the state folder at the start                       |
 |             | `handler.ts`                                                     | Maps each JSON-RPC method to the hub/registry                                                       |
@@ -1855,17 +1856,28 @@ runs no program but `daemon`. It completes the commands and their subcommands, t
 command line being typed (only once `--` is typed, and never after a bare `--`), the values of a
 closed set, folder names where a flag takes a folder (bash's own `compgen -d`), and a board id. For
 a board id it runs the hidden `daemon __complete boards`, which prints the ids of the boards that
-are not archived, one a line, from one `board.list` call after the handshake; with no daemon, when
+are not archived, one a line, from one `board.list` call after the handshake (for `board restore`
+it runs `daemon __complete archived`, which prints the archived ones, the only boards that command
+changes); with no daemon, when
 the call fails, or when the daemon has not answered after 2 seconds (`COMPLETE_LIMIT_MS`: the
 command then closes the connection), it prints nothing and exits 0, so no error lands in the line
 being typed and a press of Tab does not hang. The hidden
-commands (`member-tool`, `__complete`) are not in the table. `completion.test.ts` holds the table
-to the usage text (each `daemon ...` line: its words, its flags and their kind, its `<board>`) and
-to the parser (each command line with an unknown flag is answered `unknown flag`, each flag is
-taken as its kind, each board position is checked as a board id), so a command or a flag added to
-one of the three fails the test until it is in all. It also drives the script in a real bash with a
-fake `daemon` on the `PATH`. For this, `daemon thread <id> show` reads its flags before its id, as
-every other command does: `daemon thread --json t1 show` is taken.
+commands (`member-tool`, `__complete`) are not in the table. Bash hands a completion function the
+line cut at `=`, `:` and `@` as well as at blanks (`--model a/b:free` as `--model`, `a/b`, `:`,
+`free`), so the script first joins the pieces that stand together in `COMP_LINE` and then counts
+arguments as the CLI does; a reply takes the place of the last piece only, so nothing is offered
+while the cursor is in an argument cut at `:` or `@`. `completion.test.ts` holds the table
+to the usage text (each `daemon ...` line: its words, its flags and their kind, its `<board>`, both
+ways) and to the parser: each command line with an unknown flag is answered `unknown flag`, each
+flag is taken as its kind, each board position is checked as a board id, every `["--flag", kind]`
+pair in the source of `cli.ts` is in the table as that kind, and each command line refuses every
+flag of the parser that the table does not give it (the parser reads a flag wherever it stands, so
+`setup` has the flags of `setup claude`). A command line or a flag added to the usage text, or a
+flag added to the parser, fails the test until the table has it; a command that the parser alone
+takes, named in neither, is not seen. It also drives the script in a real bash with a fake `daemon`
+on the `PATH`, with the line cut as an interactive bash 5.2 was seen to cut it. For this, `daemon
+thread <id> show` reads its flags before its id, as every other command does: `daemon thread --json
+t1 show` is taken.
 
 `daemon board thread` calls `board.thread` and prints the tool's reply, such as `created #auth (t3) ·
 everyone`. `new` without `--participants` makes a thread of everyone; `rename` without `--title`
@@ -2451,3 +2463,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-25 | `daemon recap [--hours <n>] [--board <board>] [--json]` (`board.recap`) says what each board did in the last n hours, 12 by default, and its state now (`working`, `waits for you`, `on hold`, `finished`, `idle`, `archived`): posts by whom, runs started and how runs ended, the model calls, tokens and cost of the window, jobs, members, threads, the last post of a member and the daemon's `[health]` and `[budget]` posts, then the totals. It is read from the logs; no model is called and nothing is kept. Each fact is counted at its own time, so a run that started before the window and ended in it counts by its end and by the calls it made in the window. Only the window's trace rows are read (`BoardStore.traceSince`): about 11 ms where the whole traces of a made-up board of 30,040 rows took about 175 ms |
 | 2026-12-25 | `daemon completion bash` prints a tab completion script for bash, written from one table of every command line (`cli/completion.ts`): commands and subcommands, a command line's flags once `--` is typed, the values of `--driver`, a folder after `--cwd` and `--repo`, and the ids of the open boards, read at Tab through the hidden `daemon __complete boards` (which waits 2 seconds at most for the daemon). A test holds the table to the usage text and the parser. `daemon thread <id> show` reads its flags before its id, as the other commands do |
 | 2026-12-25 | The desktop app lists what waits for the human ("Waiting for you", `board.attention` every 2 s): a click opens the post in its thread or, for a hold, the member's diary; "Seen" and "Seen all" call `board.seen`; each board's row and the window's title show the count. No change to the daemon |
+| 2026-12-25 | Tab completion: `daemon board restore` is offered the archived boards (`daemon __complete archived`), not the open ones; the script joins the pieces bash cuts a line into at `=`, `:` and `@` before it counts arguments, so a board id is offered after `--model a/b:free` and `--wake @w1`; the test also holds every flag the parser's source declares to the table, and each command line to refusing the flags the table does not give it |

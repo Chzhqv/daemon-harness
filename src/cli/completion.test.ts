@@ -92,7 +92,27 @@ describe("the table of command lines", () => {
     expect(table.filter((t) => HIDDEN.includes(firstWord(t.words)))).toEqual([]);
   });
 
-  it.each(COMMAND_LINES.map((l) => [l.words.join(" "), l] as const))("daemon %s: the parser knows the command, takes each of its flags and no other", async (_words, l) => {
+  /**
+   * Every flag the parser declares, with its kind: the `["--flag", "bool"]` and `["--flag",
+   * "value"]` pairs of the maps that `cli.ts` hands `scanArgs`, read from its source.
+   */
+  const parserFlags = (): Map<string, Set<string>> => {
+    const source = readFileSync(join(import.meta.dirname, "cli.ts"), "utf8");
+    const found = new Map<string, Set<string>>();
+    for (const [, name = "", kind = ""] of source.matchAll(/\["(--[a-z][a-z-]*)", "(bool|value)"\]/g)) found.set(name, (found.get(name) ?? new Set()).add(kind));
+    return found;
+  };
+
+  it("has every flag the parser declares, as the kind it is declared", () => {
+    const declared = parserFlags();
+    // The parser is read the right way: it has far more than a few, and every scan is given a map.
+    expect(declared.size).toBeGreaterThan(20);
+    const inTable = new Map<string, Set<string>>();
+    for (const l of COMMAND_LINES) for (const f of l.flags) inTable.set(f.name, (inTable.get(f.name) ?? new Set()).add(f.value ? "value" : "bool"));
+    expect([...declared].map(([name, kinds]) => [name, [...kinds].sort()]).sort()).toEqual([...inTable].map(([name, kinds]) => [name, [...kinds].sort()]).sort());
+  });
+
+  it.each(COMMAND_LINES.map((l) => [l.words.join(" "), l] as const))("daemon %s: the parser knows the command, takes each of its flags and no other", async (words, l) => {
     // Every probe ends with a flag no command has, so the parser stops there and nothing runs.
     const unknown = usageError(`unknown flag ${NOT_A_FLAG}`);
     expect(await cli(...l.words, NOT_A_FLAG)).toEqual(unknown);
@@ -100,6 +120,13 @@ describe("the table of command lines", () => {
       // A flag the parser does not have is named in the error instead. So is one of the other kind:
       // `--flag=x` "takes no value", and a flag before another flag "needs a value".
       expect(await cli(...l.words, f.value ? `${f.name}=x` : f.name, NOT_A_FLAG), f.name).toEqual(unknown);
+    }
+    // No other: every other flag the parser declares anywhere is refused here. The parser reads a
+    // flag wherever it stands, so `setup` takes what `setup claude` takes: the flags of a longer
+    // command line of the same words are this one's too.
+    const own = new Set(COMMAND_LINES.filter((other) => other === l || other.words.join(" ").startsWith(`${words} `)).flatMap((other) => other.flags.map((f) => f.name)));
+    for (const name of parserFlags().keys()) {
+      if (!own.has(name)) expect(await cli(...l.words, name, NOT_A_FLAG), name).toEqual(usageError(`unknown flag ${name}`));
     }
     if (l.board !== undefined) {
       const before = Array.from({ length: l.board }, () => "x");
@@ -156,11 +183,12 @@ describe("daemon completion", () => {
 
 /**
  * Stands for the CLI on the PATH of the bash under test. It notes each call beside itself and
- * answers the one call the script may make with three open boards. Any other call shows up as a
- * completion.
+ * answers the two calls the script may make: with three open boards, and with two archived ones.
+ * Any other call shows up as a completion.
  */
 const FAKE_DAEMON = `#!/bin/sh
 echo "$*" >> "$0.calls"
+[ "$*" = "__complete archived" ] && { printf '%s\\n' b7 b9; exit 0; }
 [ "$*" = "__complete boards" ] || { echo "unexpected-call"; exit 1; }
 printf '%s\\n' b1 b2 b12
 `;
@@ -204,9 +232,11 @@ describe("the bash script", () => {
    * The completions of `line` with the cursor at its end, in a new bash that has the fake `daemon`
    * of `dir` first on its PATH and no other. It must exit 0 and print nothing on stderr.
    */
-  function complete(line: string, opts: { nounset?: boolean; dir?: string } = {}): string[] {
-    // Bash splits the line at spaces and around "=". The last word, empty or not, has the cursor.
-    const words = line.split(" ").flatMap((w) => (w === "" ? [""] : w.split(/(=)/).filter((part) => part !== "")));
+  function complete(line: string, opts: { nounset?: boolean; dir?: string; words?: string[] } = {}): string[] {
+    // Bash cuts the line at blanks, and at each run of = : and @, which is a piece of its own
+    // (seen in an interactive bash 5.2: `--wake=@w1` is `--wake`, `=@`, `w1`). The last piece,
+    // empty or not, has the cursor.
+    const words = opts.words ?? line.split(" ").flatMap((w) => (w === "" ? [""] : w.split(/([=:@]+)/).filter((part) => part !== "")));
     const r = spawnSync("bash", ["--norc", "--noprofile", "-c", `${opts.nounset === true ? "set -u\n" : ""}${DRIVE}`, "bash", script, line, ...words], {
       env: { PATH: `${join(home, opts.dir ?? "bin")}:/usr/bin:/bin`, HOME: home },
       encoding: "utf8",
@@ -278,6 +308,29 @@ describe("the bash script", () => {
     ["daemon board show --posts ", []],
     ["daemon board show --posts 5 ", BOARDS],
     ["daemon board show --posts=5 ", BOARDS],
+    // board restore is for an archived board: those are offered, and no open one.
+    ["daemon board restore ", ["b7", "b9"]],
+    ["daemon board restore b", ["b7", "b9"]],
+    ["daemon board restore b9", ["b9"]],
+    ["daemon board restore b1", []],
+    ["daemon board archive ", BOARDS],
+    // Bash cuts a value at : and @ too. It is still one argument, so the board comes after it.
+    ["daemon member add --model openrouter/x/y:free ", BOARDS],
+    ["daemon member add --model=openrouter/x/y:free ", BOARDS],
+    ["daemon post --wake @w1 ", BOARDS],
+    ["daemon post --wake=@w1 ", BOARDS],
+    ["daemon post --wake @w1 b1", ["b1", "b12"]],
+    ["daemon post --wake @w1 b1 ", []],
+    ["daemon post --wake=@w1 b1 --", ["--thread", "--wake", "--pin", "--supersedes"]],
+    ["daemon post b1 -- a:b --", []],
+    ["daemon board new --title a:b --driver ", ["daemon", "claude"]],
+    ["daemon board new --title=a:b --driver=c", ["claude"]],
+    // The cursor inside an argument cut at : or @: a reply would replace its last piece only.
+    ["daemon post @b", []],
+    ["daemon post x:b", []],
+    ["daemon post x:", []],
+    ["daemon board new --driver=x:c", []],
+    ["daemon board new --driver x:c", []],
     // An unknown command, and the hidden ones, complete nothing.
     ["daemon bogus ", []],
     ["daemon bogus --", []],
@@ -339,6 +392,26 @@ describe("the bash script", () => {
     expect(calls()).toBe("");
     complete("daemon post ");
     expect(calls()).toBe("__complete boards\n");
+    complete("daemon board restore ");
+    expect(calls()).toBe("__complete boards\n__complete archived\n");
+  });
+
+  it("offers nothing for words that are not the line's", () => {
+    // Bash never hands it such words. Were it to, the script could not tell the arguments apart.
+    expect(complete("daemon post ", { words: ["daemon", "past", ""] })).toEqual([]);
+    expect(complete("daemon post ", { words: ["daemon", "past", ""], nounset: true })).toEqual([]);
+    expect(calls()).toBe("");
+  });
+
+  it("reads the line up to the cursor's word, whatever follows it", () => {
+    // The cursor on `b` of "daemon post b --pin hello": the words after it are not arguments yet.
+    const drive = DRIVE.replace("COMP_CWORD=$(($# - 1))", "COMP_CWORD=2");
+    const r = spawnSync("bash", ["--norc", "--noprofile", "-c", drive, "bash", script, "daemon post b --pin hello", "daemon", "post", "b", "--pin", "hello"], {
+      env: { PATH: `${join(home, "bin")}:/usr/bin:/bin`, HOME: home },
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    expect({ status: r.status, stderr: r.stderr, stdout: r.stdout }).toEqual({ status: 0, stderr: "", stdout: "b1\nb2\nb12\n" });
   });
 
   it("offers no board and prints nothing when the daemon command fails", () => {
@@ -380,6 +453,15 @@ describe("daemon __complete", () => {
       for (let i = 0; i < 3; i++) hub.create({ cwd: home, lead: false });
       expect(await cli("board", "archive", "b2")).toMatchObject({ code: 0, err: "" });
       expect(await cli("__complete", "boards")).toEqual({ code: 0, out: "b1\nb3", err: "" });
+    });
+
+    it("archived prints the ids of the archived boards, and not the open ones", async () => {
+      for (let i = 0; i < 3; i++) hub.create({ cwd: home, lead: false });
+      expect(await cli("__complete", "archived")).toEqual(silent);
+      expect(await cli("board", "archive", "b2")).toMatchObject({ code: 0, err: "" });
+      expect(await cli("__complete", "archived")).toEqual({ code: 0, out: "b2", err: "" });
+      expect(await cli("board", "restore", "b2")).toMatchObject({ code: 0, err: "" });
+      expect(await cli("__complete", "archived")).toEqual(silent);
     });
 
     it("prints nothing and exits 0 for anything else", async () => {
