@@ -652,6 +652,15 @@ export function moveChoice(chosen: number | null, count: number, key: "ArrowDown
   return Math.max(0, Math.min(count - 1, chosen + (key === "ArrowDown" ? 1 : -1)));
 }
 
+/**
+ * Whether a key press is Ctrl+K (Cmd+K on a Mac), which goes to the search box unless a dialog is
+ * open. The key is known by its place too (`code`): under a layout whose K key types another
+ * letter, `key` is that letter.
+ */
+export function ctrlKSearches(e: { key: string; code?: string; ctrlKey: boolean; metaKey: boolean; altKey: boolean }, dialogOpen: boolean): boolean {
+  return !dialogOpen && !e.altKey && (e.ctrlKey || e.metaKey) && (e.code === "KeyK" || e.key.toLowerCase() === "k");
+}
+
 /** Whether "/" should go to the search box: not while the human types somewhere, and not over a dialog. */
 export function slashSearches(target: { tagName?: string; isContentEditable?: boolean } | null, dialogOpen: boolean): boolean {
   if (dialogOpen) return false;
