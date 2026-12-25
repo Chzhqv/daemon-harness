@@ -87,13 +87,14 @@ methods as the CLI, over the network door.
 | --- | --- |
 | `app/src-tauri/src/main.rs` | Tauri 2 shell: opens the window; `connection` (reads `[server] http` and the token file), `list_dirs` (folders for the picker) and `e2e_report` (self-test only) |
 | `app/src/api.ts` | `Daemon`: calls over `POST /rpc`; live views over one WebSocket, each resuming from its last seq after a reconnect |
-| `app/src/main.ts`, `style.css` | The screens: what waits for the human ("Waiting for you", with its count in the window's title), boards, threads, feed, composer with wake chips, members (add, retire), a member's live diary; the right column's open tab, and the calls and timers that read the Cost and Jobs tabs; the search field and its results |
+| `app/src/main.ts`, `style.css` | The screens: what waits for the human ("Waiting for you", with its count in the window's title), boards, threads, feed, composer with wake chips, later posts (dialog and strip), members (add, retire), a member's live diary; the right column's open tab, and the calls and timers that read the Cost and Jobs tabs; the search field and its results |
 | `app/src/panels.ts` | The right column's tab bar and its Cost and Jobs tabs, built from what `board.cost`, `job.list` and `job.read` returned; `put` brings the column up to date in place, changing only what differs (unit-tested against a stand-in for the DOM) |
 | `app/src/folders.ts` | The folder picker: walk folders, filter, choose |
 | `app/src/dom.ts` | The tiny `h()` element helper the screens share |
 | `app/src/view.ts` | Pure helpers: trace events as plain lines, cost, model labels, default wake, breadcrumbs, list multi-select; for what waits for the human: an item's line, "ago", the count per board, the `through` per board of "Seen all", who an answer to a waiting post wakes, the window title; a board's ledger and jobs as the Cost and Jobs tabs word them: durations, shares, the order, the cut at 50, a job's state, a log's end; the search's marks in a snippet and its arrow keys (unit-tested) |
 | `app/src/view.ts` | Pure helpers: trace events as plain lines, cost, model labels, default wake, breadcrumbs, list multi-select (unit-tested) |
 | `app/src/pins.ts` | Pure helpers for a post's marks and the dossier: what a `posted` or `pin_changed` event changes in the loaded posts (the fold's rules; its test holds them to `BoardFold` over one history), which posts are the dossier, where a thread's feed starts, where a post can be shown (unit-tested) |
+| `app/src/later.ts` | Pure helpers for later posts: durations and local times by the CLI's rules, the check of the dialog's fields, the strip's label and rows (unit-tested) |
 | `app/scripts/start.sh` | `npm start`: starts the daemon if needed, then the window |
 | `app/src/e2e.ts`, `app/scripts/e2e.sh` | The self-test that drives the real window against the real daemon (`DAEMON_APP_E2E=1`) |
 
@@ -1461,7 +1462,7 @@ The hub keeps the last limits it read: a config that cannot be parsed lifts none
 ### Later posts (`board.ts`, `fold.ts`)
 
 The human can have a post made later, once or at an interval (`daemon post --in|--at|--every`,
-section 10). Only the human sets one; no member has a tool for it.
+section 10, or "Later…" in the desktop app). Only the human sets one; no member has a tool for it.
 
 - **Stored.** `BoardRuntime.later()` checks the post as `post()` checks one made now (the thread
   exists, each member in the wake list is active), and writes `later_set` with the thread's id, the
@@ -1479,7 +1480,8 @@ section 10). Only the human sets one; no member has a tool for it.
   schedule, after the waits, `#fireLaters` reads the wall clock and makes each later post whose slot
   has come, soonest first. A timer that a change of the clock brought early finds nothing due and
   is set again. While a later post is open the timer is set at most a minute ahead
-  (`LATER_CHECK_MS`): a timer counts only the time the machine was awake, so after a suspend, or a
+  (`LATER_CHECK_MS`), and one that was set before, for a wait's time limit or a hold's end, is set
+  again that short: a timer counts only the time the machine was awake, so after a suspend, or a
   step forward of the wall clock, one set for the whole way would be that much late. The slot is
   then made within a minute. An interval is a fixed length of time (`every_ms`), not a time of
   day: a post every `1d` moves by an hour on the local clock when the clocks change. The post goes through the checks and the write of `post()` itself (`#checkPost`,
@@ -2189,6 +2191,8 @@ the plugin is installed, and prints the version and commit it installed.
   member in the wake list; an archived thread; the limits. `src/cli/later.test.ts` runs the CLI
   against the handler with the clock fixed: each form of `--in`, `--at` and `--every` with the line
   it prints and the event it stores, `daemon later`, `cancel`, and every usage error.
+  `app/src/later.test.ts` tests the app's pure helpers and holds its durations to the CLI's; the
+  app's dialog and strip themselves have no test.
 - The pair recipe: the line itself, in both drivers' whole prompts, in `src/board/pair-briefing.test.ts`
   (A); the mechanisms under it with the fake `claude`, a lead spawning a reviewer and a builder, in
   `src/board/drivers/claude-pair.test.ts`: the reviewer's answer wakes only the builder (B), a lead
@@ -2626,3 +2630,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-25 | The desktop app has a search field in its top bar (`/` or Ctrl+K): it asks `board.search` 250 ms after the last key, marks the matches in each snippet, and opens a result's board and thread with the post in view. The app holds no index; the daemon is unchanged |
 | 2026-12-25 | The human can have a post made later: `daemon post --in <duration>`, `--at <time>` and `--every <duration>` set one, `daemon later` lists the open ones and `daemon later cancel` ends one. It is in the log (`later_set`, `later_fired`, `later_cancelled`) and is made by the board's timer through the same path as a post by hand. After a time with no daemon, or on a board restored from the archive, it is made once, for the latest slot that passed |
 | 2026-12-25 | The desktop app shows the dossier: **Pinned (n)** above the threads, a `pinned` badge and links to the post a post answers, replaces or was replaced by, and **Pin** and **Unpin** on a post (`board.pin`). `board.get` takes `dossier: true` and then gives the posts pinned now, oldest first, also those older than the posts asked for; nothing new is stored |
+| 2026-12-25 | The desktop app sets, lists and cancels later posts: "Later…" beside Send opens a dialog that sets one with what the composer holds (`board.later`), and a strip above the composer lists the open board's (`board.laters`) and cancels them (`board.later_cancel`). It reads the list again at each later post event and when its connection is back. No change in the daemon, the RPC or the CLI |

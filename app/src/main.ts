@@ -5,13 +5,14 @@
  */
 import "./style.css";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Daemon, loadConnection, RpcError, type AttentionItem, type BoardGet, type BoardInfo, type BoardLedger, type Connection, type JobLog, type JobView, type LinkState, type LiveNote, type MemberInfo, type PostView, type SearchResult } from "./api.ts";
+import { Daemon, loadConnection, RpcError, type AttentionItem, type BoardGet, type BoardInfo, type BoardLedger, type Connection, type JobLog, type JobView, type LaterInfo, type LinkState, type LiveNote, type MemberInfo, type PostView, type SearchResult } from "./api.ts";
 import { $, h } from "./dom.ts";
 import { pickFolder } from "./folders.ts";
 import { costPanel, jobsPanel, put, tabBar, type JobsRead, type LedgerRead, type OpenLog } from "./panels.ts";
 import { alreadyEnded, attentionByBoard, attentionLine, attentionNote, baseName, clock, count, ledgerDue, logAfterRead, LOG_LINES, nowNote, postsWaiting, replyWake, runningJobs, runOpen, type NowNote, seenThrough, selectClick, type Tab, tokensOf, costOf, defaultWake, modelLabel, money, traceLines, windowTitle } from "./view.ts";
 import { ctrlKSearches, FOUND_MARK_MS, foundNote, foundWhere, highlight, moveChoice, SEARCH_SHOWN, SEARCH_WAIT_MS, searchText, slashSearches } from "./view.ts";
 import { dossierOf, feedStart, pinAction, pinChanges, pinnedLabel, postMarks, threadPosts, whereIs } from "./pins.ts";
+import { checkLater, laterRow, laterSetText, stripLabel, wakesText } from "./later.ts";
 
 // ------------------------------------------------------------ state
 
@@ -44,9 +45,15 @@ interface State {
   attention: AttentionItem[];
   /** "Seen all" is asking "are you sure?". */
   confirmSeen: boolean;
+  /** The open board's open later posts, soonest first. */
+  laters: LaterInfo[];
+  /** The strip above the composer lists them. */
+  showLaters: boolean;
+  /** The daemon has later posts: an older one does not know `board.laters`. */
+  laterKnown: boolean;
 }
 
-const state: State = { boards: [], boardId: null, data: null, posts: new Map(), from: 0, thread: "main", pins: false, diary: null, wake: new Set(), link: "connecting", showArchived: false, confirmArchive: false, selected: new Set(), anchor: null, confirmMany: false, attention: [], confirmSeen: false };
+const state: State = { boards: [], boardId: null, data: null, posts: new Map(), from: 0, thread: "main", pins: false, diary: null, wake: new Set(), link: "connecting", showArchived: false, confirmArchive: false, selected: new Set(), anchor: null, confirmMany: false, attention: [], confirmSeen: false, laters: [], showLaters: false, laterKnown: false };
 /** The page's own title (index.html): the window's title while nothing waits. */
 const plainTitle = document.title;
 /** What the dossier is, and how much of it a member gets: the daemon's `dossierText` gives 4 KiB of it. */
@@ -60,6 +67,8 @@ let diaryLive: { close(): void } | null = null;
 const openNow = new Set<string>();
 /** Each member's "Now" note and the last trace seq read for it, keyed "board:handle". */
 const notes = new Map<string, { seq: number; note: NowNote | null }>();
+/** The JSON-RPC code of a method the daemon does not have. */
+const METHOD_NOT_FOUND = -32601;
 
 function toast(message: string, kind: "error" | "info" = "error"): void {
   const t = h("div", { class: `toast ${kind}`, role: "status" }, message);
@@ -133,17 +142,24 @@ function layout(): void {
         }),
         h("button", { id: "feed-jump", class: "jump", hidden: true, dataset: { e2e: "feed-jump" }, onclick: () => toBottom($("#feed"), $("#feed-jump")) }, "↓ New posts"),
         h(
+          "div",
+          { id: "later-strip", class: "later-strip", hidden: true, dataset: { e2e: "later-strip" } },
+          h("button", { id: "later-toggle", class: "later-toggle", onclick: () => ((state.showLaters = !state.showLaters), renderLaters()) }),
+          h("div", { id: "later-list", class: "later-list" }),
+        ),
+        h(
           "form",
           { id: "composer", class: "composer", onsubmit: (e: Event) => (e.preventDefault(), void send()) },
           h("textarea", {
             id: "compose-text",
             rows: 3,
             placeholder: "Write to this thread… (Ctrl+Enter sends)",
+            oninput: renderLaterOpen,
             onkeydown: (e: KeyboardEvent) => {
               if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) (e.preventDefault(), void send());
             },
           }),
-          h("div", { class: "composer-row" }, h("span", { class: "muted" }, "Wakes:"), h("span", { id: "wake-chips", class: "chips" }), h("button", { type: "submit", class: "primary", dataset: { e2e: "send" } }, "Send")),
+          h("div", { class: "composer-row" }, h("span", { class: "muted" }, "Wakes:"), h("span", { id: "wake-chips", class: "chips" }), h("button", { id: "later-open", type: "button", hidden: true, disabled: true, dataset: { e2e: "later-open" }, onclick: openLater }, "Later…"), h("button", { type: "submit", class: "primary", dataset: { e2e: "send" } }, "Send")),
         ),
       ),
       h("aside", { id: "right", class: "right" }),
@@ -152,6 +168,7 @@ function layout(): void {
     h("dialog", { id: "new-board" }),
     h("dialog", { id: "folder-picker" }),
     h("dialog", { id: "found-post" }),
+    h("dialog", { id: "later-dialog", dataset: { e2e: "later-dialog" } }),
   );
 }
 
@@ -499,6 +516,7 @@ function renderBoardActions(): void {
   composer.classList.toggle("disabled", d.board.archived === true);
   for (const el of composer.querySelectorAll<HTMLTextAreaElement | HTMLButtonElement>("textarea, button")) el.disabled = d.board.archived === true;
   $<HTMLTextAreaElement>("#compose-text").placeholder = d.board.archived === true ? "This board is archived. Restore it to write here." : "Write to this thread… (Ctrl+Enter sends)";
+  renderLaterOpen();
 }
 
 async function openBoard(id: number): Promise<void> {
@@ -512,6 +530,10 @@ async function openBoard(id: number): Promise<void> {
   state.thread = "main";
   state.pins = false;
   dossierOwed = false;
+  state.laters = [];
+  state.showLaters = false;
+  renderLaters();
+  renderLaterOpen();
   const data = await guard("Opening the board", () => daemon.call<BoardGet>("board.get", { board: id, posts: POSTS_LOADED, dossier: true }));
   if (data === undefined) return;
   state.data = data;
@@ -523,6 +545,8 @@ async function openBoard(id: number): Promise<void> {
   renderBoard();
   // Live from where board.get stopped: nothing missed in between, nothing twice.
   boardLive = daemon.live("board.subscribe", { board: id }, data.board.head_seq, onBoardNote);
+  // After board.get, so a change this read does not have yet arrives as a live event.
+  void loadLaters();
   void refresh();
 }
 
@@ -592,6 +616,7 @@ function onBoardNote(note: LiveNote): void {
     if (post !== undefined && !state.pins && post.thread === currentThread()?.id) appendPost(post);
   } else if (!String(e.type).startsWith("job_")) {
     void refresh();
+    if (String(e.type).startsWith("later_")) void loadLaters();
   } else if (tabs.open === "jobs") {
     // A job's start and end change only what the Jobs tab shows, and a member's commands come many
     // a minute: the board is not read again, and the jobs only while that tab is open.
@@ -859,6 +884,7 @@ async function send(): Promise<void> {
   const ok = await guard("Posting", () => daemon.call<{ seq: number }>("board.post", { board: state.boardId, thread: state.thread, body, wake: [...state.wake] }));
   if (ok === undefined) return;
   box.value = "";
+  renderLaterOpen();
   // Your own post brings you down to it, whether it arrived before this answer or arrives after.
   sentHere.add(ok.seq);
   if (document.querySelector(`#feed [data-seq="${ok.seq}"]`) !== null) toBottom($("#feed"), $("#feed-jump"));
@@ -866,6 +892,141 @@ async function send(): Promise<void> {
 
 /** Posts sent from this window's composer (by seq): they scroll the feed down; others do not. */
 const sentHere = new Set<number>();
+
+// ------------------------------------------------------------ later posts
+
+/** Counts the reads of the later posts: only the answer to the newest one is shown. */
+let laterReads = 0;
+
+/** Reads the open board's later posts again. */
+async function loadLaters(): Promise<void> {
+  const id = state.boardId;
+  if (id === null) return;
+  const read = ++laterReads;
+  const current = (): boolean => read === laterReads && id === state.boardId;
+  try {
+    const { laters } = await daemon.call<{ laters: LaterInfo[] }>("board.laters", { board: id });
+    if (!current()) return;
+    state.laters = laters;
+    state.laterKnown = true;
+  } catch (err) {
+    if (!current()) return;
+    if (!(err instanceof RpcError && err.code === METHOD_NOT_FOUND)) {
+      toast(`Reading the later posts: ${err instanceof Error ? err.message : String(err)}`);
+      return;
+    }
+    // A daemon older than later posts: the app then shows nothing of them.
+    state.laters = [];
+    state.laterKnown = false;
+  }
+  renderLaters();
+  renderLaterOpen();
+}
+
+/** The strip above the composer: how many posts are set for later and, opened, each of them. */
+function renderLaters(): void {
+  const feed = $("#feed");
+  const pinned = nearBottom(feed);
+  const strip = $("#later-strip");
+  const list = $("#later-list");
+  strip.hidden = state.laters.length === 0;
+  const toggle = $("#later-toggle");
+  toggle.textContent = `${state.showLaters ? "▾" : "▸"} ${stripLabel(state.laters.length)}`;
+  toggle.setAttribute("aria-expanded", String(state.showLaters));
+  const top = list.scrollTop;
+  list.hidden = !state.showLaters;
+  const now = Date.now();
+  list.replaceChildren(...(state.showLaters ? state.laters.map((l) => laterItem(l, now)) : []));
+  list.scrollTop = top;
+  // The strip takes its height from the feed: at the newest post the feed stays there, higher up it does not move.
+  if (pinned) toBottom(feed, $("#feed-jump"));
+}
+
+function laterItem(l: LaterInfo, now: number): HTMLElement {
+  const row = laterRow(l, now);
+  return h(
+    "div",
+    { class: "later-item", dataset: { e2e: "later-item", later: String(l.later) } },
+    h("span", { class: "later-due" }, row.due),
+    h("span", { class: "muted" }, row.thread),
+    h("span", { class: l.wake.length > 0 ? "wakes" : "muted" }, row.wakes),
+    h("span", { class: "later-text" }, row.text),
+    // Read again after a refusal too: one that was posted meanwhile leaves the list.
+    sureButton("Cancel", { e2e: "later-cancel" }, () => void guard("Cancelling the later post", () => daemon.call("board.later_cancel", { board: l.board, later: l.later })).then(loadLaters)),
+  );
+}
+
+/** "Later…" needs a text, and a board that takes posts and is the one shown. */
+function renderLaterOpen(): void {
+  const b = $<HTMLButtonElement>("#later-open");
+  const board = state.data?.board;
+  b.hidden = !state.laterKnown;
+  b.disabled = board === undefined || board.id !== state.boardId || board.archived === true || $<HTMLTextAreaElement>("#compose-text").value.trim() === "";
+}
+
+/** The dialog that sets a later post with what the composer holds now. */
+function openLater(): void {
+  const dlg = $<HTMLDialogElement>("#later-dialog");
+  const box = $<HTMLTextAreaElement>("#compose-text");
+  const board = state.boardId;
+  const body = box.value.trim();
+  if (board === null || body === "") return;
+  const post = { board, thread: state.thread, body, wake: [...state.wake] };
+  const inFirst = h("input", { type: "radio", name: "first", checked: true });
+  const atFirst = h("input", { type: "radio", name: "first" });
+  // Typing in a field chooses it.
+  const inText = h("input", { name: "in", placeholder: "90m, 2h, 1d", "aria-label": "In", oninput: () => (inFirst.checked = true) });
+  const atTime = h("input", { type: "datetime-local", name: "at", "aria-label": "At", oninput: () => (atFirst.checked = true) });
+  const every = h("input", { name: "every", placeholder: "1d (blank: once)" });
+  const inputs = { in: inText, at: atTime, every };
+  const wrong = { in: h("p", { class: "error", hidden: true }), at: h("p", { class: "error", hidden: true }), every: h("p", { class: "error", hidden: true }) };
+  const set = h("button", { type: "submit", class: "primary", dataset: { e2e: "later-set" } }, "Set");
+  dlg.replaceChildren(
+    h(
+      "form",
+      {
+        method: "dialog",
+        class: "dialog",
+        // A half-filled time is said under the field like any other, not in the browser's bubble.
+        novalidate: "",
+        onsubmit: (e: Event) => {
+          e.preventDefault();
+          for (const p of Object.values(wrong)) p.hidden = true;
+          const when = checkLater({ first: atFirst.checked ? "at" : "in", in: inText.value, at: atTime.value, every: every.value }, Date.now());
+          if ("field" in when) {
+            wrong[when.field].textContent = when.why;
+            wrong[when.field].hidden = false;
+            inputs[when.field].focus();
+            return;
+          }
+          // One click sets one post.
+          set.disabled = true;
+          void guard("Setting the later post", () =>
+            daemon.call<{ later: number; due_ms: number }>("board.later", { ...post, due_ms: when.due_ms, ...(when.every_ms !== null ? { every_ms: when.every_ms } : {}) }),
+          ).then((r) => {
+            set.disabled = false;
+            if (r === undefined) return;
+            dlg.close();
+            box.value = "";
+            renderLaterOpen();
+            toast(laterSetText(board, r.later, r.due_ms, when.every_ms), "info");
+          });
+        },
+      },
+      h("h2", {}, "Post later"),
+      h("div", { class: "later-what" }, `#${post.thread} ${wakesText(post.wake)}`),
+      h("div", { class: "later-first" }, h("label", { class: "check" }, inFirst, "In"), inText),
+      wrong.in,
+      h("div", { class: "later-first" }, h("label", { class: "check" }, atFirst, "At"), atTime),
+      wrong.at,
+      h("label", {}, "Repeat every", every),
+      wrong.every,
+      h("div", { class: "row end" }, h("button", { type: "button", onclick: () => dlg.close() }, "Cancel"), set),
+    ),
+  );
+  dlg.showModal();
+  inText.focus();
+}
 
 // ------------------------------------------------------------ members
 
@@ -937,7 +1098,12 @@ function nowBox(handle: string): HTMLElement | null {
 
 /** Two clicks to retire, so a slip does not stop an agent. */
 function retireButton(handle: string): HTMLElement {
-  const b = h("button", { class: "small danger", dataset: { retire: handle } }, "Retire");
+  return sureButton("Retire", { retire: handle }, () => void guard("Retiring", () => daemon.call("member.retire", { board: state.boardId, handle })).then(() => refresh()));
+}
+
+/** A button that asks once more in place ("Sure?") before it acts. */
+function sureButton(label: string, dataset: Record<string, string>, act: () => void): HTMLElement {
+  const b = h("button", { class: "small danger", dataset }, label);
   let armed = false;
   b.addEventListener("click", () => {
     if (!armed) {
@@ -945,12 +1111,12 @@ function retireButton(handle: string): HTMLElement {
       b.textContent = "Sure?";
       setTimeout(() => {
         armed = false;
-        b.textContent = "Retire";
+        b.textContent = label;
       }, 4000);
       return;
     }
     b.disabled = true;
-    void guard("Retiring", () => daemon.call("member.retire", { board: state.boardId, handle })).then(() => refresh());
+    act();
   });
   return b;
 }
@@ -1485,7 +1651,11 @@ async function start(): Promise<void> {
     return;
   }
   daemon = new Daemon(conn);
-  daemon.onLink = showLink;
+  daemon.onLink = (s) => {
+    showLink(s);
+    // Connected again, perhaps to another build of the daemon.
+    if (s === "open") void loadLaters();
+  };
   layout();
   renderMembers();
   searchKeys();
