@@ -112,4 +112,30 @@ describe("G. a worktree goes only when clean and merged", () => {
     expect([existsSync(dirty.cwd), existsSync(ahead.cwd)]).toEqual([false, false]);
     expect(branches()).toEqual([]);
   });
+
+  it("a later retire removes the worktree an earlier one kept, once it is merged, and names again nothing an earlier note named", async () => {
+    const b = hub.create({ cwd: repo, lead: false });
+    const first = await b.spawnMember({ handle: "first", permission: "worker", workspace: "worktree" });
+    const second = await b.spawnMember({ handle: "second", permission: "worker", workspace: "worktree" });
+    const third = await b.spawnMember({ handle: "third", permission: "worker", workspace: "worktree" });
+    writeFileSync(join(first.cwd, "b.txt"), "two\n");
+    git(first.cwd, "add", ".");
+    git(first.cwd, "commit", "-q", "-m", "first's work");
+    const worktreeNotes = (): string[] => b.posts().filter((p) => p.author === "system" && p.body.startsWith("[worktree]")).map((p) => p.body);
+
+    await b.retire("first", "human");
+    expect(existsSync(first.cwd)).toBe(true);
+    expect(worktreeNotes()).toHaveLength(1);
+
+    // Not merged yet: the next retire keeps it, and says nothing of it a second time.
+    await b.retire("second", "human");
+    expect([existsSync(first.cwd), existsSync(second.cwd)]).toEqual([true, false]);
+    expect(worktreeNotes()).toHaveLength(1);
+
+    git(repo, "merge", "-q", "daemon/b1/first");
+    await b.retire("third", "human");
+    expect([existsSync(first.cwd), existsSync(third.cwd)]).toEqual([false, false]);
+    expect(branches()).toEqual([]);
+    expect(worktreeNotes()).toHaveLength(1);
+  });
 });

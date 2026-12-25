@@ -734,7 +734,9 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     no uncommitted changes and the branch is merged into the main checkout's HEAD. Otherwise both are
     kept and a `[worktree]` system post in #general says where and why, waking the retirer when it
     is an active member. It comes after the retire's own note and the removal of the folders.
-  - `BoardHub.startAll` tries again for every retired member, so merging later is enough.
+  - Every retire on the board, and `BoardHub.startAll`, tries again for every retired member, so
+    merging later is enough. A retire's `[worktree]` post names only the members that retire
+    retired: what an earlier post named is not named again.
   - All git calls are asynchronous (`execFile`), so a slow git never blocks the daemon.
 - **Drivers.** `member_added.driver` says who runs a member: `"daemon"` (the daemon's own model loop,
   `#driveNative`) or `"claude"` (Claude Code, `#driveClaude` → `drivers/claude.ts`). It is set by
@@ -1938,3 +1940,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-22 | `daemon board branches` lists the worktrees and branches of a board's members with what is unmerged, the size and the merge command. `[projects."<folder>"] worktree_setup` runs a command in each new worktree, to share packages between them |
 | 2026-12-22 | `daemon setup service` installs a systemd user service that starts the daemon at login and again after a failure; `daemon daemon restart` of such a daemon goes through systemd |
 | 2026-12-22 | `scripts/first-install.sh` goes from a fresh clone to a `daemon` command: the pinned Node (checked against its published SHA-256), the build and the launcher. GitHub Actions runs the typecheck and the unit tests on `main` and on pull requests |
+| 2026-12-25 | A retire tries again to remove the worktree of every retired member of the board, not only of the members it retired: one that was merged since an earlier retire goes at the next retire, as the `[worktree]` post says. Before, only a daemon start tried again |

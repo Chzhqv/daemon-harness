@@ -1078,12 +1078,12 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
 
   /**
    * Removes the worktrees of retired members when nothing would be lost (clean and merged). Called
-   * after a retire and at start-up. Returns what was kept and why.
+   * after every retire and at start-up, each time for all of them. Returns what was kept and why.
    */
-  async tidyWorktrees(handles?: readonly Handle[]): Promise<{ handle: Handle; worktree: WorktreeInfo; reason: string }[]> {
+  async tidyWorktrees(): Promise<{ handle: Handle; worktree: WorktreeInfo; reason: string }[]> {
     const kept: { handle: Handle; worktree: WorktreeInfo; reason: string }[] = [];
     for (const m of this.fold.members.values()) {
-      if (m.retired === null || (handles !== undefined && !handles.includes(m.handle))) continue;
+      if (m.retired === null) continue;
       const w = worktreeOf(m.options);
       if (w === null) continue;
       const r = await cleanupWorktree(w);
@@ -1146,7 +1146,9 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
     await this.#removeFolders(order); // retired: they never run again
     let kept: Awaited<ReturnType<BoardRuntime["tidyWorktrees"]>>;
     try {
-      kept = await this.tidyWorktrees(order);
+      // Every retired member's worktree is tried, so one that was merged since an earlier retire
+      // goes now; the note names only what this retire left, not what an earlier note has named.
+      kept = (await this.tidyWorktrees()).filter((k) => order.includes(k.handle));
     } catch (err) {
       this.#deps.logMessage(`${formatBoardId(this.id)}: could not tidy worktrees: ${describe(err)}`);
       return;
