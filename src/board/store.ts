@@ -192,6 +192,7 @@ export class BoardStore {
       ),
       insertWake: p("INSERT OR IGNORE INTO post_wakes(board_id, seq, handle) VALUES (?, ?, ?)"),
       traceHead: p("SELECT COALESCE(MAX(seq), 0) AS head FROM trace_events WHERE board = ? AND handle = ?"),
+      lastSettle: p("SELECT at_ms, json FROM trace_events WHERE board = ? AND handle = ? AND type = 'run_settled' ORDER BY seq DESC LIMIT 1"),
       insertTrace: p("INSERT INTO trace_events(board, handle, seq, at_ms, type, json) VALUES (?, ?, ?, ?, ?, ?)"),
       readTrace: p("SELECT seq, at_ms, json FROM trace_events WHERE board = ? AND handle = ? AND seq > ? ORDER BY seq LIMIT ?"),
       readReplies: p(
@@ -499,6 +500,17 @@ export class BoardStore {
 
   traceHead(board: BoardId, handle: Handle): number {
     return (this.#stmt["traceHead"]!.get(board, handle) as { head: number }).head;
+  }
+
+  /**
+   * The last `run_settled` of a member's trace and when it was written; null: no run of it has
+   * ended. It reads that one row, found from the trace's end, and not the trace.
+   */
+  lastSettle(board: BoardId, handle: Handle): { at_ms: number; event: Extract<TraceEvent, { type: "run_settled" }> } | null {
+    const row = this.#stmt["lastSettle"]!.get(board, handle) as { at_ms: number; json: string } | undefined;
+    if (row === undefined) return null;
+    const parsed = TraceEventSchema.safeParse(JSON.parse(row.json));
+    return parsed.success && parsed.data.type === "run_settled" ? { at_ms: row.at_ms, event: parsed.data } : null;
   }
 
   onTraceAppend(listener: TraceListener): () => void {

@@ -7,7 +7,7 @@ import { isAbsolute, join } from "node:path";
 import { z } from "zod";
 import { ConfigError, loadConfig, modelTier, resolveModel, type ClaudeDriverConfig, type LimitsConfig, type ResolvedModel } from "../config.js";
 import type { StatePaths } from "../paths.js";
-import { GENERAL_THREAD, HUMAN, MAIN_THREAD, SYSTEM, formatBoardId, type BoardId, type BoardInfo, type UsageReport } from "../proto/board.js";
+import { GENERAL_THREAD, HUMAN, MAIN_THREAD, SYSTEM, formatBoardId, type AttentionItem, type BoardId, type BoardInfo, type UsageReport } from "../proto/board.js";
 import { AGENT_WAKE_DELAY_MAX_MS, AGENT_WAKE_DELAY_MS, BoardError, BoardRuntime, HEALTH_STALL_MS, type Driver, type MemberAccess, type MemberSocket, type Notice, type RestartCut } from "./board.js";
 import { IDLE_RETIRE_MS } from "./retire.js";
 import { Desktop } from "../desktop/desktop.js";
@@ -479,6 +479,14 @@ export class BoardHub {
       await new Promise<void>((next) => setImmediate(next));
     }
     return usageReport(members, { since_ms: sinceMs });
+  }
+
+  /** What waits for the human, over every board that is not archived, oldest first. */
+  attention(now = Date.now()): AttentionItem[] {
+    return [...this.#boards.values()]
+      .filter((b) => !b.fold.archived)
+      .flatMap((b) => b.attention(now))
+      .sort((a, b) => a.at_ms - b.at_ms || a.board - b.board || a.seq - b.seq);
   }
 
   /** Members in a run, over every board. */

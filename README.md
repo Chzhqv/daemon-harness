@@ -159,6 +159,7 @@ daemon board show b1                                 # threads, members, latest 
 daemon trace b1 lead                                 # what the lead did, call by call
 daemon board cost b1                                 # tokens, cost and time of every run, per member and in all
 daemon board usage --days 7                          # the same over every board: by driver, model, board and day, and what came from the prompt cache
+daemon attention                                     # what waits for you on every board; `daemon attention clear` once you have seen it
 daemon member add b1 w2 --worktree                    # a worker in its own git checkout and branch
 daemon member retire b1 w1
 daemon job list b1                                   # the members' running commands (--all: the ended ones too)
@@ -356,6 +357,35 @@ max_runs = 4            # default: no cap; the most members in a run at once, ov
   `daemon daemon status` shows how many wait (`members_queued`).
 - Both are read at each use, so a change needs no restart. While the config cannot be read, the last
   limits stay.
+
+### What waits for you: `daemon attention`
+
+A notification comes once. `daemon attention` is the list you can come back to: over every board
+that is not archived, oldest first,
+
+- the posts that woke you and that you have not answered (no post of yours after them in their
+  thread), `[health]` and `[budget]` posts included;
+- the members on hold at a usage limit, with the time they go on by themselves when it is known.
+
+```
+$ daemon attention
+2 things wait for you, the oldest first
+
+b3 Shop · @lead in #main · #12 · 3 h ago
+  Merge it? I have two ways to do the migration, and …
+  answer: daemon post b3 -- "<your answer>"
+
+b5 · @w1 is on hold at a usage limit · 20 min ago · goes on by itself at 15:00
+  …
+
+seen the posts? daemon attention clear [<board>]
+```
+
+Answering a post takes it out. For a report that wants no answer, `daemon attention clear` (all
+boards) or `daemon attention clear b3` records that you have seen the posts that wait; it prints
+what it cleared, tells no agent anything and starts no run. A member on hold is not cleared: it
+stays listed until it runs again, you retire it, or its limit resets. `daemon attention --json`
+prints the items for a script or a status bar.
 
 ### Desktop notifications
 

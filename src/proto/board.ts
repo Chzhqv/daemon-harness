@@ -195,6 +195,16 @@ const BudgetReachedSchema = z.looseObject({
   spent_usd_micros: z.number().int().nonnegative(),
 });
 
+/**
+ * The human has seen what waited for them on this board up to `through`: the posts until then that
+ * woke them are no longer listed as waiting (`board.attention`). It tells no member anything, wakes
+ * nobody, and is not a change of the board (`updated_ms` stays).
+ */
+const HumanSeenSchema = z.looseObject({
+  type: z.literal("human_seen"),
+  through: SeqSchema,
+});
+
 // ---------------------------------------------------------------- jobs
 
 /**
@@ -360,6 +370,7 @@ export const BoardEventSchema = z.discriminatedUnion("type", [
   RestoredSchema,
   BudgetSetSchema,
   BudgetReachedSchema,
+  HumanSeenSchema,
   JobSpawnedSchema,
   JobMovedSchema,
   JobJoinedSchema,
@@ -751,6 +762,29 @@ export const UsageReportSchema = z.looseObject({
   }),
 });
 export type UsageReport = z.infer<typeof UsageReportSchema>;
+
+// ---------------------------------------------------------------- what waits for the human
+
+/** One thing that waits for the human on a board. */
+export const AttentionItemSchema = z.looseObject({
+  board: z.number().int().positive(),
+  title: z.string().nullable(),
+  /** `post`: a post that woke the human and has no answer of theirs after it in its thread. `hold`: a member on hold at a usage limit. */
+  kind: z.enum(["post", "hold"]),
+  /** Who wrote the post, or who is on hold. */
+  from: HandleSchema,
+  /** The post's thread, by slug; null for a hold. */
+  thread: z.string().nullable(),
+  /** The post's seq: seeing the board through it (`board.seen`) takes the post out. For a hold, the board seq its held run had read; a hold cannot be marked seen. */
+  seq: SeqSchema,
+  /** When the post was written, or the hold began. */
+  at_ms: Count,
+  /** The post's body, or what the provider said of the limit. */
+  text: z.string(),
+  /** For a hold: when the member goes on by itself (ms); null: only a post that wakes it does, or it is a post. */
+  resumes_ms: Count.nullable(),
+});
+export type AttentionItem = z.infer<typeof AttentionItemSchema>;
 
 /** `@handle` and `@all` in prose, deduplicated, in order of first use. Never a wake. */
 export function parseMentions(body: string): Handle[] {

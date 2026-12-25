@@ -56,6 +56,7 @@ Rules everything else follows:
 |             | `slots.ts` | **RunSlots**: the cap on runs at once over every board, and the queue for a slot |
 |             | `ledger.ts`                                                      | **The ledger**: each run's calls, tokens, cost and time, read from the traces                 |
 |             | `usage.ts`                                                       | **Usage**: tokens, cost and prompt-cache use over every board, by driver, model, board and day |
+|             | `attention.ts`                                                   | **What waits for the human** on a board: unanswered posts that woke them, members on hold    |
 | | `sql.ts` | **board_sql**: read-only SQL over one board, in a worker thread with a time limit |
 |             | `subscription.ts`                                                | **LogPump**: gapless live streaming of events to clients                                      |
 | `agent/`  | `loop.ts`                                                        | **runLoop**: model call, tool calls, repeat; retries, fallback, compaction                    |
@@ -123,7 +124,7 @@ transaction so they can never disagree with the logs.
 `thread_reopened` (section 7, Thread archive), `thread_renamed` (a thread's title, `null` clears it:
 section 7, The thread tool), `member_added`, `member_retired`, `posted`,
 `pin_changed` (section 7, The dossier), `archived`, `restored`, `budget_set` and `budget_reached`
-(section 7, Budget and run cap), and the job events:
+(section 7, Budget and run cap), `human_seen` (section 7, What waits for the human), and the job events:
 
 | Type          | Meaning                                                                                                    |
 | ------------- | ---------------------------------------------------------------------------------------------------------- |
@@ -1365,6 +1366,41 @@ a desktop.
   leaves the command it ran: its group is in no record the next start sweeps, and it runs until it
   ends by itself.
 
+### What waits for the human (`attention.ts`, RPC `board.attention` and `board.seen`, CLI `daemon attention`)
+
+A notice is sent once and can be missed. `board.attention` is the standing answer to "what waits
+for me?" over every board that is not archived, oldest first. It is a reading of each board's log
+and of its members' last settles, made when asked, and holds nothing of its own. (It is not the
+inbox of section 5, which is what a working member is told mid-run.) Two things are in it:
+
+- **A post that woke the human and has no answer.** A post by anyone else with `human` in its
+  `wake`, not superseded, with no post by the human or a client (their own session) after it in its
+  thread. It is the rule a topic thread is kept open by (`threadSettled`). A `[health]` or
+  `[budget]` post is such a post, by `system`.
+- **A member on hold at a usage limit**, which no post says: a member in no run whose last
+  `run_settled` has `held_through`, until `held_until` has passed. `BoardStore.lastSettle` reads
+  that one row from the end of the trace, not the trace.
+
+An answer is not always owed: a final report wakes the human and wants none. So the human can say
+they have seen the posts that wait: `board.seen` writes **`human_seen`** (`through`, a board seq),
+and the fold keeps the highest (`seenThrough`). A post at or before it is listed no more. The event
+tells no member anything, wakes nobody and makes no notice. It is not a change of the board either:
+the fold does not move `updated_ms` for it, so marking an old board seen does not make it the
+project's latest, which is the one a new session of the human's joins (section 7, sessions).
+
+A hold cannot be marked seen. It is a state, not an event of the board, so no board seq says when
+it began: `held_through` is where the held run started to read, and the run may have posted, and the
+human may have marked those posts seen, before the limit stopped it. A hold is listed for as long as
+it lasts: until the member runs again, is retired, or `held_until` passes.
+
+- `markSeen()` with no seq marks through the last post that waits now, and writes nothing when
+  none waits or the human had seen that far: marking twice writes once. A seq the board does not
+  have is refused, and so is an archived board.
+- `daemon attention [--json]` prints each item with the start of its text and the `daemon post`
+  line that answers it. `daemon attention clear [<board>]` reads the list and marks each board
+  through the last post it read, so a post that comes in meanwhile stays; it prints each post it
+  cleared (`seen: …`) and each member that stays listed (`still on hold: …`).
+
 ## 8. Models (`config.ts`, `provider.ts`, `loop.ts`)
 
 - **Ids:** model ids are `<provider>/<model>`, for example
@@ -1431,6 +1467,7 @@ a desktop.
 | Daemon  | `initialize`, `daemon.status`, `daemon.shutdown`                                                                        |
 | Threads | `thread.create`, `thread.get`, `thread.events`, `thread.subscribe`, `thread.unsubscribe`                            |
 | Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.usage`, `board.budget`, `board.branches` |
+| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.budget`, `board.attention`, `board.seen`, `board.branches` |
 | Members | `member.add`, `member.retire`, `member.tool` (member token only)                                                          |
 | Jobs    | `job.list`, `job.read`, `job.stop` (the human's job control, section 7)                                                   |
 | Traces  | `trace.events`, `trace.subscribe`                                                                                         |
@@ -1508,6 +1545,7 @@ daemon board list | show <board> | watch <board> | wait <board> | cost <board> |
 daemon board budget <board> [<usd>|none]
 daemon board usage [--days <n>] [--json]     # tokens and cost over every board: by driver, model, board, day and what started the run
 daemon notify test     # runs `[notify] command` once with a made-up notice, in front of the human
+daemon attention [--json]  ·  daemon attention clear [<board>]     # what waits for the human, over every board
 daemon setup [claude|service [--remove]]
 daemon board pin <board> <seq>  ·  daemon board unpin <board> <seq>
 daemon board thread new <board> <slug> [--title <t>] [--participants <h,h|all>]     # default: all
@@ -2038,3 +2076,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-25 | The daemon's own driver asks for prompt caching where it is needed: a request for an Anthropic model through OpenRouter carries `cache_control`, a provider's `prompt_cache` turns it on or off elsewhere, and tokens written to the cache are counted (`usage.cache_write`). A test holds that a member's every model call starts with the whole call before it |
 | 2026-12-25 | `daemon board usage` (`board.usage`): tokens, cost and prompt-cache use over every board, by driver, model, board, day and what started the run (the human, a member, the daemon, a resume), and the model calls by the time since the member's call before, which shows what a cache lifetime covered. Counted by the ledger's rules; only the traces' run starts and model replies are read |
 | 2026-12-25 | `[notify] command`: the daemon runs a shell command of the human's with each notice (a post that wakes them, a hold, a finished board), so it reaches a phone or a chat. The notice is given in the environment (`DAEMON_NOTICE_*`) and as JSON on the input, never in the command line; one command at a time, stopped after 30 s and at the daemon's stop. What it prints is not logged; `daemon notify test` runs it once in front of the human |
+| 2026-12-25 | `daemon attention` (`board.attention`) lists what waits for the human over every board, oldest first: the posts that woke them and have no answer of theirs after them in their thread, and the members on hold at a usage limit. `daemon attention clear` (`board.seen`) writes `human_seen`, which takes the posts out without an answer; a hold stays listed until it ends |

@@ -92,6 +92,8 @@ export class BoardFold {
   budget: number | null | undefined = undefined;
   /** The budget the last `budget_reached` was written for; null once a budget is set after it. */
   budgetReached: number | null = null;
+  /** The seq up to which the human has seen what waited for them (`human_seen`); 0: nothing yet. */
+  seenThrough: BoardSeq = 0;
   readonly threads = new Map<number, FoldThread>();
   readonly members = new Map<Handle, FoldMember>();
   readonly posts: PostView[] = [];
@@ -121,8 +123,10 @@ export class BoardFold {
 
   apply(env: BoardEnvelope): void {
     this.head = env.seq;
-    this.updatedMs = env.at_ms;
     const event = env.event;
+    // The human's note that they have seen a post is not work on the board: it must not make an old
+    // board the project's latest, which is the one a new session of theirs joins.
+    if (event.type !== "human_seen") this.updatedMs = env.at_ms;
     switch (event.type) {
       case "created":
         this.cwd = event.cwd;
@@ -204,6 +208,9 @@ export class BoardFold {
         break;
       case "budget_reached":
         this.budgetReached = event.limit_usd_micros;
+        break;
+      case "human_seen":
+        this.seenThrough = Math.max(this.seenThrough, event.through);
         break;
       case "member_retired": {
         const member = this.members.get(event.handle);

@@ -16,6 +16,7 @@ import { installService, removeService, serviceStatusLine } from "./service.js";
 import { connectDaemon } from "./connect.js";
 import { jobList, jobRead, jobStop } from "./jobs.js";
 import { notifyTest } from "./notify.js";
+import { attentionClear, attentionList } from "./attention.js";
 
 const USAGE = `usage:
   daemon daemon run
@@ -44,6 +45,8 @@ boards (a lead and workers that talk through posts):
   daemon board thread new <board> <slug> [--title <t>] [--participants <h,h|all>]     (default: all)
   daemon board thread rename <board> <thread> [--title <t>]     (no --title: clears it)
   daemon board thread archive <board> <thread> [--unarchive]
+  daemon attention [--json]     (what waits for you on every board: posts that woke you and have no answer of yours, members on hold)
+  daemon attention clear [<board>]     (you have seen them: they are listed no more)
   daemon post <board> [--thread <slug>] [--wake <h,h|none>] [--pin] [--supersedes <seq>] [--] "<text>"
   daemon member add <board> <handle> [--model <id>] [--driver daemon|claude] [--lead] [--owner <handle>] [--worktree [--repo <dir>]] [--desktop]
   daemon member-tool <tool> ['<json>'|-]     (inside a member's run: one board tool, as that member)
@@ -95,6 +98,8 @@ type Parsed =
   | { kind: "trace"; board: BoardId; handle: string; after: number; json: boolean; follow: boolean }
   | { kind: "setup"; target: typeof SETUP_TARGET | "service" | null; remove: boolean }
   | { kind: "notify-test" }
+  | { kind: "attention"; json: boolean }
+  | { kind: "attention-clear"; board?: BoardId }
   | { kind: "job-list"; board: BoardId; all: boolean; json: boolean }
   | { kind: "job-read"; board: BoardId; job: number; lines?: number }
   | { kind: "job-stop"; board: BoardId; job: number; reason?: string };
@@ -626,6 +631,17 @@ function parseJob(rest: readonly string[]): Parsed {
   }
 }
 
+function parseAttention(rest: readonly string[]): Parsed {
+  if (rest[0] === "clear") {
+    const { positionals } = scanArgs(rest.slice(1), new Map<string, FlagKind>());
+    expectNoArgs(positionals.slice(1));
+    return positionals[0] === undefined ? { kind: "attention-clear" } : { kind: "attention-clear", board: boardArg(positionals[0], "attention clear") };
+  }
+  const { flags, positionals } = scanArgs(rest, new Map<string, FlagKind>([["--json", "bool"]]));
+  if (positionals[0] !== undefined) throw new UsageError(`unknown attention command ${positionals[0]}`);
+  return { kind: "attention", json: flags.has("--json") };
+}
+
 function parseSetup(rest: readonly string[]): Parsed {
   const { flags, positionals } = scanArgs(rest, new Map([["--remove", "bool"]]));
   const [target, ...more] = positionals;
@@ -669,6 +685,8 @@ function parse(argv: readonly string[]): Parsed {
       return parseNotify(rest);
     case "job":
       return parseJob(rest);
+    case "attention":
+      return parseAttention(rest);
     case "member-tool": {
       const [name, args, ...more] = rest;
       if (name === undefined || name.startsWith("-")) throw new UsageError("member-tool needs a tool name, e.g. member-tool board_read '{}'");
@@ -792,6 +810,10 @@ export async function main(argv: string[], output: Output): Promise<number> {
       return memberRetire(paths, { board: parsed.board, handle: parsed.handle }, output);
     case "member-tool":
       return memberTool({ name: parsed.name, args: parsed.args }, output);
+    case "attention":
+      return attentionList(paths, { json: parsed.json }, output);
+    case "attention-clear":
+      return attentionClear(paths, parsed.board !== undefined ? { board: parsed.board } : {}, output);
     case "job-list":
       return jobList(paths, { board: parsed.board, all: parsed.all, json: parsed.json }, output);
     case "job-read":
