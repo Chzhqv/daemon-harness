@@ -49,7 +49,6 @@ let diaryLive: { close(): void } | null = null;
 const openNow = new Set<string>();
 /** Each member's "Now" note and the last trace seq read for it, keyed "board:handle". */
 const notes = new Map<string, { seq: number; note: NowNote | null }>();
-let refreshTimer: number | undefined;
 
 function toast(message: string, kind: "error" | "info" = "error"): void {
   const t = h("div", { class: `toast ${kind}`, role: "status" }, message);
@@ -499,8 +498,6 @@ async function openBoard(id: number): Promise<void> {
   renderBoard();
   // Live from where board.get stopped: nothing missed in between, nothing twice.
   boardLive = daemon.live("board.subscribe", { board: id }, data.board.head_seq, onBoardNote);
-  clearInterval(refreshTimer);
-  refreshTimer = window.setInterval(() => void refresh(), 2000);
   void refresh();
 }
 
@@ -532,15 +529,21 @@ async function readNotes(board: number, members: readonly MemberInfo[]): Promise
 
 /** Members' working/waiting state is not a board event, so it is read every few seconds; so are the board list and what waits for the human. */
 async function refresh(): Promise<void> {
-  if (state.boardId === null) return;
   try {
     const id = state.boardId;
-    const [data, list, waiting] = await Promise.all([daemon.call<BoardGet>("board.get", { board: id, posts: 0 }), daemon.call<{ boards: BoardInfo[] }>("board.list"), readAttention()]);
+    // The boards and what waits are read whatever board is open, and whether or not it can be
+    // read: a board made elsewhere, or a question on another board, shows with none open too.
+    const [data, list, waiting] = await Promise.all([
+      id === null ? null : daemon.call<BoardGet>("board.get", { board: id, posts: 0 }).catch(() => null),
+      daemon.call<{ boards: BoardInfo[] }>("board.list"),
+      readAttention(),
+    ]);
+    state.boards = list.boards.sort((a, b) => b.updated_ms - a.updated_ms);
+    showAttention(waiting);
+    if (id === null || data === null) return;
     await readNotes(id, data.members).catch(() => undefined);
     if (id !== state.boardId || state.data === null) return;
     state.data = { ...state.data, board: data.board, members: data.members, threads: data.threads };
-    state.boards = list.boards.sort((a, b) => b.updated_ms - a.updated_ms);
-    showAttention(waiting);
     renderThreads();
     renderBoardActions();
     if (state.diary === null) renderMembers();
@@ -988,6 +991,9 @@ async function start(): Promise<void> {
     document.body.replaceChildren(h("div", { class: "fatal" }, h("h1", {}, "Cannot reach the daemon"), h("pre", {}, message)));
     return;
   }
+  // From the start, and not from the first board that opens: with no board, or with one that
+  // cannot be read, the list of boards and what waits for the human are still kept up to date.
+  window.setInterval(() => void refresh(), 2000);
   if (state.boards[0] !== undefined && !conn.e2e) await openBoard(state.boards[0].id);
   else renderFeed();
   if (conn.e2e) {

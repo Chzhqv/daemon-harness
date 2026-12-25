@@ -52,7 +52,9 @@ talk to the lead, watch agents work, and read any member's diary, without a term
 - **The app holds no truth.** It renders what the daemon sends. Closing the app never stops a run.
 - **Live views resume from the last seq they showed**, so a reconnect has no gaps or duplicates (the
   self-test drops the socket and checks this). Members' working/waiting state is not an event, so the
-  open board is re-read every 2 s.
+  open board is re-read every 2 s. The same tick reads the board list and what waits for the human,
+  from the app's start on and whether or not a board is open or can be read: a board made
+  elsewhere, or a question on another board, shows with no board open too.
 - **The "Waiting for you" list is read, never kept.** Each refresh shows what `board.attention`
   returned, and the counts on the board rows and in the window's title come from the same read. The
   app takes nothing out itself: "Seen" calls `board.seen` and reads the list again. When a read
@@ -115,3 +117,4 @@ talk to the lead, watch agents work, and read any member's diary, without a term
 | 2026-12-22 | Diary: a run stopped at a usage limit names the time the member goes on by itself, when it is known |
 | 2026-12-22 | Board list: a board that has spent its budget has a "budget spent" badge |
 | 2026-12-25 | "Waiting for you" above the board list: what `board.attention` lists, with "Seen" on a post and "Seen all" (`board.seen`); a click opens the post or, for a hold, the member's diary; a count on each board's row and in the window's title. The self-test has no step for it |
+| 2026-12-25 | The board list and "Waiting for you" are read every 2 s from the app's start, also with no board open and when the open board cannot be read; before, the tick started with the first board that opened and stopped at a failed read of it |
