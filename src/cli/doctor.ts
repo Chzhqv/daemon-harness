@@ -37,10 +37,14 @@ export interface CheckResult {
 
 type Outcome = Omit<CheckResult, "check">;
 
-/** What an external program did. `code` is null when it did not exit by itself: the time limit, or a signal. */
+/**
+ * What an external program did. `code` is null when it did not exit by itself: the time limit, or a
+ * signal; or it was never started, and `failed` is then the reason's code (`EACCES`).
+ */
 export interface Ran {
   code: number | null;
   out: string;
+  failed?: string;
 }
 
 export interface DoctorFacts {
@@ -69,6 +73,10 @@ const fail = (detail: string, fix: string): Outcome => ({ status: "fail", detail
 
 /** How long an external program may take. */
 const RUN_LIMIT_MS = 5_000;
+/** How long the database check waits for another program's lock on the database. */
+export const DB_BUSY_MS = 2_000;
+/** SQLite's primary result code for a database that stayed locked. */
+const SQLITE_BUSY = 5;
 /** Less free space than this in the state folder's file system is a warn. */
 const LOW_DISK_BYTES = 1024 ** 3;
 
@@ -173,7 +181,7 @@ export function checkState(f: DoctorFacts): Outcome {
  * The database, opened read-only and closed again: `quick_check`, the schema version against the one
  * this build writes, the number of boards and the file's size. None yet is fine: nothing has run.
  */
-export function checkDatabase(f: DoctorFacts): Outcome {
+export function checkDatabase(f: DoctorFacts, busyMs = DB_BUSY_MS): Outcome {
   const file = f.paths.db;
   let bytes: number;
   try {
@@ -193,26 +201,39 @@ export function checkDatabase(f: DoctorFacts): Outcome {
   // A read-only connection to a database in WAL mode makes the -wal and -shm files when they are not
   // there, and leaves them. With no -wal file nobody has the database open and all of it is in the
   // one file, so that file is read as it stands (`immutable`), which makes and locks nothing.
-  const url = pathToFileURL(file);
-  if (!existsSync(`${file}-wal`)) url.searchParams.set("immutable", "1");
-  const db = new DatabaseSync(url, { readOnly: true });
-  try {
-    const checked = db.prepare("PRAGMA quick_check").all() as { quick_check: string }[];
-    const first = checked[0]?.quick_check ?? "no answer";
-    if (first !== "ok") {
-      return fail(`quick_check: ${first.replace(/\s+/g, " ")}${checked.length > 1 ? ` (and ${checked.length - 1} more)` : ""}`, fix);
+  const read = (immutable: boolean): Outcome => {
+    const url = pathToFileURL(file);
+    if (immutable) url.searchParams.set("immutable", "1");
+    const db = new DatabaseSync(url, { readOnly: true, timeout: busyMs });
+    try {
+      const checked = db.prepare("PRAGMA quick_check").all() as { quick_check: string }[];
+      const first = checked[0]?.quick_check ?? "no answer";
+      if (first !== "ok") {
+        return fail(`quick_check: ${first.replace(/\s+/g, " ")}${checked.length > 1 ? ` (and ${checked.length - 1} more)` : ""}`, fix);
+      }
+      // A file with no table is one the daemon has not written yet: it makes the tables at its start.
+      if ((db.prepare("SELECT COUNT(*) AS n FROM sqlite_master").get() as { n: number }).n === 0) return ok(`empty (${size(bytes)}): the daemon makes its tables at its start`);
+      const schema = (db.prepare("SELECT value FROM meta WHERE key = 'schema'").get() as { value: string } | undefined)?.value;
+      if (schema !== String(SCHEMA_VERSION)) return fail(`schema ${schema ?? "unknown"}, and this build writes ${SCHEMA_VERSION}`, fix);
+      const boards = (db.prepare("SELECT COUNT(*) AS n FROM boards").get() as { n: number }).n;
+      return ok(`${boards} board(s), ${size(bytes)}, schema ${schema}`);
+    } catch (err) {
+      // Another program holds it for the moment (a daemon that starts or stops): nothing was
+      // checked, and nothing says the log is broken.
+      const errcode = (err as { errcode?: unknown }).errcode;
+      if (typeof errcode === "number" && (errcode & 0xff) === SQLITE_BUSY) {
+        return warn(`${tilde(f.paths, file)} is locked by another program just now, so it was not checked`, "run daemon doctor again");
+      }
+      return fail(`${tilde(f.paths, file)}: ${describeError(err)}`, fix);
+    } finally {
+      db.close();
     }
-    // A file with no table is one the daemon has not written yet: it makes the tables at its start.
-    if ((db.prepare("SELECT COUNT(*) AS n FROM sqlite_master").get() as { n: number }).n === 0) return ok(`empty (${size(bytes)}): the daemon makes its tables at its start`);
-    const schema = (db.prepare("SELECT value FROM meta WHERE key = 'schema'").get() as { value: string } | undefined)?.value;
-    if (schema !== String(SCHEMA_VERSION)) return fail(`schema ${schema ?? "unknown"}, and this build writes ${SCHEMA_VERSION}`, fix);
-    const boards = (db.prepare("SELECT COUNT(*) AS n FROM boards").get() as { n: number }).n;
-    return ok(`${boards} board(s), ${size(bytes)}, schema ${schema}`);
-  } catch (err) {
-    return fail(`${tilde(f.paths, file)}: ${describeError(err)}`, fix);
-  } finally {
-    db.close();
-  }
+  };
+  const alone = !existsSync(`${file}-wal`);
+  const outcome = read(alone);
+  // A daemon that opened the database meanwhile writes beside the file that was read as it stood:
+  // what was read may be half of a change. It is read again, as one reader among others.
+  return alone && existsSync(`${file}-wal`) ? read(false) : outcome;
 }
 
 /** Whether a daemon answers on the socket, and whether it runs this command's build, as `daemon daemon status` compares them. */
@@ -237,6 +258,7 @@ export async function checkDaemon(f: DoctorFacts): Promise<Outcome> {
 /** What `<program> --version` printed, or that it did not end well. `name` is what the lines call the program. */
 function versionLine(ran: Ran, name: string): Outcome {
   if (ran.code === 0) return ok(firstLine(ran.out));
+  if (ran.failed !== undefined) return warn(`${name} could not be started (${ran.failed})`, "see that it is a program this user may run");
   const how = ran.code === null ? `did not run to its end (the limit is ${RUN_LIMIT_MS / 1000} s)` : `exited ${ran.code}`;
   return warn(`${name} --version ${how}`, "run it by hand to see why");
 }
@@ -293,7 +315,7 @@ export function checkNotify(f: DoctorFacts): Outcome {
 }
 
 /** A line of `daemon setup` less the name it starts with, which the check's own name replaces. */
-const setupState = (line: string): string => line.replace(/^\S+\s+/, "");
+const setupState = (line: string): string => line.replace(/^\S+\s+/, "").replace(/\s*\n\s*/g, " ").trim();
 
 /** The systemd service, as `daemon setup` says it: information, never a failure. */
 export function checkService(f: DoctorFacts): Outcome {
@@ -366,7 +388,10 @@ export function summaryLine(results: readonly CheckResult[]): string {
 /** Runs a program and waits for it, for `limitMs` at most; null when there is none of that name. What it writes to stderr is dropped. */
 export function runProgram(command: string, args: readonly string[], limitMs = RUN_LIMIT_MS): Ran | null {
   const r = spawnSync(command, args, { encoding: "utf8", timeout: limitMs, stdio: ["ignore", "pipe", "ignore"] });
-  if (r.error !== undefined && errno(r.error) === "ENOENT") return null;
+  const why = r.error === undefined ? undefined : errno(r.error);
+  if (why === "ENOENT") return null;
+  // The time limit is an error of the call too, of a program that did run. Any other is one that never started.
+  if (why !== undefined && why !== "ETIMEDOUT") return { code: null, out: "", failed: why };
   return { code: r.status, out: r.stdout ?? "" };
 }
 
@@ -386,7 +411,8 @@ export function realFacts(paths: StatePaths): DoctorFacts {
     },
     build: buildString(),
     version: VERSION,
-    uid: userInfo().uid,
+    // Not `userInfo()`: it throws for a user id that has no passwd entry (a container).
+    uid: process.getuid === undefined ? userInfo().uid : process.getuid(),
     freeBytes: (path) => {
       const fs = statfsSync(path);
       return fs.bavail * fs.bsize;
