@@ -24,6 +24,12 @@ export const KILL_AFTER_MS = 3_000;
 export const INHIBIT_PROGRAM = "systemd-inhibit";
 /** Blocks sleep and idle for as long as `cat` runs. */
 export const INHIBIT_ARGS: readonly string[] = ["--what=sleep:idle", "--who=Daemon Harness", "--why=agents are working", "--mode=block", "cat"];
+/**
+ * A member on hold until its usage limit resets counts as work when it runs again by itself within
+ * this time, so that the computer is awake to start it: a usage window is five hours. A longer hold
+ * (a weekly limit) does not keep the computer awake, and that member runs when it is next awake.
+ */
+export const HOLD_AWAKE_MS = 6 * 60 * 60_000;
 /** How much of what the program wrote to its standard error a log line quotes. */
 const ERROR_CHARS = 300;
 
@@ -37,7 +43,7 @@ export type KeepAwakeState = "off" | "idle" | "holding" | "unavailable";
 export interface KeepAwakeOptions {
   /** `[power] keep_awake`, read at each check, so a change needs no restart. */
   enabled: () => boolean;
-  /** Whether work is under way: a member of any board is in a run, or a job of any board is running. */
+  /** Whether work is under way or soon ahead: what `workAhead` says of the boards. */
   busy: () => boolean;
   log: (message: string) => void;
   /** For tests: the program, instead of `systemd-inhibit` on the PATH. */
@@ -73,6 +79,14 @@ interface Inhibitor {
   killTimer?: NodeJS.Timeout;
   /** Resolves when the process has ended. */
   readonly gone: Promise<void>;
+}
+
+/**
+ * What the computer is kept awake for: a member of any board is in a run, a job of any board is
+ * running, or a member on hold runs again by itself within `HOLD_AWAKE_MS`.
+ */
+export function workAhead(boards: { readonly busy: boolean; resumesWithin(ms: number): boolean }): () => boolean {
+  return () => boards.busy || boards.resumesWithin(HOLD_AWAKE_MS);
 }
 
 /** `[power] keep_awake` from the config, read at each call. While the config cannot be read, the last value stays. */
@@ -159,6 +173,10 @@ export function keepAwake(o: KeepAwakeOptions): KeepAwake {
       if (child.pid === undefined) end(err.code === "ENOENT" ? "is not installed" : `could not be started: ${err.message}`);
     });
     child.once("close", (code, signal) => end(signal !== null ? `was ended by ${signal}` : `exited with code ${code}`));
+    // `close`, not `exit`: it comes once the pipes are closed too, with all the program wrote. A
+    // program that is killed while it holds the lock leaves `cat` behind, which holds those pipes,
+    // but not for long: Node closes the child's standard input when the child exits, so `cat` reads
+    // the end of its input and ends, and `close` follows (`power.test.ts` kills the program alone).
     if (child.pid !== undefined) child.stdin?.write("\n");
   };
 

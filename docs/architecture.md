@@ -1294,6 +1294,14 @@ engine's running jobs under a board's scope; a thread's run and its jobs do not 
 on the machine, like a notice: nothing of it is in the log, and the boards do not know of it. From the
 time it serves, the daemon checks every 2 s, on a timer that does not keep the process alive.
 
+Work that is soon ahead counts too (`workAhead` in `power.ts`): a member on hold until its usage
+limit resets, when it runs again by itself within 6 hours (`HOLD_AWAKE_MS`; `BoardHub.resumesWithin`
+over each board's `resumesAt`, the first `held_until` of its active members that are not in a run).
+The board's timer cannot fire while the computer sleeps, so without this the member would run again
+only once somebody woke the machine. A usage window is five hours; a longer hold (a weekly limit)
+does not keep the computer awake, nor does a hold with no time, an archived board, or a board that
+has spent its budget.
+
 - **The inhibitor** is one child process in its own process group,
   `systemd-inhibit --what=sleep:idle --who="Daemon Harness" --why="agents are working" --mode=block cat`,
   whose standard input is a pipe the daemon holds open. `cat` ends when the pipe closes, so the
@@ -1314,7 +1322,12 @@ time it serves, the daemon checks every 2 s, on a timer that does not keep the p
 - **Failure.** A `systemd-inhibit` that is missing, or that ends by itself (no logind, a container),
   is logged in one line (`power: … so the computer is not kept awake`, with what the program wrote to
   its standard error) and is not started again until the setting has been off and on, or the daemon
-  restarts.
+  restarts. The same holds for one that ends while it held the lock (somebody killed it): `cat`,
+  left behind, ends as well, because Node closes a child's standard input when the child exits, and
+  the state goes to `unavailable` once the pipes have closed.
+- **The lid.** By default logind ignores `sleep` inhibitors for the lid switch
+  (`LidSwitchIgnoreInhibited=yes`), and the daemon takes no `handle-lid-switch` lock, so closing the
+  lid still suspends.
 - `daemon.status` reports `keep_awake`: `off`, `idle` (on, and no work is under way), `holding`, or
   `unavailable` (on, and it failed).
 
@@ -1974,4 +1987,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-22 | `daemon board branches` lists the worktrees and branches of a board's members with what is unmerged, the size and the merge command. `[projects."<folder>"] worktree_setup` runs a command in each new worktree, to share packages between them |
 | 2026-12-22 | `daemon setup service` installs a systemd user service that starts the daemon at login and again after a failure; `daemon daemon restart` of such a daemon goes through systemd |
 | 2026-12-22 | `scripts/first-install.sh` goes from a fresh clone to a `daemon` command: the pinned Node (checked against its published SHA-256), the build and the launcher. GitHub Actions runs the typecheck and the unit tests on `main` and on pull requests |
-| 2026-12-25 | `[power] keep_awake = true` keeps the computer from sleeping while members work: the daemon holds a `systemd-inhibit` child while a member of any board is in a run or a board's job runs, and releases it 60 s after the last work. The child's standard input is a pipe the daemon holds, so the inhibitor ends with the daemon, `kill -9` included. `daemon daemon status` shows `keep_awake` |
+| 2026-12-25 | `[power] keep_awake = true` keeps the computer from sleeping while members work: the daemon holds a `systemd-inhibit` child while a member of any board is in a run or a board's job runs, or a member on hold runs again by itself within 6 hours, and releases it 60 s after the last work. The child's standard input is a pipe the daemon holds, so the inhibitor ends with the daemon, `kill -9` included. `daemon daemon status` shows `keep_awake` |

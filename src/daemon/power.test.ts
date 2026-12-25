@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { INHIBIT_ARGV, RUN_CHILD, RUN_EXEC, fakeInhibit, groupOf, inhibitStarts } from "../../test/helpers/fake-inhibit.js";
 import { statePaths } from "../paths.js";
-import { CHECK_MS, INHIBIT_ARGS, INHIBIT_PROGRAM, KILL_AFTER_MS, LINGER_MS, keepAwake, keepAwakeSetting, type KeepAwake, type KeepAwakeOptions } from "./power.js";
+import { CHECK_MS, HOLD_AWAKE_MS, INHIBIT_ARGS, INHIBIT_PROGRAM, KILL_AFTER_MS, LINGER_MS, keepAwake, keepAwakeSetting, workAhead, type KeepAwake, type KeepAwakeOptions } from "./power.js";
 
 const TAKEN = "power: keeping the computer awake while members work";
 const RELEASED = "power: released";
@@ -230,6 +230,52 @@ it("kills the process group of a program that does not end when its pipe is clos
   await r.power.stop();
   expect(groupOf(pid)).toEqual([]);
   expect(logs).toEqual([TAKEN, RELEASED]);
+});
+
+it("says unavailable once the program is killed while it held the lock, and cat, left behind, ends too", async () => {
+  const program = fakeInhibit(join(root, "bin"), calls, RUN_CHILD);
+  const r = rig(program, { killAfterMs: 200 });
+  r.busy = true;
+  r.power.check();
+  await held(r);
+  const pid = inhibitStarts(calls)[0]!.pid;
+  expect(groupOf(pid)).toEqual(["cat", "systemd-inhibit"]);
+  // The program only, not its group: `cat` holds the pipes the daemon reads. Node closes the
+  // child's standard input when the child exits, so `cat` ends and the pipes close.
+  process.kill(pid, "SIGKILL");
+  await until(() => r.power.state() === "unavailable", "the lost lock to show");
+  await until(() => groupOf(pid).length === 0, "cat to end");
+  await until(() => logs.length === 2, "the loss to be logged");
+  expect(logs).toEqual([TAKEN, `power: ${program} was ended by SIGKILL, so the computer is not kept awake`]);
+  // It is not taken again by itself.
+  for (let i = 0; i < 5; i++) {
+    r.power.check();
+    await turn();
+  }
+  expect(inhibitStarts(calls)).toHaveLength(1);
+  expect(r.power.state()).toBe("unavailable");
+});
+
+it("counts as work what is under way, and a member on hold that runs again by itself within six hours", () => {
+  expect(HOLD_AWAKE_MS).toBe(6 * 60 * 60_000);
+  const asked: number[] = [];
+  const boards = {
+    busy: false,
+    soon: false,
+    resumesWithin(ms: number): boolean {
+      asked.push(ms);
+      return this.soon;
+    },
+  };
+  const ahead = workAhead(boards);
+  expect(ahead()).toBe(false);
+  boards.soon = true;
+  expect(ahead()).toBe(true);
+  boards.soon = false;
+  boards.busy = true;
+  expect(ahead()).toBe(true);
+  // The holds are asked about with the six hours, and not at all while work is under way.
+  expect(asked).toEqual([HOLD_AWAKE_MS, HOLD_AWAKE_MS]);
 });
 
 it("checks at the start and then on a timer that does not keep the process alive", async () => {

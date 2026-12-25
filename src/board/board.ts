@@ -600,6 +600,22 @@ export class BoardRuntime {
     return this.#working.size;
   }
 
+  /**
+   * When a member that is on hold runs again by itself (ms): the first such time over the active
+   * members that are not in a run. Null when none is on a hold with a time, and for a board that
+   * starts no run: an archived one, and one that has spent its budget.
+   */
+  get resumesAt(): number | null {
+    if (this.fold.archived) return null;
+    let first: number | null = null;
+    for (const m of this.fold.activeMembers()) {
+      if (this.#working.has(m.handle)) continue;
+      const at = this.#holds.resumesAt(m.handle);
+      if (at !== null && (first === null || at < first)) first = at;
+    }
+    return first !== null && this.#budget()?.held === true ? null : first;
+  }
+
   /** Scripts of this board's runs that are in an awaited `sleep`. */
   get asleep(): number {
     return this.#listeners.size;

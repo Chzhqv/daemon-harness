@@ -12,7 +12,7 @@ import { NO_WAKE_DELAY } from "../../test/helpers/wake-delay.js";
 import { BoardHub } from "../board/hub.js";
 import { BoardStore } from "../board/store.js";
 import { DaemonHandler, type DaemonControl } from "../daemon/handler.js";
-import { keepAwake, type KeepAwake, type KeepAwakeState } from "../daemon/power.js";
+import { keepAwake, workAhead, type KeepAwake, type KeepAwakeState } from "../daemon/power.js";
 import { ThreadRegistry } from "../daemon/registry.js";
 import { threadScope } from "../daemon/thread.js";
 import { looseBook } from "../jobs/jobs.js";
@@ -78,7 +78,7 @@ afterEach(async () => {
 
 /** The inhibitor as the daemon makes it: the work is what the hub says. */
 function inhibitor(program: string): KeepAwake {
-  return keepAwake({ enabled: () => on, busy: () => hub.busy, log: (m) => logs.push(m), program });
+  return keepAwake({ enabled: () => on, busy: workAhead(hub), log: (m) => logs.push(m), program });
 }
 
 async function cli(...argv: string[]): Promise<{ code: number; out: string; err: string }> {

@@ -478,6 +478,19 @@ export class BoardHub {
     return this.jobs.running().some((job) => mine.has(job.scope));
   }
 
+  /**
+   * Whether a member of any board, on hold until its usage limit resets, runs again by itself
+   * within `ms` from now.
+   */
+  resumesWithin(ms: number): boolean {
+    const by = Date.now() + ms;
+    for (const b of this.#boards.values()) {
+      const at = b.resumesAt;
+      if (at !== null && at <= by) return true;
+    }
+    return false;
+  }
+
   /** Whether the daemon drains for a restart or an upgrade. */
   get draining(): boolean {
     return this.#draining;

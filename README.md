@@ -386,19 +386,24 @@ keep_awake = true        # default false
 - While a member of any board is in a run, or a job of a board runs, the daemon holds a systemd sleep
   inhibitor (`systemd-inhibit --what=sleep:idle --mode=block`). A thread's run (`daemon new`) does
   not count.
+- A member that is on hold until its usage limit resets counts as work when it runs again by itself
+  within 6 hours, so the computer is awake to start it. A longer hold (a weekly limit) does not keep
+  the computer awake: that member runs when the computer is next awake. A hold with no time, which
+  only a post ends, never counts.
 - It looks every 2 s. It takes the inhibitor when it sees work, and gives it back once it has seen no
   work for 60 s, so the gap between two runs does not drop it.
 - **What it stops:** the automatic suspend on idle, and a suspend that is asked for, while agents work.
-- **What it does not stop:** a suspend on closing the lid, where the desktop overrides inhibitors.
-  Without systemd-logind (a container, a system without systemd) it does nothing: the daemon logs one
+- **What it does not stop:** a suspend on closing the lid. By default logind ignores sleep inhibitors
+  for the lid switch (`LidSwitchIgnoreInhibited=yes` in `logind.conf`), and the daemon takes no
+  `handle-lid-switch` lock. Without systemd-logind (a container, a system without systemd) it does nothing: the daemon logs one
   line and does not try again.
 - The inhibitor ends with the daemon, however the daemon ended. A daemon that crashed keeps nothing
   awake.
 - The setting is read at each look, so a change needs no restart. While the config cannot be read,
   the last value stays.
 - `daemon daemon status` shows it (`keep_awake`): `off`; `idle` (on, and no work is under way);
-  `holding`; or `unavailable` (on, but `systemd-inhibit` is missing or failed: `daemon.log` has the
-  line, and turning the setting off and on tries once more).
+  `holding`; or `unavailable` (on, but `systemd-inhibit` is missing, failed, or ended while it held
+  the lock: `daemon.log` has the line, and turning the setting off and on tries once more).
 
 ### Workers that use the desktop
 

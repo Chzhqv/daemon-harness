@@ -30,7 +30,7 @@ import { GONE_WAIT_MS } from "../agent/tools/processes.js";
 import { Jobs, STOP_GRACE_MS } from "../jobs/jobs.js";
 import { BoardStore } from "../board/store.js";
 import { pinQuickjs, pruneBuilds } from "./pin.js";
-import { keepAwake, keepAwakeSetting, type KeepAwake, type KeepAwakeState } from "./power.js";
+import { keepAwake, keepAwakeSetting, workAhead, type KeepAwake, type KeepAwakeState } from "./power.js";
 
 export interface RunDaemonOptions {
   /** Default: os.homedir(). */
@@ -450,9 +450,8 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
       hub = new BoardHub({ store: boardStore, paths, logMessage: log, jobs: engine, notify: notifyHuman, ...(quickjs !== undefined ? { quickjs } : {}) });
       const loaded = hub.loadAll(swept);
       log(`loaded ${loaded.boards} board(s), closed ${loaded.interrupted} interrupted run(s), recorded the end of ${loaded.jobs} job(s)`);
-      // `[power] keep_awake`: a sleep inhibitor while work is under way on any board.
-      const boards = hub;
-      power = keepAwake({ enabled: keepAwakeSetting(paths), busy: () => boards.busy, log });
+      // `[power] keep_awake`: a sleep inhibitor while work is under way on any board, or soon ahead.
+      power = keepAwake({ enabled: keepAwakeSetting(paths), busy: workAhead(hub), log });
     }
 
     // 6. serve
