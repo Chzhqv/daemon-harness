@@ -21,7 +21,6 @@ import { notifyTest } from "./notify.js";
 import { attentionClear, attentionList } from "./attention.js";
 import { BACKUP_KEEP, backup, backupList, backupVerify } from "./backup.js";
 import { doctor, realFacts } from "./doctor.js";
-import { bashCompletion, completeBoards } from "./completion.js";
 import { COMPLETE_LIMIT_MS, bashCompletion, completeBoards } from "./completion.js";
 
 const USAGE = `usage:
