@@ -92,6 +92,8 @@ methods as the CLI, over the network door.
 | `app/src/folders.ts` | The folder picker: walk folders, filter, choose |
 | `app/src/dom.ts` | The tiny `h()` element helper the screens share |
 | `app/src/view.ts` | Pure helpers: trace events as plain lines, cost, model labels, default wake, breadcrumbs, list multi-select; for what waits for the human: an item's line, "ago", the count per board, the `through` per board of "Seen all", who an answer to a waiting post wakes, the window title; a board's ledger and jobs as the Cost and Jobs tabs word them: durations, shares, the order, the cut at 50, a job's state, a log's end; the search's marks in a snippet and its arrow keys (unit-tested) |
+| `app/src/view.ts` | Pure helpers: trace events as plain lines, cost, model labels, default wake, breadcrumbs, list multi-select (unit-tested) |
+| `app/src/pins.ts` | Pure helpers for a post's marks and the dossier: what a `posted` or `pin_changed` event changes in the loaded posts (the fold's rules; its test holds them to `BoardFold` over one history), which posts are the dossier, where a thread's feed starts, where a post can be shown (unit-tested) |
 | `app/scripts/start.sh` | `npm start`: starts the daemon if needed, then the window |
 | `app/src/e2e.ts`, `app/scripts/e2e.sh` | The self-test that drives the real window against the real daemon (`DAEMON_APP_E2E=1`) |
 
@@ -521,6 +523,10 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     `REFUSED`.
   - `board_read`, `daemon board show` and `daemon board watch` mark a post ` · pinned`,
     ` · supersedes #N` and ` · superseded by #M`.
+  - `board.get` with `dossier: true` gives the dossier beside the board's newest posts: the posts
+    pinned now, oldest first and whole, also those older than the posts asked for
+    (`BoardRuntime.dossier`). The desktop app shows it as **Pinned (n)** and pins and unpins with
+    `board.pin` (`docs/desktop-ui.md`).
   - **The section** (`dossier`, before the threads and the roster; section 5, step 3): "The
     dossier of bN: the posts the lead or the human pinned, for every member to keep, oldest
     first.", then the pinned posts, oldest first, each whole, in at most 4 KiB (`DOSSIER_BYTES`).
@@ -2611,3 +2617,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-25 | The desktop app's right column has tabs: `Members`, `Cost` (the ledger of `board.cost`: the total with the budget, a card a member, the newest 50 runs; read when the tab opens, on Refresh and every 10 s while a run is going) and `Jobs` (`job.list`, the end of a job's log with `job.read`, Stop in two clicks with `job.stop`; read every 2 s and at a `job_*` event while the tab is open, else only the count of running jobs). The tabs are in the new `app/src/panels.ts`, their wording in `app/src/view.ts`. No daemon change |
 | 2026-12-25 | The desktop app has a search field in its top bar (`/` or Ctrl+K): it asks `board.search` 250 ms after the last key, marks the matches in each snippet, and opens a result's board and thread with the post in view. The app holds no index; the daemon is unchanged |
 | 2026-12-25 | The human can have a post made later: `daemon post --in <duration>`, `--at <time>` and `--every <duration>` set one, `daemon later` lists the open ones and `daemon later cancel` ends one. It is in the log (`later_set`, `later_fired`, `later_cancelled`) and is made by the board's timer through the same path as a post by hand. After a time with no daemon, or on a board restored from the archive, it is made once, for the latest slot that passed |
+| 2026-12-25 | The desktop app shows the dossier: **Pinned (n)** above the threads, a `pinned` badge and links to the post a post answers, replaces or was replaced by, and **Pin** and **Unpin** on a post (`board.pin`). `board.get` takes `dossier: true` and then gives the posts pinned now, oldest first, also those older than the posts asked for; nothing new is stored |

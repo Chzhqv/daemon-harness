@@ -71,6 +71,15 @@ export interface PostView {
   kind: string;
   body: string;
   wake: string[];
+  // The marks. Optional: a daemon older than them sends none.
+  /** The post it answers. */
+  reply_to?: number | null;
+  /** In the board's dossier now. */
+  pinned?: boolean;
+  /** The earlier post it replaces. */
+  supersedes?: number | null;
+  /** The later post that replaced it. */
+  superseded_by?: number | null;
 }
 
 export interface BoardGet {
@@ -78,6 +87,8 @@ export interface BoardGet {
   threads: ThreadInfo[];
   members: MemberInfo[];
   posts: PostView[];
+  /** The posts pinned now, oldest first, when `dossier: true` was asked of a daemon that knows it. */
+  dossier?: PostView[];
 }
 
 /** One thing that waits for the human (`board.attention`): a post that woke them and has no answer, or a member on hold at a usage limit. */

@@ -93,12 +93,25 @@ describe("H. the human's pins, through the RPC and the CLI", () => {
     expect(b.fold.humanPins.has(later)).toBe(true); // pinned by the human: the lead may not take it out
     const got = await call("board.get", { board: b.id, posts: 10 });
     expect((got["posts"] as { seq: number; pinned: boolean }[]).filter((p) => p.pinned).map((p) => p.seq)).toEqual([rule, later]);
+    // The dossier is given only when asked for: whole and oldest first, also with no post asked for.
+    expect("dossier" in got).toBe(false);
+    const asked = await call("board.get", { board: b.id, posts: 0, dossier: true });
+    expect(asked["posts"]).toEqual([]);
+    expect(asked["dossier"]).toEqual([
+      expect.objectContaining({ seq: rule, author: "human", body: "Never push.", pinned: true, superseded_by: null }),
+      expect.objectContaining({ seq: later, author: "lead", body: "Plan: three steps.", pinned: true }),
+    ]);
 
     expect(await call("board.pin", { board: b.id, seq: later, pinned: false })).toMatchObject({ target: later, pinned: false });
     const fixed = (await call("board.post", { board: b.id, thread: "general", body: "Never push to main.", wake: [], supersedes: rule, pinned: true }))["seq"] as number;
     expect(dossier(b)).toEqual([fixed]);
     expect(b.fold.postAt(rule)).toMatchObject({ pinned: false, superseded_by: fixed });
     expect(store.readBoard(b.id, 0).map((e) => (e["event"] as { type: string }).type).filter((t) => t === "pin_changed")).toHaveLength(2);
+    // What was unpinned or superseded has left the dossier that board.get gives; an empty one is an empty list.
+    expect(((await call("board.get", { board: b.id, posts: 0, dossier: true }))["dossier"] as { seq: number }[]).map((p) => p.seq)).toEqual([fixed]);
+    await call("board.pin", { board: b.id, seq: fixed, pinned: false });
+    expect((await call("board.get", { board: b.id, posts: 0, dossier: true }))["dossier"]).toEqual([]);
+    await call("board.pin", { board: b.id, seq: fixed });
 
     await expect(call("board.pin", { board: b.id, seq: 999 })).rejects.toMatchObject({ code: code.REFUSED, message: "EINVALID: there is no post #999 on b1" });
     await expect(call("board.pin", { board: b.id, seq: rule })).rejects.toMatchObject({
