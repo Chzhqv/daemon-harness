@@ -37,13 +37,14 @@ Rules everything else follows:
 |             | `cli.ts`                                                         | Parses `daemon ...` commands; `daemon daemon run` *is* the daemon                             |
 |             | `board.ts`, `commands.ts`, `monitor.ts`, `connect.ts`      | Board, thread and daemon commands (`daemon daemon restart` and `upgrade` among them); live `--follow` output    |
 |             | `jobs.ts`, `setup.ts`, `service.ts`                                            | The human's job commands (`daemon job`); `daemon setup claude`, which installs the session plugin for the user |
+|             | `notify.ts`                                                      | `daemon notify test`: runs `[notify] command` once with a made-up notice, in front of the human |
 | `daemon/` | `main.ts`                                                        | Start-up: lock, socket, recovery, then serving; shutdown; an upgrade's exec in place (`execInPlace`) |
 |             | `pin.ts`                                                         | The `js` tool's QuickJS, copied per build into the state folder at the start                       |
 |             | `handler.ts`                                                     | Maps each JSON-RPC method to the hub/registry                                                       |
 |             | `http.ts`, `tokens.ts`                                           | The network door (`POST /rpc`, `/ws`) and its owner and member tokens                               |
 |             | `member-api.ts`, `session.ts`, `session-plugin.ts`               | The member API (a member's own process; the human's own Claude Code session, with the owner token); a session's attach; the session plugin's files |
 |             | `lock.ts`, `orphans.ts`, `recovery.ts`                       | Single-instance lock; the start-up sweep that stops what a dead daemon's jobs and runs left, and reports each job; thread recovery |
-|             | `notify.ts` | Desktop notifications for the human (`notify-send`) |
+|             | `notify.ts` | Notifications for the human: on the desktop (`notify-send`), and through a command of their own (`[notify] command`) |
 |             | `registry.ts`, `thread.ts`, `subscription.ts`, `derive.ts` | Milestone-1 threads (one agent, one prompt, JSONL log)                                              |
 | `board/`  | `store.ts`                                                       | **BoardStore**: the SQLite database. Every write goes through here                            |
 |             | `fold.ts`                                                        | **BoardFold**: pure replay of board events into "who is where" and the dossier, plus `deliverable()` |
@@ -1334,6 +1335,36 @@ a crash cut is lost: the post itself is on the board. The daemon hands them to `
 neither waits for nor tries again. With no `DBUS_SESSION_BUS_ADDRESS` in its environment, or with
 `[notify] desktop = false`, it sends nothing; the tests' daemons have none, so they never show one.
 
+**The human's own command** (`commandNotifier`). With `[notify] command` set, each notice also runs
+that shell command (`/bin/sh -c`), so a notice can go to a phone, a chat or a file, with or without
+a desktop.
+- The notice is data. It reaches the command as `DAEMON_NOTICE_KIND`, `_BOARD`, `_TITLE`, `_FROM`,
+  `_SUMMARY`, `_BODY` (the two lines a desktop notification shows) and `_TEXT` in its environment,
+  and as one line of JSON with the same fields on its input. It is never put into the command line,
+  so the shell runs nothing in the text of a post, which a model wrote. A program the command hands
+  a value to may still read it its own way (`curl -d` reads a value that starts with `@` as a file
+  name): that is the command's to get right, and the README's example uses `--data-raw`.
+- An environment value holds no NUL character and, on Linux, at most 128 KiB, or the command does
+  not start. So a value is given without its NUL characters and cut at 100,000 bytes
+  (`ENV_VALUE_BYTES`); the JSON on the input has the text whole.
+- Commands run one at a time, in the order of the notices, each in its own process group. One that
+  runs over 30 s is killed with its group. The next notice starts at the command's exit, not when
+  its pipes close, so a process the command leaves behind in another session (an ssh master
+  connection, a server) holds nothing up. A start the system refuses is logged and the next notice
+  is tried. At most a hundred notices wait; one more is dropped, and that is logged.
+- Nothing the command prints is read. It may print what its own command line holds (a token, the
+  name of a private topic), and `daemon.log` is no place for what `config.toml` keeps (AGENTS.md
+  rule 5). A failure is logged as how the command ended (`notify: the command exited 7`) and never
+  tried again. **`daemon notify test`** (`cli/notify.ts`) runs the command once with a made-up
+  notice, in front of the human, with what it prints and how it ends; it needs no daemon.
+- The setting is read at each notice. While the config cannot be read, the last command read
+  stays (`keepLast`), as the last limits do.
+- The waiting notices are held in memory only: like the desktop notification, a notice is an alert
+  about a post that is in the log, not a fact of its own. The daemon's stop kills the command that
+  runs and forgets the rest, so no command outlives a daemon that stops. A daemon that is killed
+  leaves the command it ran: its group is in no record the next start sweeps, and it runs until it
+  ends by itself.
+
 ## 8. Models (`config.ts`, `provider.ts`, `loop.ts`)
 
 - **Ids:** model ids are `<provider>/<model>`, for example
@@ -1476,6 +1507,7 @@ daemon board new [--cwd <dir>] [--model <id>] [--driver daemon|claude] [--title 
 daemon board list | show <board> | watch <board> | wait <board> | cost <board> | branches <board> [--json]
 daemon board budget <board> [<usd>|none]
 daemon board usage [--days <n>] [--json]     # tokens and cost over every board: by driver, model, board, day and what started the run
+daemon notify test     # runs `[notify] command` once with a made-up notice, in front of the human
 daemon setup [claude|service [--remove]]
 daemon board pin <board> <seq>  ·  daemon board unpin <board> <seq>
 daemon board thread new <board> <slug> [--title <t>] [--participants <h,h|all>]     # default: all
@@ -2005,3 +2037,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-25 | The notice that a board has finished quotes the newest post made since its runs began, and no older one: not a post from work before, not one older than the human's (or a client's) last post, not one they replaced. It passes over a system note that wakes nobody (a retire, a hold), quotes one that woke a member (the `[health]` note of a failed run), and has no text when the newest post is the human's or a client's or there is none |
 | 2026-12-25 | The daemon's own driver asks for prompt caching where it is needed: a request for an Anthropic model through OpenRouter carries `cache_control`, a provider's `prompt_cache` turns it on or off elsewhere, and tokens written to the cache are counted (`usage.cache_write`). A test holds that a member's every model call starts with the whole call before it |
 | 2026-12-25 | `daemon board usage` (`board.usage`): tokens, cost and prompt-cache use over every board, by driver, model, board, day and what started the run (the human, a member, the daemon, a resume), and the model calls by the time since the member's call before, which shows what a cache lifetime covered. Counted by the ledger's rules; only the traces' run starts and model replies are read |
+| 2026-12-25 | `[notify] command`: the daemon runs a shell command of the human's with each notice (a post that wakes them, a hold, a finished board), so it reaches a phone or a chat. The notice is given in the environment (`DAEMON_NOTICE_*`) and as JSON on the input, never in the command line; one command at a time, stopped after 30 s and at the daemon's stop. What it prints is not logged; `daemon notify test` runs it once in front of the human |

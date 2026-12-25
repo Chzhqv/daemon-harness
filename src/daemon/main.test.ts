@@ -3,7 +3,7 @@
  * is `runDaemon` from the built dist/, in its own process, with only PATH and HOME in its environment.
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -484,6 +484,37 @@ describe("runDaemon in a real process", { timeout: 90_000 }, () => {
     expect(log).not.toContain("starting the daemon again in place");
     const note = JSON.parse(readFileSync(join(env.paths.stateDir, "restart.json"), "utf8")) as { members: unknown[] };
     expect(note.members).toEqual([{ board: created.board.id, handle: "lead", run: 1, jobs: [expect.any(Number)] }]);
+  });
+
+  it("runs `[notify] command` with a board's notice, and leaves no command of one running when it stops", async () => {
+    const env = await makeEnv();
+    const noted = join(env.home, "noted");
+    const pidFile = join(env.home, "notify-pid");
+    // The command writes the notice and then stays: only the daemon's stop ends it.
+    const command = `echo $$ > '${pidFile}'; echo "$DAEMON_NOTICE_KIND $DAEMON_NOTICE_BOARD $DAEMON_NOTICE_FROM" >> '${noted}'; cat >> '${noted}'; sleep 600`;
+    appendFileSync(env.paths.configFile, `\n[notify]\ndesktop = false\ncommand = ${JSON.stringify(command)}\n`);
+    env.fake.enqueue(
+      { toolCalls: [{ id: "c1", name: "board_post", arguments: { thread: "general", body: "Merge it?", wake: ["human"] } }] },
+      { text: "all done" },
+    );
+    const daemon = startDaemon(env);
+    const client = await waitReady(env, daemon);
+    const created = await client.call("board.create", { cwd: env.work, lead: true, text: "run it" });
+    const text = await waitFor("the command to write the notice", () => {
+      const now = existsSync(noted) ? readFileSync(noted, "utf8") : "";
+      return now.endsWith("}\n") && now;
+    });
+    const [vars, json] = text.split("\n");
+    expect(vars).toBe(`post b${created.board.id} lead`);
+    expect(JSON.parse(json ?? "")).toMatchObject({ kind: "post", from: "lead", text: "Merge it?", body: "Merge it?" });
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    extraPids.push(pid);
+    expect(alive(pid)).toBe(true);
+
+    expect(await client.call("daemon.shutdown", { force: false, reason: "test" })).toEqual({});
+    expect(await daemon.exited).toEqual({ code: 0, signal: null });
+    await waitFor("the command to be gone", () => !alive(pid));
+    expect(readFileSync(env.paths.log, "utf8")).not.toContain("notify:");
   });
 
   it("refuses thread.create during shutdown with -32005 (or has closed the connection)", async () => {

@@ -79,16 +79,20 @@ max_runs = 4
 board_budget_usd = 12.5
 [notify]
 desktop = false
+command = '  curl -s --data-raw "$DAEMON_NOTICE_SUMMARY" https://example.test/topic '
 [projects."~/work/app"]
 worktree_setup = "ln -s x y"
 `);
     const config = loadConfig(paths);
     expect(config.limits).toEqual({ maxRuns: 4, boardBudgetMicros: 12_500_000 });
     expect(config.notifyDesktop).toBe(false);
+    expect(config.notifyCommand).toBe('curl -s --data-raw "$DAEMON_NOTICE_SUMMARY" https://example.test/topic');
     expect(config.projects?.get("~/work/app")).toEqual({ worktreeSetup: "ln -s x y" });
     await writeConfig("");
     const empty = loadConfig(paths);
-    expect([empty.limits, empty.notifyDesktop, empty.projects]).toEqual([undefined, undefined, undefined]);
+    expect([empty.limits, empty.notifyDesktop, empty.notifyCommand, empty.projects]).toEqual([undefined, undefined, undefined, undefined]);
+    await writeConfig('[notify]\ncommand = "  "\n');
+    expect(() => loadConfig(paths)).toThrow();
   });
 
   it.each(["max_runs = 0", "max_runs = 1.5", "board_budget_usd = 0", 'board_budget_usd = "10"'])("refuses the limit %s", async (line) => {

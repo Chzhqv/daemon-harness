@@ -43,6 +43,8 @@ export interface Config {
   limits?: LimitsConfig;
   /** `[notify] desktop`: whether the daemon tells the human on the desktop. Default on. */
   notifyDesktop?: boolean;
+  /** `[notify] command`: a shell command the daemon runs with each notice. Unset: none. */
+  notifyCommand?: string;
   /** `[projects."<folder>"]`, by the repository's folder as written, `~/` included. */
   projects?: Map<string, ProjectConfig>;
 }
@@ -203,7 +205,7 @@ const FileSchema = z.object({
   default_worker_model: z.string().min(1).optional(),
   desktop: z.object({ enabled: z.boolean().default(false), display: z.string().min(1).optional() }).optional(),
   limits: z.object({ max_runs: z.number().int().positive().optional(), board_budget_usd: z.number().positive().optional() }).optional(),
-  notify: z.object({ desktop: z.boolean().optional() }).optional(),
+  notify: z.object({ desktop: z.boolean().optional(), command: z.string().trim().min(1).optional() }).optional(),
   projects: z.record(z.string().min(1), z.object({ worktree_setup: z.string().min(1).optional() })).optional(),
   drivers: z
     .object({
@@ -289,6 +291,7 @@ export function loadConfig(paths: StatePaths): Config {
     };
   }
   if (notify?.desktop !== undefined) config.notifyDesktop = notify.desktop;
+  if (notify?.command !== undefined) config.notifyCommand = notify.command;
   if (projects !== undefined) {
     config.projects = new Map(Object.entries(projects).map(([dir, p]) => [dir, p.worktree_setup !== undefined ? { worktreeSetup: p.worktree_setup } : {}]));
   }
