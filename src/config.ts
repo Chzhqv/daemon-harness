@@ -13,6 +13,11 @@ export interface ProviderConfig {
   context?: number;
   /** Caps the output of every model of this provider, in tokens (sent as max_tokens). */
   maxOutput?: number;
+  /**
+   * Whether a request asks the provider to cache its prompt (`cache_control`). Unset: only where it
+   * is known to be needed and taken, which is an Anthropic model through OpenRouter.
+   */
+  promptCache?: boolean;
 }
 
 export interface Config {
@@ -184,6 +189,7 @@ const ProviderSchema = z.object({
   fallback_model: z.string().min(1).optional(),
   context: Tokens.optional(),
   max_output: Tokens.optional(),
+  prompt_cache: z.boolean().optional(),
 });
 
 const FileSchema = z.object({
@@ -311,6 +317,7 @@ export function loadConfig(paths: StatePaths): Config {
     if (provider.fallback_model !== undefined) entry.fallbackModel = provider.fallback_model;
     if (provider.context !== undefined) entry.context = provider.context;
     if (provider.max_output !== undefined) entry.maxOutput = provider.max_output;
+    if (provider.prompt_cache !== undefined) entry.promptCache = provider.prompt_cache;
     config.providers.set(id, entry);
   }
   return config;

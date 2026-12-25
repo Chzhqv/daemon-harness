@@ -55,6 +55,23 @@ url = "https://gw.example/v1/chat/completions"
     expect(gw && "apiKey" in gw).toBe(false);
   });
 
+  it("reads a provider's prompt_cache, and leaves it unset when absent", async () => {
+    await writeConfig(`
+[providers.on]
+url = "http://x/v1"
+prompt_cache = true
+[providers.off]
+url = "http://x/v1"
+prompt_cache = false
+[providers.unset]
+url = "http://x/v1"
+`);
+    const config = loadConfig(paths);
+    expect(config.providers.get("on")?.promptCache).toBe(true);
+    expect(config.providers.get("off")?.promptCache).toBe(false);
+    expect(config.providers.get("unset")).toEqual({ id: "unset", url: "http://x/v1" });
+  });
+
   it("reads [limits], [notify] and [projects], and leaves them unset when absent", async () => {
     await writeConfig(`
 [limits]

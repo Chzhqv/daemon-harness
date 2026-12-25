@@ -490,7 +490,17 @@ it works. The diary shows the whole story; its header counts the cost and tokens
   fallback_model = "anthropic/claude-haiku-5.5"   # this provider's own fallback
   max_output = 8000                                # sent as max_tokens
   context = 200000                                 # caps the context window (used by compaction)
+
+  [providers.my-gateway]             # a gateway of your own in front of Anthropic's models
+  prompt_cache = true                # ask for prompt caching for every model of this provider
   ```
+
+  A request asks the provider to cache its prompt (`cache_control`) where that is known to be needed
+  and taken: for an Anthropic model through OpenRouter, which caches nothing unless asked. Other
+  models cache by themselves. So OpenRouter needs no setting. `prompt_cache = true` asks for every
+  model of that provider (for a gateway that passes the field on; a server that does not know the
+  field may refuse the request), `false` never asks. `daemon board cost <board>` shows what was read
+  from the cache and written to it.
 
 ### Network access (HTTP and WebSocket)
 
