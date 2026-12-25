@@ -254,7 +254,7 @@ describe("the bash script", () => {
   const BOARDS = ["b1", "b2", "b12"];
   const CASES: [line: string, replies: string[]][] = [
     // Commands and subcommands.
-    ["daemon ", ["daemon", "new", "monitor", "thread", "board", "attention", "post", "search", "member", "trace", "recap", "job", "backup", "setup", "notify", "doctor", "completion"]],
+    ["daemon ", ["daemon", "new", "monitor", "thread", "board", "attention", "post", "search", "later", "member", "trace", "recap", "job", "backup", "setup", "notify", "doctor", "completion"]],
     ["daemon b", ["board", "backup"]],
     ["daemon backup ", ["list", "verify"]],
     ["daemon backup --", ["--out", "--keep", "--json"]],
@@ -321,7 +321,9 @@ describe("the bash script", () => {
     ["daemon post --wake=@w1 ", BOARDS],
     ["daemon post --wake @w1 b1", ["b1", "b12"]],
     ["daemon post --wake @w1 b1 ", []],
-    ["daemon post --wake=@w1 b1 --", ["--thread", "--wake", "--pin", "--supersedes"]],
+    ["daemon post --wake=@w1 b1 --", ["--thread", "--wake", "--pin", "--supersedes", "--in", "--at", "--every"]],
+    ["daemon later ", ["cancel"]],
+    ["daemon later cancel ", ["b1", "b2", "b12"]],
     ["daemon post b1 -- a:b --", []],
     ["daemon board new --title a:b --driver ", ["daemon", "claude"]],
     ["daemon board new --title=a:b --driver=c", ["claude"]],

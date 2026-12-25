@@ -73,6 +73,31 @@ export interface FoldWait {
   deadline: number | null;
 }
 
+/** An open later post (`later_set`): what is posted for the human, and the slot it is due at next. */
+export interface FoldLater {
+  id: number;
+  thread: number;
+  body: string;
+  wake: Handle[];
+  /** Its first slot, in ms since the epoch. */
+  due_ms: number;
+  /** The interval of one that repeats; null: it is posted once. */
+  every_ms: number | null;
+  by: Handle;
+  /** The slot it is due at next: its first, or the first after the last slot it was posted for. */
+  next_ms: number;
+}
+
+/**
+ * The slot an open later post is posted for at `now`: the latest of its slots that has passed, so
+ * the slots missed before it are skipped. Null while its next slot is still ahead.
+ */
+export function laterSlot(later: Pick<FoldLater, "next_ms" | "every_ms">, now: number): number | null {
+  if (now < later.next_ms) return null;
+  if (later.every_ms === null) return later.next_ms;
+  return later.next_ms + Math.floor((now - later.next_ms) / later.every_ms) * later.every_ms;
+}
+
 /**
  * What wakes a member: a post, the end of a job it is owed (`job` set), or the end of its wait that
  * it is told of (`wait` set: all it waited for stopped, or its time limit passed).
@@ -107,6 +132,12 @@ export class BoardFold {
   lastJob = 0;
   /** The armed wait of each member that has one. */
   readonly waits = new Map<Handle, FoldWait>();
+  /** The open later posts, by number: set, and neither posted for the one time nor cancelled. */
+  readonly laters = new Map<number, FoldLater>();
+  /** How each later post that is no longer open ended: posted (a one-time one) or cancelled. */
+  readonly endedLaters = new Map<number, "posted" | "cancelled">();
+  /** The highest later post's number given out; the next is one more. */
+  lastLater = 0;
   /** The board's dossier: the posts pinned now (never a superseded one), oldest first. */
   readonly dossier: PostView[] = [];
   /** Each superseded post's seq, with the seq of the post that superseded it. */
@@ -273,6 +304,36 @@ export class BoardFold {
         break;
       case "wait_ended":
         this.waits.delete(event.member);
+        break;
+      case "later_set":
+        this.lastLater = Math.max(this.lastLater, event.later);
+        this.laters.set(event.later, {
+          id: event.later,
+          thread: event.thread,
+          body: event.body,
+          wake: [...event.wake],
+          due_ms: event.due_ms,
+          every_ms: event.every_ms,
+          by: event.by,
+          next_ms: event.due_ms,
+        });
+        break;
+      case "later_fired": {
+        const later = this.laters.get(event.later);
+        if (later === undefined) break;
+        if (later.every_ms === null) {
+          // Posted for its one time: it is done.
+          this.laters.delete(event.later);
+          this.endedLaters.set(event.later, "posted");
+          break;
+        }
+        // The first of its slots (`due_ms + k * every_ms`) after the one it was posted for.
+        const k = Math.floor((event.slot_ms - later.due_ms) / later.every_ms) + 1;
+        later.next_ms = later.due_ms + Math.max(0, k) * later.every_ms;
+        break;
+      }
+      case "later_cancelled":
+        if (this.laters.delete(event.later)) this.endedLaters.set(event.later, "cancelled");
         break;
       case "posted": {
         // The post it replaces is unpinned and leaves the dossier first.

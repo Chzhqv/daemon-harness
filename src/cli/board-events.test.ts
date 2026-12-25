@@ -33,3 +33,19 @@ describe("wait events as lines", () => {
     expect(line(25, { type: "wait_ended", member: "lead", why: "passed", members: ["w1"], working: [] })).toBe("#25 @lead's wait ended: it passed without one");
   });
 });
+
+describe("later post events as lines", () => {
+  it("says when a later post is due, how often, where and to whom, which post was made of it, and who cancelled it", () => {
+    // Local times, as the lines print them: the lines are the same in any time zone.
+    const morning = new Date(2026, 11, 26, 9, 0).getTime();
+    const slugs = new Map([[1, "main"]]);
+    expect(renderBoardEvent({ seq: 26, event: { type: "later_set", later: 3, thread: 1, body: "pull main and\nrun the checks", wake: ["lead", "w1"], due_ms: morning, every_ms: 86_400_000, by: "human" } }, slugs)).toBe(
+      "#26 @human set later 3: 2026-12-26 09:00, then every 1d [#main] -> @lead @w1\n    pull main and\n    run the checks",
+    );
+    // One time, nobody woken, and a thread this reader has no name for.
+    expect(line(27, { type: "later_set", later: 4, thread: 5, body: "once", wake: [], due_ms: morning + 59_000, every_ms: null, by: "human" })).toBe("#27 @human set later 4: 2026-12-26 09:00 [#t5]\n    once");
+    expect(line(28, { type: "later_fired", later: 3, slot_ms: morning, post: 27 })).toBe("#28 later 3 posted as #27, for 2026-12-26 09:00");
+    expect(line(29, { type: "later_cancelled", later: 3, by: "human" })).toBe("#29 @human cancelled later 3");
+    expect(line(30, { type: "later_cancelled", later: 4, by: "system" })).toBe("#30 @system cancelled later 4");
+  });
+});

@@ -355,6 +355,48 @@ const WaitEndedSchema = z.looseObject({
   working: z.array(HandleSchema).default([]),
 });
 
+// ---------------------------------------------------------------- later posts
+
+/** A later post's number: counted from 1 per board. */
+const LaterIdSchema = z.number().int().positive();
+
+/**
+ * A post the human made for later (`daemon post --in`, `--at`, `--every`): the daemon posts `body`
+ * as `by` in `thread`, waking `wake`, at `due_ms`, and with `every_ms` again at every interval after
+ * that (`due_ms + k * every_ms`). The thread and the wake list were settled when it was made.
+ */
+const LaterSetSchema = z.looseObject({
+  type: z.literal("later_set"),
+  later: LaterIdSchema,
+  thread: z.number().int().positive(),
+  body: z.string(),
+  wake: z.array(HandleSchema).default([]),
+  /** Its first slot, in ms since the epoch. */
+  due_ms: z.number().int().nonnegative(),
+  /** The interval of one that repeats; null: it is posted once. */
+  every_ms: z.number().int().positive().nullable(),
+  by: HandleSchema,
+});
+
+/**
+ * A later post was made for the slot `slot_ms`: `post` is the seq of its `posted` event, written in
+ * the same transaction, so a slot is posted and marked, or neither. A slot that passed while nothing
+ * could fire (no daemon ran, the board was archived) has no event: the latest such slot has one.
+ */
+const LaterFiredSchema = z.looseObject({
+  type: z.literal("later_fired"),
+  later: LaterIdSchema,
+  slot_ms: z.number().int().nonnegative(),
+  post: SeqSchema,
+});
+
+/** A later post was cancelled: by the human, or by the system when it could not be posted. */
+const LaterCancelledSchema = z.looseObject({
+  type: z.literal("later_cancelled"),
+  later: LaterIdSchema,
+  by: HandleSchema,
+});
+
 export const BoardEventSchema = z.discriminatedUnion("type", [
   CreatedSchema,
   ThreadCreatedSchema,
@@ -379,6 +421,9 @@ export const BoardEventSchema = z.discriminatedUnion("type", [
   JobDeliveredSchema,
   WaitArmedSchema,
   WaitEndedSchema,
+  LaterSetSchema,
+  LaterFiredSchema,
+  LaterCancelledSchema,
 ]);
 export type BoardEvent = z.infer<typeof BoardEventSchema>;
 export type WaitEndedEvent = z.infer<typeof WaitEndedSchema>;
@@ -598,6 +643,22 @@ export interface PostView {
   supersedes: BoardSeq | null;
   /** The later post that replaced this one; a superseded post is never pinned. */
   superseded_by: BoardSeq | null;
+}
+
+/** An open later post, as `board.laters` lists it. */
+export interface LaterView {
+  board: BoardId;
+  later: number;
+  thread: number;
+  /** The thread's slug. */
+  slug: string;
+  body: string;
+  wake: Handle[];
+  /** The slot it is due at next, in ms since the epoch. */
+  due_ms: number;
+  /** The interval of one that repeats; null: it is posted once. */
+  every_ms: number | null;
+  by: Handle;
 }
 
 export interface BoardInfo {

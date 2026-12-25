@@ -27,6 +27,55 @@ function indent(text: string): string {
 
 type Raw = Record<string, unknown>;
 
+const UNIT_MS = { s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 } as const;
+
+/** A duration as the human writes it, in ms: a whole number above 0 with a unit, `s`, `m`, `h` or `d` (`90m`). Null: it is none. */
+export function parseDuration(text: string): number | null {
+  const m = /^(\d+)([smhd])$/.exec(text);
+  if (m === null) return null;
+  const ms = Number(m[1]) * UNIT_MS[m[2] as keyof typeof UNIT_MS];
+  return Number.isSafeInteger(ms) && ms > 0 ? ms : null;
+}
+
+/** A duration in ms as the human would write it, in the largest unit that holds it whole: `90m`, `1d`. */
+export function durationText(ms: number): string {
+  for (const unit of ["d", "h", "m", "s"] as const) if (ms % UNIT_MS[unit] === 0) return `${ms / UNIT_MS[unit]}${unit}`;
+  return `${ms}ms`;
+}
+
+/**
+ * A time as the human writes it, read in local time, in ms since the epoch: `HH:MM` is today, or
+ * tomorrow when that time has passed at `now`; `YYYY-MM-DD HH:MM` (or with a `T`) is that day,
+ * which may be in the past. Null: it is no such time, or one that does not exist (a 30th of
+ * February, an hour that a change of the clocks skips).
+ */
+export function parseLocalTime(text: string, now: number): number | null {
+  const m = /^(?:(\d{4})-(\d{2})-(\d{2})[ T])?(\d{2}):(\d{2})$/.exec(text);
+  if (m === null) return null;
+  const [hour, minute] = [Number(m[4]), Number(m[5])];
+  const on = (year: number, month: number, day: number): number | null => {
+    const d = new Date(year, month, day, hour, minute);
+    // A date that names no real minute is moved to another by `Date`: the hour or the minute then differs, or the day.
+    return d.getHours() === hour && d.getMinutes() === minute && (m[1] === undefined || (d.getFullYear() === year && d.getMonth() === month && d.getDate() === day)) ? d.getTime() : null;
+  };
+  if (m[1] !== undefined) return on(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  const today = new Date(now);
+  const at = on(today.getFullYear(), today.getMonth(), today.getDate());
+  return at !== null && at < now ? on(today.getFullYear(), today.getMonth(), today.getDate() + 1) : at;
+}
+
+/** A time as a later post's line says it: local, to the minute, "2026-12-26 09:00". */
+export function localMinute(ms: number): string {
+  const d = new Date(ms);
+  const two = (n: number): string => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
+}
+
+/** A later post in a few words: `later 3 on b1: 2026-12-26 09:00, then every 1d`. */
+function laterLine(board: BoardId, later: number, dueMs: number, everyMs: number | null): string {
+  return `later ${later} on ${formatBoardId(board)}: ${localMinute(dueMs)}${everyMs !== null ? `, then every ${durationText(everyMs)}` : ""}`;
+}
+
 /** One board event as a readable line (or a few, for a post body). */
 export function renderBoardEvent(raw: Raw, slugs: Map<number, string>): string {
   const seq = raw["seq"] as number;
@@ -114,6 +163,18 @@ export function renderBoardEvent(raw: Raw, slugs: Map<number, string>): string {
           return `${at} ${who}'s wait ended: it passed without one`;
       }
     }
+    // A later post: set with its whole text, as a post is shown; then one line per post made of it.
+    case "later_set": {
+      const wake = (e["wake"] as string[] | undefined) ?? [];
+      const to = wake.length > 0 ? ` -> ${handles(wake)}` : "";
+      const slug = slugs.get(e["thread"] as number) ?? `t${String(e["thread"])}`;
+      const every = typeof e["every_ms"] === "number" ? `, then every ${durationText(e["every_ms"])}` : "";
+      return `${at} @${String(e["by"])} set later ${String(e["later"])}: ${localMinute(Number(e["due_ms"]))}${every} [#${slug}]${to}\n${indent(String(e["body"] ?? ""))}`;
+    }
+    case "later_fired":
+      return `${at} later ${String(e["later"])} posted as #${String(e["post"])}, for ${localMinute(Number(e["slot_ms"]))}`;
+    case "later_cancelled":
+      return `${at} @${String(e["by"])} cancelled later ${String(e["later"])}`;
     default:
       return `${at} ${String(e["type"])}`;
   }
@@ -637,6 +698,56 @@ export async function boardSearch(
     }
     const more = total - results.length;
     if (more > 0) output.out(`(${more} more match: narrow the search, or raise --limit up to ${SEARCH_LIMIT_MAX})`);
+    return 0;
+  });
+}
+
+/**
+ * `daemon post --in|--at|--every`: sets a later post, which the daemon makes for the human at
+ * `dueMs` and, with `everyMs`, again at every interval after that. It prints the later post's
+ * number and its first time.
+ */
+export async function postLater(
+  paths: StatePaths,
+  opts: { board: BoardId; thread: string; wake?: string[]; text: string; dueMs: number; everyMs: number | null },
+  output: Output,
+): Promise<number> {
+  return withDaemon(paths, output, 2, async ({ client }) => {
+    const r = await client.call("board.later", {
+      board: opts.board,
+      thread: opts.thread,
+      body: opts.text,
+      due_ms: opts.dueMs,
+      ...(opts.wake !== undefined ? { wake: opts.wake } : {}),
+      ...(opts.everyMs !== null ? { every_ms: opts.everyMs } : {}),
+    });
+    output.out(laterLine(opts.board, r.later, r.due_ms, opts.everyMs));
+    return 0;
+  });
+}
+
+/** `daemon later`: the open later posts of one board, or of every board that is not archived, soonest first. */
+export async function laterList(paths: StatePaths, opts: { board?: BoardId; json: boolean }, output: Output): Promise<number> {
+  return withDaemon(paths, output, 2, async ({ client }) => {
+    const { laters } = await client.call("board.laters", opts.board !== undefined ? { board: opts.board } : {});
+    if (opts.json) {
+      output.out(JSON.stringify(laters));
+      return 0;
+    }
+    if (laters.length === 0) output.out("no later posts");
+    for (const l of laters) {
+      const to = l.wake.length > 0 ? ` -> ${handles(l.wake)}` : "";
+      output.out(`${laterLine(l.board, l.later, l.due_ms, l.every_ms)}  [#${l.slug}]${to}  ${oneLine(l.body, 80)}`);
+    }
+    return 0;
+  });
+}
+
+/** `daemon later cancel`: cancels one open later post. A refusal is the board's, and says which later post it is. */
+export async function laterCancel(paths: StatePaths, opts: { board: BoardId; later: number }, output: Output): Promise<number> {
+  return withDaemon(paths, output, 2, async ({ client }) => {
+    await client.call("board.later_cancel", { board: opts.board, later: opts.later });
+    output.out(`later ${opts.later} on ${formatBoardId(opts.board)} cancelled`);
     return 0;
   });
 }

@@ -7,7 +7,7 @@
 import { code, methods, notify, PROTOCOL, type MethodName } from "../proto/rpc.js";
 import { RpcError } from "../rpc/error.js";
 import type { Connection, RequestContext, RpcHandler } from "../rpc/server.js";
-import { BoardError } from "../board/board.js";
+import { BoardError, type BoardRuntime } from "../board/board.js";
 import { boardTool, threadTool } from "../board/member.js";
 import type { BoardHub } from "../board/hub.js";
 import type { BoardStore } from "../board/store.js";
@@ -263,16 +263,7 @@ export class DaemonHandler implements RpcHandler {
         if (this.#control.stopping) throw new RpcError(code.SHUTTING_DOWN, "daemon is shutting down");
         const board = this.#hub.get(params["board"] as number);
         const thread = board.resolveThread(params["thread"] as string | number);
-        let wake = params["wake"] as string[] | undefined;
-        if (wake === undefined) {
-          wake =
-            thread.id === MAIN_THREAD
-              ? board
-                  .members()
-                  .filter((m) => m.permission === "orchestrator" && m.status.state !== "retired")
-                  .map((m) => m.handle)
-              : [];
-        }
+        const wake = this.#wakeOf(board, thread.id, params["wake"] as string[] | undefined);
         const replyTo = params["reply_to"] as number | undefined;
         const supersedes = params["supersedes"] as number | undefined;
         return board.post({
@@ -289,6 +280,29 @@ export class DaemonHandler implements RpcHandler {
         if (this.#control.stopping) throw new RpcError(code.SHUTTING_DOWN, "daemon is shutting down");
         const board = this.#hub.get(params["board"] as number);
         return board.pin(HUMAN, params["seq"] as number, params["pinned"] as boolean);
+      }
+      case "board.later": {
+        if (this.#control.stopping) throw new RpcError(code.SHUTTING_DOWN, "daemon is shutting down");
+        const board = this.#hub.get(params["board"] as number);
+        // The thread and the wake list are settled now, as for a post made now, and stored.
+        const thread = board.resolveThread(params["thread"] as string | number);
+        return board.later({
+          by: HUMAN,
+          thread: thread.id,
+          body: params["body"] as string,
+          wake: this.#wakeOf(board, thread.id, params["wake"] as string[] | undefined),
+          dueMs: params["due_ms"] as number,
+          everyMs: (params["every_ms"] as number | null | undefined) ?? null,
+        });
+      }
+      case "board.laters": {
+        const id = params["board"] as number | undefined;
+        const boards = id !== undefined ? [this.#hub.get(id)] : this.#hub.list().filter((b) => !b.archived).map((b) => this.#hub.get(b.id));
+        return { laters: boards.flatMap((b) => b.laters()).sort((a, b) => a.due_ms - b.due_ms || a.board - b.board || a.later - b.later) };
+      }
+      case "board.later_cancel": {
+        this.#hub.get(params["board"] as number).cancelLater(HUMAN, params["later"] as number);
+        return {};
       }
       case "board.thread": {
         if (this.#control.stopping) throw new RpcError(code.SHUTTING_DOWN, "daemon is shutting down");
@@ -430,6 +444,16 @@ export class DaemonHandler implements RpcHandler {
         return {};
       }
     }
+  }
+
+  /** Who a post of the human's wakes: the list given; without one, the active leads in #main and nobody elsewhere. */
+  #wakeOf(board: BoardRuntime, thread: number, given: string[] | undefined): string[] {
+    if (given !== undefined) return given;
+    if (thread !== MAIN_THREAD) return [];
+    return board
+      .members()
+      .filter((m) => m.permission === "orchestrator" && m.status.state !== "retired")
+      .map((m) => m.handle);
   }
 
   #memberOf(board: { fold: { members: Map<string, unknown> } }, raw: string): string {

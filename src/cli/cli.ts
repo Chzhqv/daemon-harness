@@ -12,7 +12,7 @@ import { CLI_MAIN, createThread, daemonRestart, daemonStatus, daemonStop, daemon
 import { monitor } from "./monitor.js";
 import { parseBoardId, type BoardId } from "../proto/board.js";
 import { SEARCH_LIMIT_MAX, SEARCH_TEXT_MAX } from "../proto/rpc.js";
-import { boardArchive, boardBranches, boardBudget, boardCost, boardExport, boardList, boardNew, boardPin, boardPost, boardSearch, boardShow, boardsRecap, boardThread, boardUsage, boardWait, followLog, memberAdd, memberRetire, memberTool, type ThreadCommand } from "./board.js";
+import { boardArchive, boardBranches, boardBudget, boardCost, boardExport, boardList, boardNew, boardPin, boardPost, boardSearch, boardShow, boardsRecap, boardThread, boardUsage, boardWait, followLog, laterCancel, laterList, memberAdd, memberRetire, memberTool, parseDuration, parseLocalTime, postLater, type ThreadCommand } from "./board.js";
 import { claudeSetup, claudeStatusLine, installClaude, removeClaude, SETUP_TARGET, SetupError } from "./setup.js";
 import { installService, removeService, serviceStatusLine } from "./service.js";
 import { connectDaemon } from "./connect.js";
@@ -53,8 +53,10 @@ boards (a lead and workers that talk through posts):
   daemon board thread archive <board> <thread> [--unarchive]
   daemon attention [--json]     (what waits for you on every board: posts that woke you and have no answer of yours, members on hold)
   daemon attention clear [<board>]     (you have seen them: they are listed no more)
-  daemon post <board> [--thread <slug>] [--wake <h,h|none>] [--pin] [--supersedes <seq>] [--] "<text>"
+  daemon post <board> [--thread <slug>] [--wake <h,h|none>] [--pin] [--supersedes <seq>] [--in <duration> | --at <time>] [--every <duration>] [--] "<text>"     (posted for you later: --in 90m, --at 09:00 or --at "2026-12-26 09:00" (local time), and with --every 1d again at every interval; --every alone: first one interval from now; a later post takes neither --pin nor --supersedes)
   daemon search [--board <board>] [--author <handle>] [--since <days>] [--limit <n>] [--all] [--json] [--] "<text>"     (the posts that contain the text, on every board, newest first; --since 1: today's; --limit: default 20, at most 200; --all: archived boards too)
+  daemon later [<board>] [--json]     (the open later posts, soonest first)
+  daemon later cancel <board> <n>
   daemon member add <board> <handle> [--model <id>] [--driver daemon|claude] [--lead] [--owner <handle>] [--worktree [--repo <dir>]] [--desktop]
   daemon member-tool <tool> ['<json>'|-]     (inside a member's run: one board tool, as that member)
   daemon member retire <board> <handle>
@@ -110,6 +112,9 @@ type Parsed =
   | ({ kind: "board-thread"; board: BoardId } & ThreadCommand)
   | { kind: "post"; board: BoardId; thread: string; wake?: string[]; text: string; pinned?: boolean; supersedes?: number }
   | { kind: "search"; text: string; board?: BoardId; author?: string; sinceDays?: number; limit: number; all: boolean; json: boolean }
+  | { kind: "post-later"; board: BoardId; thread: string; wake?: string[]; text: string; dueMs: number; everyMs: number | null }
+  | { kind: "later-list"; board?: BoardId; json: boolean }
+  | { kind: "later-cancel"; board: BoardId; later: number }
   | { kind: "member-add"; board: BoardId; handle: string; lead: boolean; model?: string; owner?: string; worktree: boolean; repo?: string; driver?: "daemon" | "claude"; desktop?: boolean }
   | { kind: "member-retire"; board: BoardId; handle: string }
   | { kind: "trace"; board: BoardId; handle: string; after: number; json: boolean; follow: boolean }
@@ -524,6 +529,9 @@ function parsePost(rest: readonly string[]): Parsed {
       ["--wake", "value"],
       ["--pin", "bool"],
       ["--supersedes", "value"],
+      ["--in", "value"],
+      ["--at", "value"],
+      ["--every", "value"],
     ]),
   );
   const board = boardArg(positionals[0], "post");
@@ -541,6 +549,14 @@ function parsePost(rest: readonly string[]): Parsed {
             .split(",")
             .map((h) => h.trim())
             .filter((h) => h !== "");
+  const later = laterFlags(flags);
+  if (later !== null) {
+    // A pin and a supersede name facts of now: the dossier and the post replaced, as they are today.
+    for (const name of ["--pin", "--supersedes"]) {
+      if (flags.has(name)) throw new UsageError(`${name} cannot be combined with --in, --at or --every: it names a fact of now`);
+    }
+    return { kind: "post-later", board, thread: stringFlag(flags, "--thread") ?? "main", text, ...(wake !== undefined ? { wake } : {}), ...later };
+  }
   const supersedes = flags.has("--supersedes") ? seqArg(stringFlag(flags, "--supersedes"), "--supersedes") : undefined;
   return {
     kind: "post",
@@ -588,6 +604,57 @@ function parseSearch(rest: readonly string[]): Parsed {
     ...(author !== undefined ? { author } : {}),
     ...(sinceDays !== undefined ? { sinceDays } : {}),
   };
+}
+
+/** The latest time a date can hold, in ms since the epoch. */
+const LAST_MS = 8_640_000_000_000_000;
+
+/**
+ * `--in`, `--at` and `--every` of `daemon post`: when the post is first made (ms since the epoch,
+ * counted from this command's own clock) and its interval. `--every` alone: first one interval from
+ * now. Null when none of the three is given.
+ */
+function laterFlags(flags: ReadonlyMap<string, string | true>): { dueMs: number; everyMs: number | null } | null {
+  const inText = stringFlag(flags, "--in");
+  const atText = stringFlag(flags, "--at");
+  const everyText = stringFlag(flags, "--every");
+  if (inText === undefined && atText === undefined && everyText === undefined) return null;
+  if (inText !== undefined && atText !== undefined) throw new UsageError("--in and --at do not go together: give one time for the first post");
+  const duration = (name: string, value: string): number => {
+    const ms = parseDuration(value);
+    if (ms === null) throw new UsageError(`${name} is not a duration: ${value}; give a whole number above 0 with a unit, s, m, h or d, such as 90m`);
+    return ms;
+  };
+  const everyMs = everyText === undefined ? null : duration("--every", everyText);
+  if (everyMs !== null && everyMs < 60_000) throw new UsageError(`--every must be at least 1m, not ${everyText ?? ""}`);
+  const now = Date.now();
+  if (atText !== undefined) {
+    const dueMs = parseLocalTime(atText, now);
+    if (dueMs === null) throw new UsageError(`--at is not a time: ${atText}; give HH:MM, or YYYY-MM-DD HH:MM (local time)`);
+    if (dueMs < now) throw new UsageError(`--at ${atText} is in the past`);
+    return { dueMs, everyMs };
+  }
+  const first = inText !== undefined ? { name: "--in", value: inText, ms: duration("--in", inText) } : { name: "--every", value: everyText ?? "", ms: everyMs ?? 0 };
+  if (now + first.ms > LAST_MS) throw new UsageError(`${first.name} ${first.value} is too far ahead`);
+  return { dueMs: now + first.ms, everyMs };
+}
+
+/** `later [<board>] [--json]` and `later cancel <board> <n>`. */
+function parseLater(rest: readonly string[]): Parsed {
+  if (rest[0] === "cancel") {
+    const { positionals } = scanArgs(rest.slice(1), new Map());
+    const board = boardArg(positionals[0], "later cancel");
+    const text = positionals[1];
+    if (text === undefined) throw new UsageError("later cancel needs a later post's number, such as 3");
+    const later = /^\d+$/.test(text) ? Number(text) : Number.NaN;
+    if (!Number.isSafeInteger(later) || later < 1) throw new UsageError(`not a later post's number: ${text}`);
+    expectNoArgs(positionals.slice(2));
+    return { kind: "later-cancel", board, later };
+  }
+  const { flags, positionals } = scanArgs(rest, new Map<string, FlagKind>([["--json", "bool"]]));
+  const board = positionals[0] === undefined ? undefined : boardArg(positionals[0], "later");
+  expectNoArgs(positionals.slice(1));
+  return { kind: "later-list", json: flags.has("--json"), ...(board !== undefined ? { board } : {}) };
 }
 
 function driverFlag(value: string | undefined): "daemon" | "claude" | undefined {
@@ -811,6 +878,8 @@ function parse(argv: readonly string[]): Parsed {
       return parsePost(rest);
     case "search":
       return parseSearch(rest);
+    case "later":
+      return parseLater(rest);
     case "member":
       return parseMember(rest);
     case "trace":
@@ -959,6 +1028,14 @@ export async function main(argv: string[], output: Output): Promise<number> {
       const { kind: _k, ...opts } = parsed;
       return boardSearch(paths, opts, output);
     }
+    case "post-later": {
+      const { kind: _k, ...opts } = parsed;
+      return postLater(paths, opts, output);
+    }
+    case "later-list":
+      return laterList(paths, { json: parsed.json, ...(parsed.board !== undefined ? { board: parsed.board } : {}) }, output);
+    case "later-cancel":
+      return laterCancel(paths, { board: parsed.board, later: parsed.later }, output);
     case "member-add": {
       const { kind: _k, ...opts } = parsed;
       return memberAdd(paths, opts, output);
