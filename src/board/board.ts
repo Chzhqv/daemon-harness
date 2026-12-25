@@ -824,6 +824,8 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
         // An archived board runs nothing, and its holds are not worth the read of its traces.
         held: this.fold.archived ? 0 : this.fold.activeMembers().filter((m) => this.#holds.through(m.handle) > 0).length,
         due: this.#due(),
+        // As `info().budget.waiting`: null for an archived board, which holds nothing back.
+        overBudget: this.#budget()?.held === true ? this.#heldBack().length : 0,
         ran: members.some((m) => this.#store.traceHead(this.id, m.handle) > 0),
       },
       since,

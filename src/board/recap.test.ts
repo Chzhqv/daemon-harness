@@ -15,7 +15,7 @@ import { BoardStore } from "./store.js";
 const SINCE = 1_000_000;
 const NOW = 2_000_000;
 /** Nobody works, nothing is to come, and runs have happened. */
-const QUIET: RecapFacts = { working: 0, held: 0, due: 0, ran: true };
+const QUIET: RecapFacts = { working: 0, held: 0, due: 0, overBudget: 0, ran: true };
 
 function log(events: [number, BoardEvent][]): BoardEnvelope[] {
   return events.map(([at_ms, event], i) => ({ board: 1, seq: i + 1, at_ms, event }));
@@ -140,11 +140,11 @@ describe("the recap of one board", () => {
         { seq: 22, thread: 1, slug: "main", author: "system", at_ms: SINCE + 95, text: budget.replace("\n", " ") },
       ],
     };
-    expect(recapOf({ events, members, facts: { working: 1, held: 0, due: 0, ran: true } })).toEqual(expected);
+    expect(recapOf({ events, members, facts: { ...QUIET, working: 1 } })).toEqual(expected);
     // The same from traces already cut to the window, as the store gives them.
     const cut = members.map((m) => ({ ...m, trace: traceSince(m.trace, SINCE) }));
     expect(cut.map((m) => m.trace.map((t) => t.seq))).toEqual([[1, 3, 4, 5, 6, 7, 8, 9], [1, 2, 3, 4, 5], []]);
-    expect(recapOf({ events, members: cut, facts: { working: 1, held: 0, due: 0, ran: true } })).toEqual(expected);
+    expect(recapOf({ events, members: cut, facts: { ...QUIET, working: 1 } })).toEqual(expected);
   });
 
   it("takes an event exactly at the window's start, and not one a millisecond before", () => {
@@ -216,6 +216,55 @@ describe("the recap of one board", () => {
 
     expect(state([...base, asks, [SINCE + 30, { type: "archived", by: "human" }]])).toBe("archived");
     expect(state([...base, asks, [SINCE + 30, { type: "archived", by: "human" }], [SINCE + 40, { type: "restored", by: "human" }]])).toBe("waits for you");
+  });
+
+  it("does not call a board finished while a job runs or its budget holds a run back", () => {
+    const base: [number, BoardEvent][] = [
+      [100, created()],
+      [110, member("lead", "orchestrator")],
+      [SINCE, post("human", 1, "run the long tests", ["lead"])],
+    ];
+    const state = (events: [number, BoardEvent][], facts: Partial<RecapFacts> = {}): string | undefined => recapOf({ events: log(events), facts: { ...QUIET, ...facts } })?.state;
+    const spawned: [number, BoardEvent] = [SINCE + 10, { type: "job_spawned", job: 1, owner: "lead", command: "npm test", cwd: "/w", pid: 4242, start: "1", log: "/w/job-1.log", foreground: false, timeout_ms: null }];
+    expect(state(base)).toBe("finished");
+    // The lead's run has ended and its job still runs: the job's end wakes the lead.
+    expect(state([...base, spawned])).toBe("working");
+    expect(state([...base, spawned, [SINCE + 20, { ...ended(1, "exited", 0), owner: "lead" }]])).toBe("finished");
+    // What waits for the human, and a hold, are said before it, as before a run that is due.
+    expect(state([...base, spawned, [SINCE + 20, post("lead", 1, "shall I go on?", ["human"])]])).toBe("waits for you");
+    expect(state([...base, spawned], { held: 1 })).toBe("on hold");
+
+    // At a spent budget no run is due, yet a member has a post to read: the board holds it back.
+    expect(state(base, { overBudget: 1 })).toBe("on hold");
+    expect(state(base, { overBudget: 1, working: 1 })).toBe("working");
+  });
+
+  it("takes a budget set again as the answer to the [budget] post", () => {
+    const base: [number, BoardEvent][] = [
+      [100, created()],
+      [110, member("lead", "orchestrator")],
+      [SINCE, post("human", 1, "go on", ["lead"])],
+      [SINCE + 10, { type: "budget_reached", limit_usd_micros: 1_000_000, spent_usd_micros: 1_200_000 }],
+      [SINCE + 11, post("system", 1, "[budget] This board's runs have cost $1.20 (list price) of its budget of $1.00. No new run starts; unread posts are kept.", ["human"])],
+    ];
+    const state = (events: [number, BoardEvent][], facts: Partial<RecapFacts> = {}): string | undefined => recapOf({ events: log(events), facts: { ...QUIET, ...facts } })?.state;
+    const raised: [number, BoardEvent] = [SINCE + 20, { type: "budget_set", usd_micros: 5_000_000, by: "human" }];
+    expect(state(base, { overBudget: 1 })).toBe("waits for you");
+    // The human answers it with `daemon board budget`, not with a post.
+    expect(state([...base, raised])).toBe("finished");
+    expect(state([...base, raised], { due: 1 })).toBe("working");
+    // A question a member asked meanwhile still waits, and so does the daemon's other alert.
+    expect(state([...base, [SINCE + 15, post("lead", 1, "which one?", ["human"])], raised])).toBe("waits for you");
+    expect(state([...base, [SINCE + 15, post("system", 1, "[health] @lead's run failed", ["human"])], raised])).toBe("waits for you");
+    // Spent again: the new post waits, and with it the old one.
+    const again: [number, BoardEvent][] = [
+      [SINCE + 30, { type: "budget_reached", limit_usd_micros: 5_000_000, spent_usd_micros: 5_100_000 }],
+      [SINCE + 31, post("system", 1, "[budget] This board's runs have cost $5.10 (list price) of its budget of $5.00.", ["human"])],
+    ];
+    expect(state([...base, raised, ...again])).toBe("waits for you");
+    // A post of the human in the thread answers it too, as it answers any other.
+    expect(state([...base, [SINCE + 20, post("human", 1, "stop here then")]], { overBudget: 0 })).toBe("finished");
+    expect(state([...base, [SINCE + 20, post("human", 1, "one more thing", ["lead"])]], { overBudget: 1 })).toBe("on hold");
   });
 
   it("quotes a post as one line of at most 200 characters", () => {

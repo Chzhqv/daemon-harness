@@ -4,7 +4,7 @@
  * handle's successor, the note a retire posts, and when a topic thread is archived. `BoardRuntime`
  * gathers the facts and acts on them.
  */
-import { ALL, GENERAL_THREAD, HUMAN, MAIN_THREAD, isMemberHandle, type Handle, type RetireReason } from "../proto/board.js";
+import { ALL, GENERAL_THREAD, HUMAN, MAIN_THREAD, isMemberHandle, type Handle, type PostView, type RetireReason } from "../proto/board.js";
 import type { BoardFold, FoldMember } from "./fold.js";
 
 /** A worker idle this long, with nothing holding it, is retired by the system. */
@@ -147,11 +147,12 @@ export function threadSettled(fold: BoardFold, thread: number): boolean {
 
 /**
  * Whether `thread` waits on the human: a post in it that wakes the human is newer than the last post
- * the human or a client wrote in it.
+ * the human or a client wrote in it. A post that `answered` holds for does not count: the human
+ * answered it in another way than with a post.
  */
-export function waitsOnHuman(fold: BoardFold, thread: number): boolean {
+export function waitsOnHuman(fold: BoardFold, thread: number, answered: (post: PostView) => boolean = () => false): boolean {
   const humanLike = (h: Handle): boolean => h === HUMAN || fold.members.get(h)?.permission === "client";
   let lastHuman = 0;
   for (const p of fold.posts) if (p.thread === thread && humanLike(p.author)) lastHuman = p.seq;
-  return fold.posts.some((p) => p.thread === thread && p.seq > lastHuman && !humanLike(p.author) && p.wake.includes(HUMAN));
+  return fold.posts.some((p) => p.thread === thread && p.seq > lastHuman && !humanLike(p.author) && p.wake.includes(HUMAN) && !answered(p));
 }

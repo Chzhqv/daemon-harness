@@ -1341,11 +1341,17 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     `tokens_in` is the input side: input, cache-read and cache-write tokens.
   - The state is the first of these that holds: `archived`; `working`, a member is in a run;
     `waits for you`, a post that wakes the human is newer than the last post of the human or a
-    client in its thread (`waitsOnHuman` in `retire.ts`, the rule the thread archive uses);
-    `on hold`, an active member is held at a usage limit (`Holds`); `working` again, a member has a
-    run still to come (`due`); `finished`, a run has started on the board at some time; else
-    `idle`. `BoardRuntime.recap` gathers the four facts no row of the window says (members in a
-    run, held, `due`, whether any trace has a row).
+    client in its thread (`waitsOnHuman` in `retire.ts`, the rule the thread archive uses; for
+    the recap alone the daemon's `[budget]` post no longer counts once a `budget_set` has followed
+    it, since that post is answered with `daemon board budget` and not with a post);
+    `on hold`, an active member is held at a usage limit (`Holds`), or the board's spent budget
+    holds a member's run back (`budget.waiting` of `BoardInfo`: `due` is 0 at a spent budget);
+    `working` again, a member has a run still to come (`due`) or a job still runs (its end wakes
+    its member); `finished`, a run has started on the board at some time; else `idle`. So
+    `finished` is never said of a board that `board wait` would still wait for, or that it would
+    leave with "held at its budget". `BoardRuntime.recap` gathers the five facts no row of the
+    window says (members in a run, held, `due`, held back by the budget, whether any trace has a
+    row).
   - `BoardStore.traceSince` reads of each trace only the rows of the window (`at_ms >= ?`) and
     that `run_started`, so the rest of a long trace is not parsed. Measured twice on a made-up
     board of 30,040 trace rows with 36 in the window: 170 and 183 ms to read and count the whole
@@ -2304,7 +2310,10 @@ the plugin is installed, and prints the version and commit it installed.
   open (`working`), then `finished`, then `archived`; a member held at a usage limit, its rows
   written to the store by hand and read by a hub that loads the board (`on hold`); the usage
   errors, exit 2; and that the fake model got no request, and no log a row, from any recap. A
-  member token is refused `board.recap` (`src/daemon/http.test.ts`).
+  member token is refused `board.recap` (`src/daemon/http.test.ts`). A board at its spent budget
+  with a run held back is `waits for you` at the daemon's notice, `on hold` once the human has
+  posted in the notice's thread, and `finished` after the budget is raised and the held run has
+  ended (`src/board/limits.test.ts`); a job that still runs is `working` (`recap.test.ts`).
 - `node scripts/baseline.mjs trivial|real|accuracy|accuracy-easy [--driver claude|daemon] [--model <m>]
   [--home <dir>] [--out <file>]`: runs one fixed board on a scratch daemon with its own home and
   port (7711), checks that the work was done, and prints the ledger with its shell line, then per
@@ -2476,3 +2485,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-25 | The desktop app lists what waits for the human ("Waiting for you", `board.attention` every 2 s): a click opens the post in its thread or, for a hold, the member's diary; "Seen" and "Seen all" call `board.seen`; each board's row and the window's title show the count. No change to the daemon |
 | 2026-12-25 | Tab completion: `daemon board restore` is offered the archived boards (`daemon __complete archived`), not the open ones; the script joins the pieces bash cuts a line into at `=`, `:` and `@` before it counts arguments, so a board id is offered after `--model a/b:free` and `--wake @w1`; the test also holds every flag the parser's source declares to the table, and each command line to refusing the flags the table does not give it |
 | 2026-12-25 | `daemon attention`: the `answer:` line leaves `--wake` out when the member that asked has been retired since (`from_retired` on each item), and `daemon attention clear <board>` says `not found` with exit 1 for a board that is not there |
+| 2026-12-25 | `daemon recap` no longer says `finished` of a board that has a run to come: one with a job that still runs is `working`, and one whose spent budget holds a run back is `on hold`. The daemon's `[budget]` post stops counting as `waits for you` once a budget has been set since |

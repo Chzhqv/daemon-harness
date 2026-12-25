@@ -107,6 +107,38 @@ describe("a board's budget", () => {
     expect(b.info().budget!.spent_usd_micros).toBe(b.ledger().total.cost_usd_micros);
   });
 
+  it("is in the recap's state: waits for you at the notice, on hold when a post answered it, and neither once it is raised", async () => {
+    const now = (b: BoardRuntime): string | undefined => b.recap(0)?.state;
+    const spend = async (): Promise<BoardRuntime> => {
+      const b = board("w1");
+      b.setBudget("human", 1_000_000);
+      fake.enqueue(paid(1.2));
+      tell(b, "w1", "first");
+      await until(() => settled(b, "w1") === 1 && b.info().working === 0, "the first run");
+      expect(now(b)).toBe("finished");
+      tell(b, "w1", "second");
+      await until(() => notices(b).length === 1, "the notice");
+      await quiet();
+      // The notice woke the human, and a run is held back.
+      expect(b.info()).toMatchObject({ working: 0, due: 0, budget: { held: true, waiting: 1 } });
+      expect(now(b)).toBe("waits for you");
+      return b;
+    };
+
+    // Answered with a post in the notice's thread: nothing waits for the human, and the run is still held.
+    const posted = await spend();
+    posted.post({ author: "human", thread: "main", body: "I will look at it tomorrow", wake: [] });
+    expect(posted.info()).toMatchObject({ working: 0, due: 0, budget: { held: true, waiting: 1 } });
+    expect(now(posted)).toBe("on hold");
+
+    // Answered with a budget: the notice no longer waits, and the held run starts and ends.
+    const raised = await spend();
+    fake.enqueue(paid(0.1));
+    raised.setBudget("human", 5_000_000);
+    await until(() => settled(raised, "w1") === 2 && raised.info().working === 0, "the held run");
+    expect(now(raised)).toBe("finished");
+  });
+
   it("lets a run that is under way end, though the board passes its budget meanwhile", async () => {
     const b = board("w1", "w2");
     b.setBudget("human", 500_000);
