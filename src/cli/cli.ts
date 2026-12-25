@@ -15,7 +15,7 @@ import { claudeSetup, claudeStatusLine, installClaude, removeClaude, SETUP_TARGE
 import { installService, removeService, serviceStatusLine } from "./service.js";
 import { connectDaemon } from "./connect.js";
 import { jobList, jobRead, jobStop } from "./jobs.js";
-import { bashCompletion, completeBoards } from "./completion.js";
+import { COMPLETE_LIMIT_MS, bashCompletion, completeBoards } from "./completion.js";
 
 const USAGE = `usage:
   daemon daemon run
@@ -792,7 +792,7 @@ export async function main(argv: string[], output: Output): Promise<number> {
       output.out(bashCompletion());
       return 0;
     case "complete":
-      return parsed.what === "boards" ? completeBoards(paths, output) : 0;
+      return parsed.what === "boards" || parsed.what === "archived" ? completeBoards(paths, output, COMPLETE_LIMIT_MS, parsed.what) : 0;
     case "setup": {
       const setup = claudeSetup(paths);
       if (parsed.target === null) {

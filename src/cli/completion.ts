@@ -1,9 +1,11 @@
 /**
  * Tab completion for the `daemon` command. One table lists every command line the CLI takes: its
  * words, its flags, and which positional is a board id. `daemon completion bash` prints a script
- * written from the table. `completion.test.ts` holds the table to the parser and to the usage text,
- * so a command or a flag cannot change in one of the three only. A board id is read when Tab is
- * pressed, through the hidden `daemon __complete boards`.
+ * written from the table. `completion.test.ts` holds the table to the usage text and to the parser:
+ * a command line or a flag of the usage text, and a flag of the parser, cannot change without the
+ * table. (A command that the parser alone takes, named in neither, is what it cannot see.) A board
+ * id is read when Tab is pressed, through the hidden `daemon __complete boards` or, for `board
+ * restore`, `daemon __complete archived`.
  */
 import type { StatePaths } from "../paths.js";
 import { formatBoardId } from "../proto/board.js";
@@ -32,7 +34,12 @@ export interface CommandLine {
   flags: readonly Flag[];
   /** Which positional is a board id, counted from 0. Left out when none is. */
   board?: number;
+  /** That board is an archived one (`board restore`): the others are not offered. */
+  archived?: true;
 }
+
+/** What `daemon __complete <what>` can list: the boards that are open, or the archived ones. */
+export type BoardSet = "boards" | "archived";
 
 /**
  * One row of the table. `words` are separated by spaces, and so are `flags`: `--json` takes
@@ -72,7 +79,7 @@ export const COMMAND_LINES: readonly CommandLine[] = [
   line("board new", "--cwd=<dir> --model= --driver=daemon|claude --title= --no-lead"),
   line("board list", "--all --json"),
   onBoard("board archive"),
-  onBoard("board restore"),
+  { ...onBoard("board restore"), archived: true },
   onBoard("board show", "--posts= --json"),
   onBoard("board watch", "--after= --json --no-follow"),
   onBoard("board wait", "--timeout="),
@@ -99,10 +106,17 @@ export const COMMAND_LINES: readonly CommandLine[] = [
 
 /**
  * The bash completion script, written from the table. It is plain bash: the only program it runs
- * is `daemon __complete boards`. Every variable is set before it is read, so it works under `set
- * -u`, and an empty array is read as bash 4.4 and later allow. It leaves out what zsh's
- * `bashcompinit` does not have (`mapfile`, an unquoted variable split into words); `compopt`,
- * which zsh may lack, is called for a folder only and its failure is ignored. Only bash is tested.
+ * is `daemon __complete boards` (or `archived`). Every variable is set before it is read, so it
+ * works under `set -u`, and an empty array is read as bash 4.4 and later allow. It leaves out what
+ * zsh's `bashcompinit` does not have (`mapfile`, an unquoted variable split into words);
+ * `compopt`, which zsh may lack, is called for a folder only and its failure is ignored. Only bash
+ * is tested.
+ *
+ * Bash hands the function the line cut at `=`, `:` and `@` as well as at blanks (its
+ * `COMP_WORDBREAKS`): `--model a/b:free` comes as `--model`, `a/b`, `:`, `free`, and `--wake=@w1`
+ * as `--wake`, `=@`, `w1`. The script first puts the pieces together again by where they stand in
+ * `COMP_LINE`, so that it counts arguments as the CLI does. A reply takes the place of the last
+ * piece only, so nothing is offered while the cursor is in an argument cut at `:` or `@`.
  */
 export function bashCompletion(): string {
   // What may follow each run of words: after `board`, its subcommands; after nothing, the commands.
@@ -127,6 +141,7 @@ export function bashCompletion(): string {
       ...(flags.length > 0 ? [`flags=(${flags.map((f) => f.name).join(" ")})`] : []),
       ...(valued.length > 0 ? [`valued=" ${valued.map((f) => f.name).join(" ")} "`] : []),
       ...(l?.board !== undefined ? [`board=${l.board}`] : []),
+      ...(l?.archived === true ? ["which=archived"] : []),
     ];
     if (sets.length > 0) arms.push(`      "${run}") ${sets.join(" ")} ;;`);
   }
@@ -143,37 +158,56 @@ export function bashCompletion(): string {
 # write it again after an update.
 
 _daemon() {
-  local cur="\${COMP_WORDS[COMP_CWORD]-}" cmd="" word="" flag="" valued="" board=-1 i=1 npos=0 over=0 found=0 dir=0
-  local -a subs flags offer
-  offer=()
+  local cur="\${COMP_WORDS[COMP_CWORD]-}" cmd="" word="" flag="" valued="" which="" board=-1 i=0 at=0 last=0 npos=0 over=0 found=0 dir=0
+  local -a subs flags offer args
+  offer=() args=()
   COMPREPLY=()
+
+  # Bash cuts the line at = : and @ as well as at blanks. Its pieces, up to the one the cursor is
+  # on, are put together again as they stand in the line: two with nothing between them are one
+  # argument, as the CLI will get it.
+  for (( i = 0; i <= COMP_CWORD; i++ )); do
+    word="\${COMP_LINE:at}"
+    word="\${word%%[![:space:]]*}"
+    at=$((at + \${#word}))
+    # Pieces that are not the line's: nothing is known about the arguments, so nothing is offered.
+    [[ "\${COMP_LINE:at:\${#COMP_WORDS[i]}}" == "\${COMP_WORDS[i]}" ]] || return 0
+    if (( i > 0 && \${#word} == 0 )); then
+      args[\${#args[@]} - 1]+="\${COMP_WORDS[i]}"
+    else
+      args+=("\${COMP_WORDS[i]}")
+    fi
+    at=$((at + \${#COMP_WORDS[i]}))
+  done
+  last=$((\${#args[@]} - 1))
+  i=1
 
   # The command's words. Each run of words is looked up, and the next word joins it while it is
   # one of its subcommands.
   while :; do
-    subs=() flags=() valued="" board=-1
+    subs=() flags=() valued="" board=-1 which=boards
     case "$cmd" in
 ${arms.join("\n")}
     esac
-    (( i < COMP_CWORD )) || break
+    (( i < last )) || break
     found=0
     for word in "\${subs[@]}"; do
-      [[ $word == "\${COMP_WORDS[i]}" ]] && found=1
+      [[ $word == "\${args[i]}" ]] && found=1
     done
     (( found )) || break
-    cmd="\${cmd:+$cmd }\${COMP_WORDS[i]}"
+    cmd="\${cmd:+$cmd }\${args[i]}"
     i=$((i + 1))
   done
   # A word before the cursor that is no subcommand is an argument: no subcommand follows it.
-  (( i < COMP_CWORD )) && subs=()
+  (( i < last )) && subs=()
 
-  # The arguments before the cursor, read as the CLI reads them: a bare -- ends the flags, and a
-  # flag that takes a value takes the next word. Bash gives --flag=value as three words.
-  while (( i < COMP_CWORD )); do
-    word="\${COMP_WORDS[i]}"
+  # The arguments before the cursor, read as the CLI reads them: a bare -- ends the flags, a flag
+  # that takes a value takes the next argument, and --flag=value is one argument.
+  while (( i < last )); do
+    word="\${args[i]}"
     i=$((i + 1))
     if [[ -n $flag ]]; then
-      [[ $word == "=" ]] || flag=""
+      flag=""
     elif (( over )) || [[ $word != -* || $word == "-" ]]; then
       npos=$((npos + 1))
     elif [[ $word == "--" ]]; then
@@ -183,10 +217,22 @@ ${arms.join("\n")}
     fi
   done
 
-  if [[ -n $flag ]]; then
+  # The argument the cursor is on. As --flag=value it is that flag's value: bash gives the = as
+  # a piece of its own, or the value typed so far.
+  word="\${args[last]}"
+  if [[ -z $flag ]] && (( over == 0 )) && [[ $word == --*=* && $valued == *" \${word%%=*} "* ]]; then
+    flag="\${word%%=*}"
+    word="\${word#*=}"
+    [[ $cur == "=" ]] && cur=""
+  fi
+
+  if [[ $word != "$cur" ]]; then
+    # The cursor is in an argument that bash cut at a : or an @. A reply would take the place of
+    # its last piece only, so none is given.
+    return 0
+  elif [[ -n $flag ]]; then
     # The cursor is on a flag's value. A closed set of values is offered, and for a folder the
     # folder names, which bash then writes as it writes file names (a / after one, a space quoted).
-    [[ $cur == "=" ]] && cur=""
     case "$cmd $flag" in
 ${choices.join("\n")}
     esac
@@ -203,8 +249,9 @@ ${choices.join("\n")}
       offer=("\${flags[@]}")
     fi
   elif (( npos == board )); then
-    # A board id: the open boards, asked of the daemon now. It prints nothing when none runs.
-    offer=($(daemon __complete boards 2>/dev/null))
+    # A board id: the open boards (the archived ones, for a command on those), asked of the
+    # daemon now. It prints nothing when none runs.
+    offer=($(daemon __complete "$which" 2>/dev/null))
   else
     offer=("\${subs[@]}")
   fi
@@ -220,12 +267,13 @@ complete -F _daemon daemon`;
 
 /**
  * `daemon __complete boards`: the ids of the boards that are not archived, one a line, for the
- * completion script. It runs at every Tab on a board id, so it asks the daemon once and tries
- * nothing twice. It says nothing when that fails and still exits 0: an error would be printed
- * into the line the user is typing. A daemon that takes the connection and does not answer within
+ * completion script; `daemon __complete archived`: those of the archived ones, for `board
+ * restore`. It runs at every Tab on a board id, so it asks the daemon once and tries nothing
+ * twice. It says nothing when that fails and still exits 0: an error would be printed into the
+ * line the user is typing. A daemon that takes the connection and does not answer within
  * `limitMs` is hung up on, so a press of Tab never waits longer than that.
  */
-export async function completeBoards(paths: StatePaths, output: Output, limitMs = COMPLETE_LIMIT_MS): Promise<number> {
+export async function completeBoards(paths: StatePaths, output: Output, limitMs = COMPLETE_LIMIT_MS, which: BoardSet = "boards"): Promise<number> {
   try {
     const socket = await connectUnix(paths.socket);
     // Closing the socket fails the call that waits on it.
@@ -234,7 +282,7 @@ export async function completeBoards(paths: StatePaths, output: Output, limitMs 
       const { client } = await openSession(socket);
       try {
         const { boards } = await client.call("board.list", {});
-        for (const b of boards) if (!b.archived) output.out(formatBoardId(b.id));
+        for (const b of boards) if ((b.archived === true) === (which === "archived")) output.out(formatBoardId(b.id));
       } finally {
         client.close();
       }
