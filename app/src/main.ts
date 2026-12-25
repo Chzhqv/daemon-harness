@@ -5,15 +5,11 @@
  */
 import "./style.css";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Daemon, loadConnection, RpcError, type AttentionItem, type BoardGet, type BoardInfo, type Connection, type LinkState, type LiveNote, type MemberInfo, type PostView } from "./api.ts";
-import { $, h } from "./dom.ts";
-import { pickFolder } from "./folders.ts";
-import { attentionByBoard, attentionLine, attentionNote, baseName, clock, count, nowNote, postsWaiting, replyWake, runOpen, type NowNote, seenThrough, selectClick, tokensOf, costOf, defaultWake, modelLabel, money, traceLines, windowTitle } from "./view.ts";
-import { Daemon, loadConnection, RpcError, type BoardGet, type BoardInfo, type BoardLedger, type Connection, type JobLog, type JobView, type LinkState, type LiveNote, type MemberInfo, type PostView } from "./api.ts";
+import { Daemon, loadConnection, RpcError, type AttentionItem, type BoardGet, type BoardInfo, type BoardLedger, type Connection, type JobLog, type JobView, type LinkState, type LiveNote, type MemberInfo, type PostView } from "./api.ts";
 import { $, h } from "./dom.ts";
 import { pickFolder } from "./folders.ts";
 import { costPanel, jobsPanel, put, tabBar, type JobsRead, type LedgerRead, type OpenLog } from "./panels.ts";
-import { alreadyEnded, baseName, clock, count, ledgerDue, LOG_LINES, nowNote, runningJobs, runOpen, type NowNote, selectClick, type Tab, tokensOf, costOf, defaultWake, modelLabel, money, traceLines } from "./view.ts";
+import { alreadyEnded, attentionByBoard, attentionLine, attentionNote, baseName, clock, count, ledgerDue, LOG_LINES, nowNote, postsWaiting, replyWake, runningJobs, runOpen, type NowNote, seenThrough, selectClick, type Tab, tokensOf, costOf, defaultWake, modelLabel, money, traceLines, windowTitle } from "./view.ts";
 
 // ------------------------------------------------------------ state
 
@@ -537,6 +533,7 @@ async function readNotes(board: number, members: readonly MemberInfo[]): Promise
 async function refresh(): Promise<void> {
   try {
     const id = state.boardId;
+    void readJobs();
     // The boards and what waits are read whatever board is open, and whether or not it can be
     // read: a board made elsewhere, or a question on another board, shows with none open too.
     const [data, list, waiting] = await Promise.all([
@@ -550,14 +547,7 @@ async function refresh(): Promise<void> {
     await readNotes(id, data.members).catch(() => undefined);
     if (id !== state.boardId || state.data === null) return;
     state.data = { ...state.data, board: data.board, members: data.members, threads: data.threads };
-    void readJobs();
-    const [data, list] = await Promise.all([daemon.call<BoardGet>("board.get", { board: id, posts: 0 }), daemon.call<{ boards: BoardInfo[] }>("board.list")]);
-    await readNotes(id, data.members).catch(() => undefined);
-    if (id !== state.boardId || state.data === null) return;
-    state.data = { ...state.data, board: data.board, members: data.members, threads: data.threads };
     if (data.board.working > 0) tabs.worked = true;
-    state.boards = list.boards.sort((a, b) => b.updated_ms - a.updated_ms);
-    renderBoards();
     renderThreads();
     renderBoardActions();
     if (state.diary === null) renderMembers();

@@ -1,10 +1,12 @@
 /** Phase I: the app's pure helpers (what the diary and panels show). */
 import { describe, expect, it } from "vitest";
-import type { AttentionItem } from "./api.ts";
-import { ago, attentionByBoard, attentionLine, attentionNote, baseName, clock, costOf, count, crumbs, defaultWake, filterFolders, modelLabel, money, nowNote, oneLine, postsWaiting, replyWake, runOpen, seenThrough, selectClick, tokensOf, traceLines, windowTitle } from "./view.ts";
-import type { BoardLedger, JobView, LedgerRun, LedgerTotals } from "./api.ts";
+import type { AttentionItem, BoardLedger, JobView, LedgerRun, LedgerTotals } from "./api.ts";
 import {
+  ago,
   alreadyEnded,
+  attentionByBoard,
+  attentionLine,
+  attentionNote,
   baseName,
   budgetLine,
   clock,
@@ -27,16 +29,20 @@ import {
   money,
   nowNote,
   oneLine,
+  postsWaiting,
+  replyWake,
   runningJobs,
   runOpen,
   runRow,
   runRows,
+  seenThrough,
   selectClick,
   share,
   tabLabel,
   TABS,
   tokensOf,
   traceLines,
+  windowTitle,
 } from "./view.ts";
 
 describe("traceLines", () => {
@@ -227,6 +233,9 @@ describe("what waits for the human", () => {
     expect(windowTitle(0, "Daemon")).toBe("Daemon");
     expect(windowTitle(1, "Daemon")).toBe("(1) daemon");
     expect(windowTitle(12, "Daemon")).toBe("(12) daemon");
+  });
+});
+
 // What the daemon returns, as small as a test needs it.
 const totals = (over: Partial<LedgerTotals> = {}): LedgerTotals => ({ runs: 0, calls: 0, input: 0, cache_read: 0, cache_write: 0, output: 0, cost_usd_micros: 0, duration_ms: 0, ...over });
 const sum = (over: Partial<LedgerTotals & { errors: number; interrupted: number; held: number }> = {}): BoardLedger["total"] => ({ ...totals(), errors: 0, interrupted: 0, held: 0, ...over });

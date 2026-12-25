@@ -95,6 +95,8 @@ export interface AttentionItem {
   text: string;
   /** For a hold: when the member goes on by itself; null when that is not known, or it is a post. */
   resumes_ms: number | null;
+}
+
 /** The sum of a member's runs, or of the board's, in the ledger. */
 export interface LedgerTotals {
   runs: number;

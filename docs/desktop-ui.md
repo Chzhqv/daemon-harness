@@ -69,10 +69,6 @@ and stop its jobs, without a terminal.
   mark cannot be taken back. A member on hold cannot be marked seen: it stays until its hold ends.
 - **A post opened from the list must be loaded.** The app loads a board's newest 500 posts. A click
   on an older post that waits opens its board and thread and says that the post is not loaded.
-- **Job events are not shown.** A member's commands arrive on the board's live view as `job_*`
-  events (start, move to the background, stop, end). The feed shows posts only, and a job event
-  does not make the app re-read the board.
-  open board is re-read every 2 s.
 - **Job events are not shown in the feed.** A member's commands arrive on the board's live view as
   `job_*` events (start, move to the background, stop, end). The feed shows posts only, and a job
   event does not make the app re-read the board. While the Jobs tab is open, it makes the app
