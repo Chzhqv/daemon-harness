@@ -3,7 +3,7 @@
  * is `runDaemon` from the built dist/, in its own process, with only PATH and HOME in its environment.
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -16,6 +16,7 @@ import { code } from "../proto/rpc.js";
 import { RpcError } from "../rpc/error.js";
 import { RpcClient } from "../rpc/client.js";
 import { connectUnix } from "../rpc/unix.js";
+import { INHIBIT_ARGV, fakeInhibit, groupOf, inhibitStarts } from "../../test/helpers/fake-inhibit.js";
 import { startFakeModel, type FakeModel } from "../../test/helpers/fake-model.js";
 
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
@@ -107,12 +108,12 @@ async function makeEnv(): Promise<Env> {
 
 function startDaemon(
   env: Env,
-  options: { script?: string; stdout?: "collect" | "pipe-only" } = {},
+  options: { script?: string; stdout?: "collect" | "pipe-only"; path?: string } = {},
 ): Daemon {
   const proc = spawn(process.execPath, ["--input-type=module", "-e", options.script ?? DEFAULT_SCRIPT], {
     detached: true,
     cwd: env.home,
-    env: { PATH, HOME: env.home },
+    env: { PATH: options.path ?? PATH, HOME: env.home },
     stdio: ["ignore", "pipe", "pipe"],
   });
   const daemon = {
@@ -707,5 +708,82 @@ describe("runDaemon in a real process", { timeout: 90_000 }, () => {
     const [, before, after] = (line as string).match(/^second 0 (\[[^\]]*\])(\[[^\]]*\])$/) ?? [];
     expect(after).toBe(before);
     expect(readdirSync(env.paths.stateDir)).not.toContain("daemon.sock");
+  });
+
+  // ---------------------------------------------------------------- [power] keep_awake
+
+  /**
+   * Starts a daemon with `[power] keep_awake = true` whose `systemd-inhibit` is the test's script,
+   * first on its PATH, and a board whose lead runs what the test has scripted. Returns once the
+   * inhibitor is held, with the pid the script recorded: the process that became `cat`.
+   */
+  async function startHolding(env: Env): Promise<{ daemon: Daemon; client: RpcClient; inhibitor: number }> {
+    appendFileSync(join(env.home, ".daemon", "config.toml"), "\n[power]\nkeep_awake = true\n");
+    const bin = join(env.home, "bin");
+    const calls = join(env.home, "inhibit-calls");
+    fakeInhibit(bin, calls);
+    const daemon = startDaemon(env, { path: `${bin}:${PATH}` });
+    const client = await waitReady(env, daemon);
+    await waitFor("the setting to be read", async () => (await client.call("daemon.status", {})).keep_awake === "idle");
+    expect(inhibitStarts(calls)).toEqual([]);
+    await client.call("board.create", { cwd: env.work, lead: true, text: "run it" });
+    // The daemon looks every 2 s whether work is under way.
+    await waitFor("the inhibitor to be held", async () => (await client.call("daemon.status", {})).keep_awake === "holding");
+    const starts = inhibitStarts(calls);
+    for (const s of starts) extraPids.push(s.pid);
+    expect(starts.map((s) => s.args)).toEqual([INHIBIT_ARGV]);
+    const inhibitor = starts[0]?.pid ?? 0;
+    expect(groupOf(inhibitor)).toEqual(["cat"]);
+    return { daemon, client, inhibitor };
+  }
+
+  const powerLines = (env: Env): string[] =>
+    readFileSync(env.paths.log, "utf8")
+      .split("\n")
+      .filter((l) => l !== "")
+      .map((l) => (JSON.parse(l) as { msg: string }).msg)
+      .filter((m) => m.startsWith("power:") || m === "stopped");
+
+  it("keep_awake: a daemon killed with SIGKILL while a member is in a run leaves no inhibitor, with no daemon left to release it", async () => {
+    const env = await makeEnv();
+    // The member's run stays open: the model never finishes its answer.
+    env.fake.enqueue({ text: "never said", hold: new Promise<void>(() => undefined) });
+    const { daemon, client, inhibitor } = await startHolding(env);
+    expect((await client.call("daemon.status", {})).members_working).toBe(1);
+
+    process.kill(daemon.pid, "SIGKILL");
+    expect(await daemon.exited).toEqual({ code: null, signal: "SIGKILL" });
+    // Nobody is left to close the pipe but the kernel: `cat` reads the end of its input and goes.
+    await waitFor("the inhibitor and its cat to be gone", () => groupOf(inhibitor).length === 0, 5_000);
+    expect(powerLines(env)).toEqual(["power: keeping the computer awake while members work"]);
+  });
+
+  it("keep_awake: a command started while the inhibitor is held does not hold its pipe: the daemon is killed, the command runs on, and the inhibitor is gone", async () => {
+    const env = await makeEnv();
+    let go: () => void = () => undefined;
+    env.fake.enqueue(
+      { toolCalls: [{ id: "c1", name: "shell", arguments: { command: gatedCommand(env.gates) } }], hold: new Promise<void>((resolve) => (go = resolve)) },
+      { text: "all done" },
+    );
+    const { daemon, inhibitor } = await startHolding(env);
+    go(); // only now does the member start its command
+    await waitFor("the gated command to start", () => started(env));
+    const command = gatePid(env);
+
+    process.kill(daemon.pid, "SIGKILL");
+    await daemon.exited;
+    await waitFor("the inhibitor and its cat to be gone", () => groupOf(inhibitor).length === 0, 5_000);
+    expect(alive(command)).toBe(true); // orphaned and still running: it was never what kept the pipe open
+  });
+
+  it("keep_awake: the daemon's stop releases the inhibitor before the process exits", async () => {
+    const env = await makeEnv();
+    env.fake.enqueue({ text: "never said", hold: new Promise<void>(() => undefined) });
+    const { daemon, inhibitor } = await startHolding(env);
+
+    process.kill(daemon.pid, "SIGTERM");
+    expect(await daemon.exited).toEqual({ code: 0, signal: null });
+    expect(groupOf(inhibitor)).toEqual([]); // gone already when the daemon is: nothing was left to the kernel
+    expect(powerLines(env)).toEqual(["power: keeping the computer awake while members work", "power: released", "stopped"]);
   });
 });
