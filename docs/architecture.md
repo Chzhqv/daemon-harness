@@ -1478,7 +1478,11 @@ section 10). Only the human sets one; no member has a tool for it.
 - **Posted.** The board's timer (section 5, step 2) is set for the nearest slot too. At each
   schedule, after the waits, `#fireLaters` reads the wall clock and makes each later post whose slot
   has come, soonest first. A timer that a change of the clock brought early finds nothing due and
-  is set again. The post goes through the checks and the write of `post()` itself (`#checkPost`,
+  is set again. While a later post is open the timer is set at most a minute ahead
+  (`LATER_CHECK_MS`): a timer counts only the time the machine was awake, so after a suspend, or a
+  step forward of the wall clock, one set for the whole way would be that much late. The slot is
+  then made within a minute. An interval is a fixed length of time (`every_ms`), not a time of
+  day: a post every `1d` moves by an hour on the local clock when the clocks change. The post goes through the checks and the write of `post()` itself (`#checkPost`,
   `#writePost`), as the human with the stored thread, text and wake list: it wakes its members at
   once, adds them to the thread and reopens an archived thread, as a post made by hand does.
   `posted` and `later_fired` are written in one transaction, with `thread_reopened` before them when
@@ -1496,7 +1500,11 @@ section 10). Only the human sets one; no member has a tool for it.
   - A spent budget holds runs back, not posts: the post is made, and the run it wakes waits for the
     budget.
   - A later post that `post()` would refuse at its time is cancelled by the system, also one that
-    repeats. Today that is one case: a member in its wake list has retired. `later_cancelled` (by
+    repeats. Today that is one case: a member in its wake list has retired. That includes the
+    idle retire: an open later post is no reason to keep a worker (it is not among the idle
+    facts), so a worker that is quiet for the idle window before the slot is retired, and the
+    later post that wakes it is cancelled at its time. A lead is never retired as idle.
+    `later_cancelled` (by
     `system`) and a `[later]` post in `#general` that wakes the human are one transaction; the post
     names the later post, its thread and the reason, and not its text, which may be of a thread
     that not everyone is in. It is a notice to the human as any post that wakes them (Notices,

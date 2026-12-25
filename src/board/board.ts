@@ -234,6 +234,12 @@ export const LATER_EVERY_MIN_MS = 60_000;
  * between the look and the setting of the timer) is looked at again after this long, not at once.
  */
 export const LATER_RETRY_MS = 1_000;
+/**
+ * While a later post is open, the board's timer is set no further ahead than this, and reads the
+ * clock again when it fires. A timer counts the time the machine was awake: after a suspend, or a
+ * step forward of the wall clock, one set for the whole way to the slot would fire that much late.
+ */
+export const LATER_CHECK_MS = 60_000;
 
 /** What the board's timer is set for when it is set for nothing (`#timerAt`). */
 const NO_TIMER: Readonly<{ wall: number; mono: number }> = { wall: Infinity, mono: Infinity };
@@ -2372,13 +2378,15 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
     this.#timerAt = { wall, mono };
     if ((wall === Infinity && mono === Infinity) || this.#stopping) return;
     // The earlier of the two, each from its own clock's now. A timer longer than Node's limit would
-    // fire at once; one that fires early only sets the next.
+    // fire at once; one that fires early only sets the next. With a later post open it is short
+    // (`LATER_CHECK_MS`), so the slot is not missed by the time a suspended machine did not count.
     const ms = Math.min(wall - Date.now(), mono - performance.now());
+    const most = this.fold.laters.size > 0 ? LATER_CHECK_MS : 2 ** 31 - 1;
     this.#timer = setTimeout(() => {
       this.#timer = undefined;
       this.#timerAt = NO_TIMER;
       this.schedule();
-    }, Math.min(Math.max(0, ms), 2 ** 31 - 1));
+    }, Math.min(Math.max(0, ms), most));
     this.#timer.unref();
   }
 

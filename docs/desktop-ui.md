@@ -96,6 +96,11 @@ every member, without a terminal.
   dossier: the app then shows the pins among the loaded posts.
 - **A member's diary** shows the dossier it was given as "Read dossier: …", the diary's line for a
   context it has no label of its own for.
+- **Later posts are not shown.** The app has no view of the open later posts (`daemon later`) and
+  no control to set or cancel one. `later_set`, `later_fired` and `later_cancelled` make the app
+  re-read the board, like other board events but posts and jobs, with no line in the feed. The
+  post made of a later post is an ordinary post of the human, and the `[later]` notice of one that
+  was cancelled is a system post in `#general`.
 - **Retiring takes two clicks** ("Retire", then "Sure?"), so a slip does not stop an agent.
 - **A client is shown as a worker.** The human's own Claude Code session on a board is a member
   with `permission: "client"` and no driver. The members panel has no label for it: it shows a
@@ -168,3 +173,4 @@ every member, without a terminal.
 | 2026-12-25 | The right column has tabs: `Members`, `Cost` (the board's ledger from `board.cost`: the total with the budget, a card a member, the newest 50 runs) and `Jobs` (`job.list`, the end of a job's log from `job.read`, **Stop** in two clicks with `job.stop`); the Jobs tab's label counts the running jobs. No daemon change. The self-test does not walk the two new tabs |
 | 2026-12-25 | A search field in the top bar: what `daemon search` finds (`board.search`), with the matches marked; a result opens its board and thread with the post in view. No daemon change. The self-test has no step for it |
 | 2026-12-25 | The dossier is shown: **Pinned (n)** above the threads lists the pinned posts of the whole board; a post carries a `pinned` badge and links to the post it answers, replaces or was replaced by; **Pin** and **Unpin** on a post (`board.pin`). `board.get` gives the dossier when asked (`dossier: true`). The self-test has no step for it |
+| 2026-12-25 | Later posts (`daemon post --in`, `--at`, `--every`; `later_set`, `later_fired`, `later_cancelled`) are not shown in the app: no view of the open ones and no control; the events make it re-read the board. No app change |

@@ -18,7 +18,7 @@ import { NO_WAKE_DELAY } from "../../test/helpers/wake-delay.js";
 import type { ResolvedModel } from "../config.js";
 import { statePaths, type StatePaths } from "../paths.js";
 import type { BoardEnvelope, BoardEvent } from "../proto/board.js";
-import { BoardError, LATER_EVERY_MIN_MS, LATER_MAX, LATER_RETRY_MS, type BoardRuntime, type Notice } from "./board.js";
+import { BoardError, LATER_CHECK_MS, LATER_EVERY_MIN_MS, LATER_MAX, LATER_RETRY_MS, type BoardRuntime, type Notice } from "./board.js";
 import { BoardHub } from "./hub.js";
 import { BoardStore } from "./store.js";
 
@@ -226,6 +226,19 @@ describe("A. a later post is made at its time", () => {
     expect(fires(b)).toEqual([]);
     await advance(1);
     expect(fires(b)).toEqual([{ later: 1, slot: due, at: due, body: "on time" }]);
+  });
+
+  it("after a suspend, or a step forward of the wall clock, past its time it is made within a minute: the timer is never set further ahead than that", async () => {
+    const b = quietBoard();
+    const due = T0 + 10 * HOUR;
+    b.later({ by: "human", thread: "general", body: "after the night", dueMs: due });
+    await turn();
+    // The machine sleeps for eleven hours: the wall clock is past the slot, and no timer counted that time.
+    vi.setSystemTime(T0 + 11 * HOUR);
+    await advance(LATER_CHECK_MS - 1);
+    expect(fires(b)).toEqual([]);
+    await advance(1);
+    expect(fires(b)).toEqual([{ later: 1, slot: due, at: T0 + 11 * HOUR + LATER_CHECK_MS, body: "after the night" }]);
   });
 });
 

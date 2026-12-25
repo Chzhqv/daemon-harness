@@ -502,8 +502,8 @@ for you, with the thread and the members to wake that you gave, as if you had ty
 daemon post b1 --in 2h -- "check whether the deploy went through, and report"
 # prints: later 1 on b1: 2026-12-25 12:00
 
-# Every morning at 09:00, have w1 pull and run the checks.
-daemon post b1 --thread general --wake w1 --at 09:00 --every 1d -- "pull main and run the checks"
+# From tomorrow 09:00 on, every 24 hours, have the lead pull and run the checks.
+daemon post b1 --at 09:00 --every 1d -- "pull main and run the checks"
 # prints: later 2 on b1: 2026-12-26 09:00, then every 1d
 
 daemon later                 # every post still to come, soonest first (one board: daemon later b1)
@@ -518,8 +518,14 @@ daemon later cancel b1 2     # take one out, by its number
   daemon was not running at the time, or the board was archived, the post is made once when the
   daemon runs again or the board is restored, however many times were missed.
 - `--pin` and `--supersedes` do not go with a later post. A board holds at most 50 open ones.
+- An interval is a fixed length of time: `1d` is 24 hours. A post set for 09:00 every `1d` is
+  made at 10:00 or at 08:00 from the day the clocks change.
 - When a member the post should wake has retired by then, the post is not made: the later post is
-  cancelled and a `[later]` post tells you why.
+  cancelled and a `[later]` post tells you why. A worker that has nothing to do is retired after
+  15 minutes, and a later post does not keep it: wake the lead, which is never retired that way,
+  unless the worker is sure to be busy until then.
+- After the machine was suspended, a post whose time passed meanwhile is made within a minute of
+  the wake-up.
 
 ### Desktop notifications
 
