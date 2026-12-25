@@ -3,7 +3,7 @@
  * Exit codes: 0 fine, 1 refused or failed, 2 usage or the daemon cannot be reached.
  */
 import type { StatePaths } from "../paths.js";
-import { formatBoardId, type BoardId, type BoardLedger } from "../proto/board.js";
+import { formatBoardId, type BoardId, type BoardLedger, type Recap } from "../proto/board.js";
 import { nativeParts } from "../proto/events.js";
 import { notify } from "../proto/rpc.js";
 import { NO_DAEMON_MESSAGE, NoDaemon, connectDaemon } from "./connect.js";
@@ -282,6 +282,56 @@ export async function boardCost(paths: StatePaths, opts: { board: BoardId; json:
     const { ledger } = await client.call("board.cost", { board: opts.board });
     if (opts.json) output.out(JSON.stringify(ledger));
     else for (const line of renderLedger(ledger)) output.out(line);
+    return 0;
+  });
+}
+
+/** `1 run`, `2 runs`. */
+const plural = (n: number, one: string): string => `${thousands(n)} ${one}${n === 1 ? "" : "s"}`;
+
+/** A time as the recap says it: local, "2026-12-25 07:42". */
+function localTime(ms: number): string {
+  const d = new Date(ms);
+  const two = (n: number): string => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
+}
+
+/**
+ * The recap as text: one block per board (its id, state now and title, then one line per kind of
+ * fact that has a count above 0, the last post of a member and the daemon's `[health]` and
+ * `[budget]` posts), and a last line with the sums. With no board in the window, one line says so.
+ */
+export function renderRecap(r: Recap, opts: { hours: number; board?: BoardId }): string[] {
+  const window = `the last ${opts.hours} ${opts.hours === 1 ? "hour" : "hours"}`;
+  if (r.boards.length === 0) return [`nothing happened on ${opts.board !== undefined ? formatBoardId(opts.board) : "any board"} in ${window}`];
+  const lines: string[] = [];
+  for (const b of r.boards) {
+    lines.push(`${formatBoardId(b.board)}  ${b.state}  ${b.title ?? ""}`.trimEnd());
+    if (b.posts.you + b.posts.members + b.posts.system > 0) lines.push(`  posts: ${b.posts.you} by you, ${b.posts.members} by members, ${b.posts.system} by the daemon`);
+    const ends = (["done", "error", "interrupted", "held"] as const).filter((k) => b.runs[k] > 0).map((k) => `${b.runs[k]} ${k}`);
+    if (b.runs.started > 0 || ends.length > 0) lines.push(`  runs: ${b.runs.started} started; ended: ${ends.length > 0 ? ends.join(", ") : "none"}`);
+    if (b.calls > 0 || b.cost_usd_micros > 0) lines.push(`  model: ${plural(b.calls, "call")}, ${thousands(b.tokens_in)} tokens in, ${thousands(b.tokens_out)} out, ${dollars(b.cost_usd_micros)}`);
+    if (b.jobs.ended > 0) lines.push(`  jobs: ${b.jobs.ended} ended, ${b.jobs.failed} with a non-zero exit code, ${b.jobs.timed_out} stopped at their time limit`);
+    const made = [
+      ...(b.members.added + b.members.retired > 0 ? [`members: ${b.members.added} added, ${b.members.retired} retired`] : []),
+      ...(b.threads > 0 ? [`threads: ${b.threads} created`] : []),
+    ];
+    if (made.length > 0) lines.push(`  ${made.join("; ")}`);
+    if (b.last_post !== null) lines.push(`  last post: ${localTime(b.last_post.at_ms)} @${b.last_post.author} in #${b.last_post.slug}: ${b.last_post.text}`);
+    for (const a of b.alerts) lines.push(`  ${localTime(a.at_ms)} in #${a.slug}: ${a.text}`);
+    lines.push("");
+  }
+  lines.push(`total: ${plural(r.boards.length, "board")}, ${plural(r.total.runs, "run")} started, ${plural(r.total.calls, "model call")}, ${dollars(r.total.cost_usd_micros)}`);
+  return lines;
+}
+
+/** `daemon recap`: what the boards did in the last `hours`, read from the logs. */
+export async function boardsRecap(paths: StatePaths, opts: { hours: number; board?: BoardId; json: boolean }, output: Output): Promise<number> {
+  return withDaemon(paths, output, 2, async ({ client }) => {
+    const since_ms = Date.now() - Math.round(opts.hours * 3_600_000);
+    const recap = await client.call("board.recap", { since_ms, ...(opts.board !== undefined ? { board: opts.board } : {}) });
+    if (opts.json) output.out(JSON.stringify(recap));
+    else for (const line of renderRecap(recap, opts)) output.out(line);
     return 0;
   });
 }

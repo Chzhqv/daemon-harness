@@ -194,6 +194,10 @@ export class BoardStore {
       traceHead: p("SELECT COALESCE(MAX(seq), 0) AS head FROM trace_events WHERE board = ? AND handle = ?"),
       insertTrace: p("INSERT INTO trace_events(board, handle, seq, at_ms, type, json) VALUES (?, ?, ?, ?, ?, ?)"),
       readTrace: p("SELECT seq, at_ms, json FROM trace_events WHERE board = ? AND handle = ? AND seq > ? ORDER BY seq LIMIT ?"),
+      readTraceSince: p("SELECT seq, at_ms, json FROM trace_events WHERE board = ? AND handle = ? AND at_ms >= ? ORDER BY seq"),
+      runEdgeBefore: p(
+        "SELECT seq, at_ms, type, json FROM trace_events WHERE board = ? AND handle = ? AND at_ms < ? AND type IN ('run_started', 'run_settled') ORDER BY seq DESC LIMIT 1",
+      ),
     };
   }
 
@@ -468,6 +472,25 @@ export class BoardStore {
         if (parsed.success) out.push({ board, handle, seq: after, at_ms: raw["at_ms"] as number, event: parsed.data });
       }
     }
+  }
+
+  /**
+   * A member's trace from `sinceMs` on: the rows written at or after it, in order, and before them
+   * the `run_started` of the run that was open then, when one was, so that each row has its run
+   * (`traceSince` in `recap.ts` cuts a whole trace the same way). Only these rows are parsed: of a
+   * long trace the rest costs a look at its times.
+   */
+  traceSince(board: BoardId, handle: Handle, sinceMs: number): TraceEnvelope[] {
+    type Row = { seq: number; at_ms: number; json: string };
+    const out: TraceEnvelope[] = [];
+    const add = (r: Row): void => {
+      const parsed = TraceEventSchema.safeParse(JSON.parse(r.json) as unknown);
+      if (parsed.success) out.push({ board, handle, seq: r.seq, at_ms: r.at_ms, event: parsed.data });
+    };
+    const edge = this.#stmt["runEdgeBefore"]!.get(board, handle, sinceMs) as (Row & { type: string }) | undefined;
+    if (edge !== undefined && edge.type === "run_started") add(edge);
+    for (const r of this.#stmt["readTraceSince"]!.all(board, handle, sinceMs) as Row[]) add(r);
+    return out;
   }
 
   traceHead(board: BoardId, handle: Handle): number {

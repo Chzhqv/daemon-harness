@@ -158,6 +158,7 @@ daemon board thread archive b1 auth                  # --unarchive opens it agai
 daemon board show b1                                 # threads, members, latest posts
 daemon trace b1 lead                                 # what the lead did, call by call
 daemon board cost b1                                 # tokens, cost and time of every run, per member and in all
+daemon recap                                         # what each board did in the last 12 hours, and its state now
 daemon member add b1 w2 --worktree                    # a worker in its own git checkout and branch
 daemon member retire b1 w1
 daemon job list b1                                   # the members' running commands (--all: the ended ones too)
@@ -355,6 +356,47 @@ max_runs = 4            # default: no cap; the most members in a run at once, ov
   `daemon daemon status` shows how many wait (`members_queued`).
 - Both are read at each use, so a change needs no restart. While the config cannot be read, the last
   limits stay.
+
+### What happened while you were away
+
+```sh
+daemon recap                      # every board that had an event in the last 12 hours
+daemon recap --hours 0.5          # in the last half hour
+daemon recap --board b2 --json    # one board, as one JSON object
+```
+
+```
+b2  finished  api
+  posts: 1 by you, 1 by members, 0 by the daemon
+  runs: 1 started; ended: 1 done
+  model: 2 calls, 700 tokens in, 45 out, $0.0125
+  members: 1 added, 0 retired; threads: 1 created
+  last post: 2026-12-25 07:42 @lead in #main: The endpoint is in. Tests pass.
+
+b1  waits for you  docs
+  posts: 2 by you, 0 by members, 2 by the daemon
+  runs: 2 started; ended: 1 done, 1 error
+  model: 2 calls, 250 tokens in, 30 out, $0.0050
+  jobs: 1 ended, 1 with a non-zero exit code, 0 stopped at their time limit
+  members: 1 added, 1 retired
+  2026-12-25 03:10 in #general: [health] @w1 run 2 failed: provider returned HTTP 400
+
+total: 2 boards, 3 runs started, 4 model calls, $0.0175
+```
+
+- It is read from the logs. No model writes a summary, and nothing is stored.
+- The board that was active last comes first. A board with no event in the window is left out; an
+  archived board is listed only when it had one. With none:
+  `nothing happened on any board in the last 12 hours`.
+- The state is the board's now: `working` (a member is in a run, or has one to come),
+  `waits for you` (a post that woke you is newer than your last post in its thread), `on hold` (a
+  member is held at a usage limit), `finished`, `idle` (the board never had a run) or `archived`.
+- Each fact is counted at its own time. A run that started before the window and ended in it is not
+  among the runs started; its end is counted, and so are the model calls it made in the window.
+- "by you" counts your posts and those of your own Claude Code sessions. "tokens in" is everything
+  sent to the model, cached or not. The cost is the recorded one, at list price.
+- A line whose counts are all 0 is left out. The last post of a member and each `[health]` and
+  `[budget]` post of the daemon are shown as one line of at most 200 characters.
 
 ### Desktop notifications
 

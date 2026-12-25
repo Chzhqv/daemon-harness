@@ -10,7 +10,7 @@ import { parseThreadId, type ThreadId } from "../proto/ids.js";
 import { CLI_MAIN, createThread, daemonRestart, daemonStatus, daemonStop, daemonUpgrade, describeError, threadShow, UPGRADE_WAIT_S, type Output } from "./commands.js";
 import { monitor } from "./monitor.js";
 import { parseBoardId, type BoardId } from "../proto/board.js";
-import { boardArchive, boardBranches, boardBudget, boardCost, boardList, boardNew, boardPin, boardPost, boardShow, boardThread, boardWait, followLog, memberAdd, memberRetire, memberTool, type ThreadCommand } from "./board.js";
+import { boardArchive, boardBranches, boardBudget, boardCost, boardList, boardNew, boardPin, boardPost, boardShow, boardsRecap, boardThread, boardWait, followLog, memberAdd, memberRetire, memberTool, type ThreadCommand } from "./board.js";
 import { claudeSetup, claudeStatusLine, installClaude, removeClaude, SETUP_TARGET, SetupError } from "./setup.js";
 import { installService, removeService, serviceStatusLine } from "./service.js";
 import { connectDaemon } from "./connect.js";
@@ -47,6 +47,7 @@ boards (a lead and workers that talk through posts):
   daemon member-tool <tool> ['<json>'|-]     (inside a member's run: one board tool, as that member)
   daemon member retire <board> <handle>
   daemon trace <board> <handle> [--after <seq>] [--json] [--follow]
+  daemon recap [--hours <n>] [--board <board>] [--json]     (what each board did in the last n hours, default 12, and its state now; read from the logs)
 
 jobs (every command a member runs is a job of its board):
   daemon job list <board> [--all] [--json]     (the running ones; --all: the ended ones too)
@@ -89,6 +90,7 @@ type Parsed =
   | { kind: "member-add"; board: BoardId; handle: string; lead: boolean; model?: string; owner?: string; worktree: boolean; repo?: string; driver?: "daemon" | "claude"; desktop?: boolean }
   | { kind: "member-retire"; board: BoardId; handle: string }
   | { kind: "trace"; board: BoardId; handle: string; after: number; json: boolean; follow: boolean }
+  | { kind: "recap"; hours: number; board?: BoardId; json: boolean }
   | { kind: "setup"; target: typeof SETUP_TARGET | "service" | null; remove: boolean }
   | { kind: "job-list"; board: BoardId; all: boolean; json: boolean }
   | { kind: "job-read"; board: BoardId; job: number; lines?: number }
@@ -567,6 +569,28 @@ function parseTrace(rest: readonly string[]): Parsed {
   };
 }
 
+/** `daemon recap` looks this many hours back when `--hours` does not say. */
+const RECAP_HOURS = 12;
+
+function parseRecap(rest: readonly string[]): Parsed {
+  const { flags, positionals } = scanArgs(
+    rest,
+    new Map<string, FlagKind>([
+      ["--hours", "value"],
+      ["--board", "value"],
+      ["--json", "bool"],
+    ]),
+  );
+  expectNoArgs(positionals);
+  const text = stringFlag(flags, "--hours");
+  const hours = text === undefined ? RECAP_HOURS : /^\d+(\.\d+)?$/.test(text) ? Number(text) : Number.NaN;
+  // The window is a whole number of milliseconds, at least one.
+  const ms = Math.round(hours * 3_600_000);
+  if (!Number.isSafeInteger(ms) || ms < 1) throw new UsageError(`--hours must be a number of hours above 0, such as 12 or 0.5, not ${text}`);
+  const board = stringFlag(flags, "--board");
+  return { kind: "recap", hours, json: flags.has("--json"), ...(board !== undefined ? { board: boardArg(board, "--board") } : {}) };
+}
+
 /** A job id: j3 or 3. */
 function jobArg(text: string | undefined, what: string): number {
   if (text === undefined) throw new UsageError(`${what} needs a job id, such as j3`);
@@ -636,6 +660,8 @@ function parse(argv: readonly string[]): Parsed {
       return parseMember(rest);
     case "trace":
       return parseTrace(rest);
+    case "recap":
+      return parseRecap(rest);
     case "setup":
       return parseSetup(rest);
     case "job":
@@ -761,6 +787,8 @@ export async function main(argv: string[], output: Output): Promise<number> {
       return memberRetire(paths, { board: parsed.board, handle: parsed.handle }, output);
     case "member-tool":
       return memberTool({ name: parsed.name, args: parsed.args }, output);
+    case "recap":
+      return boardsRecap(paths, { hours: parsed.hours, json: parsed.json, ...(parsed.board !== undefined ? { board: parsed.board } : {}) }, output);
     case "job-list":
       return jobList(paths, { board: parsed.board, all: parsed.all, json: parsed.json }, output);
     case "job-read":

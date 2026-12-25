@@ -149,6 +149,7 @@ describe("member tokens", () => {
     const g = tokens.mint(b.id, "w1");
     const refused = await rpc(g.token, "board.list");
     expect(refused.body.error.message).toMatch(/EPERM: a member token can only call member.tool/);
+    expect((await rpc(g.token, "board.recap", { since_ms: 0 })).body.error.message).toBe("EPERM: a member token can only call member.tool, not board.recap");
     const posted = await rpc(g.token, "member.tool", { name: "board_post", args: { thread: "general", body: "hi from outside", wake: [] } });
     expect(posted.body.result).toMatchObject({ is_error: false, text: expect.stringMatching(/^posted #\d+/) });
     expect(b.posts({}).at(-1)).toMatchObject({ author: "w1", body: "hi from outside" });

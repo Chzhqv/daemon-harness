@@ -5,7 +5,7 @@
  * this build does not know is accepted too, so a client can receive what a newer daemon wrote.
  */
 import { z } from "zod";
-import { BoardLedgerSchema } from "./board.js";
+import { BoardLedgerSchema, RecapSchema } from "./board.js";
 import { SnapshotSchema, ThreadInfoSchema } from "./events.js";
 
 export const PROTOCOL = 1;
@@ -206,6 +206,15 @@ function boardMethods() {
     "board.cost": {
       params: z.looseObject({ board: BoardIdSchema }),
       result: z.looseObject({ ledger: BoardLedgerSchema }),
+    },
+    /**
+     * What happened from `since_ms` on, on every board or on `board` alone: the posts, runs, model
+     * calls, cost, jobs, members and threads of each board with an event in that window, and its
+     * state now. Read from the logs; no model is called.
+     */
+    "board.recap": {
+      params: z.looseObject({ since_ms: MillisSchema, board: BoardIdSchema.optional() }),
+      result: RecapSchema,
     },
     /** The worktrees and branches of the board's members, retired ones included, that are still there. */
     "board.branches": {

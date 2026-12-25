@@ -697,6 +697,69 @@ export const BoardLedgerSchema = z.looseObject({
 });
 export type BoardLedger = z.infer<typeof BoardLedgerSchema>;
 
+// ---------------------------------------------------------------- recap
+
+/** A post as a recap quotes it. */
+const RecapPostSchema = z.looseObject({
+  seq: Count,
+  thread: z.number().int().positive(),
+  /** The thread's slug. */
+  slug: z.string(),
+  author: HandleSchema,
+  at_ms: Count,
+  /** The body as one line, cut to 200 characters. */
+  text: z.string(),
+});
+
+/**
+ * A board's state now, the first that holds: `archived`; `working`, a member is in a run; `waits
+ * for you`, a post that woke the human is newer than the last post of the human or a client in its
+ * thread; `on hold`, a member is held at a usage limit; `working` again, a run is still to come;
+ * `finished`, runs happened and none is to come; `idle`, the board never had a run.
+ */
+export const RecapStateSchema = z.enum(["working", "waits for you", "on hold", "finished", "idle", "archived"]);
+export type RecapState = z.infer<typeof RecapStateSchema>;
+
+/** What happened on one board in a window of time, each fact counted at its own time (`boardRecap` in `src/board/recap.ts`). */
+export const BoardRecapSchema = z.looseObject({
+  board: z.number().int().positive(),
+  title: z.string().nullable(),
+  state: RecapStateSchema,
+  /** The time of its last board event or trace row. */
+  last_ms: Count,
+  /** Posts by the human and clients, by leads and workers, and by the daemon. */
+  posts: z.looseObject({ you: Count, members: Count, system: Count }),
+  /** Runs that started in the window, and the runs that ended in it, by how. */
+  runs: z.looseObject({ started: Count, done: Count, error: Count, interrupted: Count, held: Count }),
+  /** Model calls made in the window. */
+  calls: Count,
+  /** Their input side: input, cache-read and cache-write tokens. */
+  tokens_in: Count,
+  tokens_out: Count,
+  cost_usd_micros: Count,
+  /** Jobs that ended: all, those that exited non-zero, and those stopped at their time limit. */
+  jobs: z.looseObject({ ended: Count, failed: Count, timed_out: Count }),
+  /** Leads and workers added and retired. */
+  members: z.looseObject({ added: Count, retired: Count }),
+  /** Threads created. */
+  threads: Count,
+  /** The last post of a lead or a worker. */
+  last_post: RecapPostSchema.nullable(),
+  /** The daemon's `[health]` and `[budget]` posts, oldest first. */
+  alerts: z.array(RecapPostSchema),
+});
+export type BoardRecap = z.infer<typeof BoardRecapSchema>;
+
+/** The boards that had an event from `since_ms` on, the last active first, and their sums. */
+export const RecapSchema = z.looseObject({
+  since_ms: z.number().int(),
+  now_ms: Count,
+  boards: z.array(BoardRecapSchema),
+  /** Over these boards: runs started, model calls and cost. */
+  total: z.looseObject({ runs: Count, calls: Count, cost_usd_micros: Count }),
+});
+export type Recap = z.infer<typeof RecapSchema>;
+
 /** `@handle` and `@all` in prose, deduplicated, in order of first use. Never a wake. */
 export function parseMentions(body: string): Handle[] {
   const out: Handle[] = [];

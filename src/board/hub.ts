@@ -7,8 +7,9 @@ import { isAbsolute, join } from "node:path";
 import { z } from "zod";
 import { ConfigError, loadConfig, modelTier, resolveModel, type ClaudeDriverConfig, type LimitsConfig, type ResolvedModel } from "../config.js";
 import type { StatePaths } from "../paths.js";
-import { GENERAL_THREAD, HUMAN, MAIN_THREAD, SYSTEM, formatBoardId, type BoardId, type BoardInfo } from "../proto/board.js";
+import { GENERAL_THREAD, HUMAN, MAIN_THREAD, SYSTEM, formatBoardId, type BoardId, type BoardInfo, type Recap } from "../proto/board.js";
 import { AGENT_WAKE_DELAY_MAX_MS, AGENT_WAKE_DELAY_MS, BoardError, BoardRuntime, HEALTH_STALL_MS, type Driver, type MemberAccess, type MemberSocket, type Notice, type RestartCut } from "./board.js";
+import { recapBoards } from "./recap.js";
 import { IDLE_RETIRE_MS } from "./retire.js";
 import { Desktop } from "../desktop/desktop.js";
 import type { SweptJob } from "../daemon/orphans.js";
@@ -461,6 +462,16 @@ export class BoardHub {
 
   list(): BoardInfo[] {
     return [...this.#boards.values()].map((b) => b.info());
+  }
+
+  /**
+   * What happened from `since` on, on every loaded board or on `board` alone: the boards with an
+   * event in that window, the last active first, and their sums.
+   */
+  recap(since: number, board?: BoardId): Recap {
+    const now = Date.now();
+    const boards = board !== undefined ? [this.get(board)] : [...this.#boards.values()];
+    return recapBoards(boards.map((b) => b.recap(since, now)), since, now);
   }
 
   /** Members in a run, over every board. */

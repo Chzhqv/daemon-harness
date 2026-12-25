@@ -142,8 +142,16 @@ export function threadSettled(fold: BoardFold, thread: number): boolean {
     return m !== undefined && m.permission === "worker" ? [m] : [];
   });
   if (workers.length === 0 || workers.some((m) => m.retired === null)) return false;
+  return !waitsOnHuman(fold, thread);
+}
+
+/**
+ * Whether `thread` waits on the human: a post in it that wakes the human is newer than the last post
+ * the human or a client wrote in it.
+ */
+export function waitsOnHuman(fold: BoardFold, thread: number): boolean {
   const humanLike = (h: Handle): boolean => h === HUMAN || fold.members.get(h)?.permission === "client";
   let lastHuman = 0;
   for (const p of fold.posts) if (p.thread === thread && humanLike(p.author)) lastHuman = p.seq;
-  return !fold.posts.some((p) => p.thread === thread && p.seq > lastHuman && !humanLike(p.author) && p.wake.includes(HUMAN));
+  return fold.posts.some((p) => p.thread === thread && p.seq > lastHuman && !humanLike(p.author) && p.wake.includes(HUMAN));
 }
