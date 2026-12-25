@@ -37,6 +37,47 @@ api_key = "..."
 [Local install](#local-install) says how to update it. **Members run any command as you, unasked**: use
 it on projects and tasks where you would let an agent do that.
 
+### When something does not work: `daemon doctor`
+
+```sh
+daemon doctor            # --json: one array of {check, status, detail, fix}
+```
+
+It checks the install and prints one line a check: `ok`, `warn` or `FAIL`, what it found, and under
+a warn or a fail one line that says how to fix it.
+
+```
+ok    node        26.13.0 (needs >=26)
+ok    build       0.1.0+51538ed
+warn  config      ~/.daemon/config.toml can be read by others (mode 644)
+                  fix: chmod 600 /home/u/.daemon/config.toml
+ok    state       ~/.local/state/daemon-harness (yours, mode 700)
+ok    database    3 board(s), 68.0 KiB, schema 1
+ok    daemon      running (pid 4242, build 0.1.0+51538ed)
+ok    claude      2.1.340 (Claude Code)
+ok    git         git version 2.47.3
+ok    notify      notify-send is on the PATH and a session bus is set
+ok    service     installed  (daemon setup service)
+ok    plugin      not installed  (daemon setup claude)
+ok    disk        41.3 GiB free on the file system of ~/.local/state/daemon-harness
+0 failed, 1 warning, 11 ok
+```
+
+- It changes nothing and needs no daemon. A running daemon is asked only for its status, and the
+  database is opened read-only.
+- It prints no value of the config: only counts, and whether a default model is set.
+- The exit code is 1 when a check failed, and 0 otherwise, warnings included. A check that could
+  not be made is a `FAIL` with the error and no fix line.
+- A `FAIL`: a Node older than `package.json` asks for, a config the daemon cannot read, a state
+  folder that is not yours, a database that does not pass SQLite's `quick_check` or has another
+  schema, a daemon socket that takes the connection and fails the handshake.
+- A `warn`: a build with no id, a config that others can read, a daemon on another build than the
+  command (`daemon daemon upgrade`), no `claude`, `git` or `notify-send`, no session bus, under
+  1 GiB free.
+- `claude` is the `command` of `[drivers.claude]` when the config names one. `notify` looks at the
+  environment the command was run in, which may not be the running daemon's; `[notify] desktop =
+  false` turns the check off.
+
 ## How it works
 
 - **Threads (milestone 1).** `daemon new "<prompt>"` runs one agent on one prompt. Each thread is an
@@ -173,6 +214,7 @@ daemon board archive b1                              # stop its agents and hide 
 daemon board list --all                              # archived boards too
 daemon board restore b1                              # back, and interrupted runs pick up again
 daemon backup                                        # a checked copy of the database, also while the daemon runs
+daemon doctor                                        # checks this install and says how to fix what is wrong
 ```
 
 **Search.** `daemon search [--board <board>] [--author <handle>] [--since <days>] [--limit <n>]

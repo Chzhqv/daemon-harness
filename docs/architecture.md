@@ -40,6 +40,7 @@ Rules everything else follows:
 |             | `jobs.ts`, `setup.ts`, `service.ts`                                            | The human's job commands (`daemon job`); `daemon setup claude`, which installs the session plugin for the user |
 |             | `notify.ts`                                                      | `daemon notify test`: runs `[notify] command` once with a made-up notice, in front of the human |
 |             | `backup.ts`                                                      | `daemon backup`: a checked copy of `daemon.db`, the list of copies and the check of one; it talks to no daemon |
+|             | `doctor.ts`                                                      | `daemon doctor`: the checks of this install, each a function of injected facts, and their lines |
 | `daemon/` | `main.ts`                                                        | Start-up: lock, socket, recovery, then serving; shutdown; an upgrade's exec in place (`execInPlace`) |
 |             | `pin.ts`                                                         | The `js` tool's QuickJS, copied per build into the state folder at the start                       |
 |             | `handler.ts`                                                     | Maps each JSON-RPC method to the hub/registry                                                       |
@@ -1755,6 +1756,41 @@ integrity check's lines, SQLite's error, `no such file`, or `not a daemon databa
 the tables. A backup that fails exits 1 with `daemon backup: <reason>` (`no database at <file>:
 nothing to back up`, `cannot copy <file>: …`, `the copy of <file> failed its check and was deleted:
 …`, or the file system's error), and a usage error exits 2.
+daemon doctor [--json]                              # checks this install; changes nothing
+daemon new "<prompt>"  ·  daemon monitor <id>  ·  daemon thread <id> show     (milestone-1 threads)
+```
+
+`daemon doctor` (`cli/doctor.ts`) checks the install and prints one line a check, `ok`, `warn` or
+`FAIL` with what it found, and under a warn or a fail one `fix:` line; then the counts (`1 failed, 1
+warning, 10 ok`). `--json` prints one array of `{check, status, detail, fix}`. Exit code 1 when a
+check failed, 0 otherwise, 2 for a usage error. It changes nothing, calls no model and needs no
+daemon. The checks, in order:
+
+- `node`: the running Node against `engines.node` of `package.json`, read as `>=<version>`.
+- `build`: `buildString()`; the version alone means no id was written, a warn.
+- `config`: none is fine. A `ConfigError` of `loadConfig` is a fail with its message; a file the
+  group or others can read is a warn. No value of the file is printed, only counts.
+- `state`: the state folder is a folder and the user's; none yet is fine.
+- `database`: `PRAGMA quick_check`, the `schema` row of `meta` against `SCHEMA_VERSION`, the number
+  of boards and its size on disk (the file, and the `-wal` file beside it while a daemon has it
+  open); none yet is fine. It is opened read-only. Such a connection makes
+  the `-wal` and `-shm` files of a WAL database when they are missing and leaves them, so with no
+  `-wal` file, when nobody has the database open, the file is read as it stands (`immutable=1`).
+- `daemon`: `connectDaemon` and `daemon.status`. No daemon is fine; another build than the command's
+  is a warn, with `daemon daemon upgrade`. It has no time limit, as no other command has one.
+- `claude`: `[drivers.claude] command` when the config names one (run, never shown), else `claude`,
+  with `--version` alone and a 5 s limit. `git` and `notify`: `git --version`, `notify-send
+  --version`, and `DBUS_SESSION_BUS_ADDRESS` in the command's own environment, unless `[notify]
+  desktop = false`. Each is a warn when missing.
+- `service`, `plugin`: the lines of `daemon setup`, as information.
+- `disk`: `statfs` of the state folder, or of the nearest folder above it that exists; under 1 GiB
+  free is a warn.
+
+Each check is a function of `DoctorFacts` (the state paths, an environment, `run(command, args)` for
+external programs, the Node and build versions, the user's id, the free space, the plugin's line),
+and `realFacts` gives the command the real ones. A check that throws becomes a fail line with the
+error's message and no fix, and the rest still run. Without `--json`, a line is printed as its check
+ends.
 
 `daemon board thread` calls `board.thread` and prints the tool's reply, such as `created #auth (t3) ·
 everyone`. `new` without `--participants` makes a thread of everyone; `rename` without `--title`
@@ -2036,6 +2072,12 @@ the plugin is installed, and prints the version and commit it installed.
   (`src/cli/jobs.test.ts`, F). `daemon daemon restart` on a real daemon (`src/cli/restart.test.ts`)
   and `scripts/install.sh` in a scratch clone with a stub `npm` and `daemon`
   (`test/unit/install-script.test.ts`, E; its `--help` and what it says before the upgrade).
+- `daemon doctor` (`src/cli/doctor.test.ts`): each check with injected facts, its outcomes and exact
+  lines; then the command through `main` with `HOME` in a scratch folder and a `PATH` of fake
+  `claude`, `git` and `notify-send` that note how they were called, and once as the built command.
+  A home with a config, a database and the service is the same file for file afterwards, no output
+  holds a value of the config, and the daemon check talks to the daemon's handler on the scratch
+  socket.
 - The restart and the upgrade. The hub's drain and the note, with the fake `claude`
   (`src/board/drivers/claude-restart.test.ts`): a drain does not end while a member's run (hung on
   a file the test writes) is open, and starts no run for a post meanwhile, and ends at its next
@@ -2314,3 +2356,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-25 | `daemon search` (`board.search`) finds the posts whose body contains a text on every board, newest first, with a one-line snippet around the match; `--board`, `--author`, `--since <days>` and `--limit` narrow it, `--all` adds archived boards. A query over the `posts` table with a bound pattern, nothing stored |
 | 2026-12-25 | The ledger says how full each member's context was: `prompt_last` and `prompt_max` per run and per member (one call's input, cache-read and cache-write tokens together). `daemon board cost` shows the last as a `prompt` column and names each member whose largest was more |
 | 2026-12-25 | `[power] keep_awake = true` keeps the computer from sleeping while members work: the daemon holds a `systemd-inhibit` child while a member of any board is in a run or a board's job runs, or a member on hold runs again by itself within 6 hours, and releases it 60 s after the last work. The child's standard input is a pipe the daemon holds, so the inhibitor ends with the daemon, `kill -9` included. `daemon daemon status` shows `keep_awake` |
+| 2026-12-25 | `daemon doctor [--json]` checks the install and says how to fix what is wrong: Node, the build's id, the config (never its values), the state folder, the database (read-only `quick_check`, schema, boards), the daemon's build, `claude`, `git`, desktop notifications, the service, the session plugin and free disk space. It changes nothing and needs no daemon; exit 1 when a check failed |

@@ -20,6 +20,7 @@ import { jobList, jobRead, jobStop } from "./jobs.js";
 import { notifyTest } from "./notify.js";
 import { attentionClear, attentionList } from "./attention.js";
 import { BACKUP_KEEP, backup, backupList, backupVerify } from "./backup.js";
+import { doctor, realFacts } from "./doctor.js";
 
 const USAGE = `usage:
   daemon daemon run
@@ -72,7 +73,8 @@ set up for this user:
   daemon setup     (says what is installed)
   daemon setup claude [--remove]     (the plugin that puts your own Claude Code sessions on boards)
   daemon setup service [--remove]     (a systemd user service: the daemon starts when you log in)
-  daemon notify test     (runs \`[notify] command\` once with a made-up notice, and shows what it prints and how it ends)`;
+  daemon notify test     (runs \`[notify] command\` once with a made-up notice, and shows what it prints and how it ends)
+  daemon doctor [--json]     (checks this install, one line a check, and says how to fix what is wrong; changes nothing)`;
 
 /** Set by the commands that stay attached: when their reader goes away (`| head`) they stop quietly. */
 let exitOnClosedStdout = false;
@@ -112,6 +114,7 @@ type Parsed =
   | { kind: "notify-test" }
   | { kind: "attention"; json: boolean }
   | { kind: "attention-clear"; board?: BoardId }
+  | { kind: "doctor"; json: boolean }
   | { kind: "job-list"; board: BoardId; all: boolean; json: boolean }
   | { kind: "job-read"; board: BoardId; job: number; lines?: number }
   | { kind: "job-stop"; board: BoardId; job: number; reason?: string }
@@ -777,6 +780,11 @@ function parse(argv: readonly string[]): Parsed {
       return parseSetup(rest);
     case "notify":
       return parseNotify(rest);
+    case "doctor": {
+      const { flags, positionals } = scanArgs(rest, new Map([["--json", "bool"]]));
+      expectNoArgs(positionals);
+      return { kind: "doctor", json: flags.has("--json") };
+    }
     case "job":
       return parseJob(rest);
     case "attention":
@@ -953,6 +961,8 @@ export async function main(argv: string[], output: Output): Promise<number> {
         return 1;
       }
     }
+    case "doctor":
+      return doctor(realFacts(paths), { json: parsed.json }, output);
     case "trace":
       exitOnClosedStdout = true;
       return followLog(
