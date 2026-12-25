@@ -17,7 +17,7 @@ import { openHttpDoor, type HttpDoor } from "./http.js";
 import { openMemberApi, type MemberApi } from "./member-api.js";
 import { MemberTokens, OWNER_TOKEN_FILE, ownerToken } from "./tokens.js";
 import { DaemonHandler, type DaemonControl } from "./handler.js";
-import { commandNotifier, desktopNotifier, type CommandNotifier } from "./notify.js";
+import { commandNotifier, desktopNotifier, keepLast, type CommandNotifier } from "./notify.js";
 import { attachSession } from "./session.js";
 import { acquireDaemonLock, type DaemonLock } from "./lock.js";
 import { sweepOrphans, type SweptJob } from "./orphans.js";
@@ -441,16 +441,9 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
         },
         log,
       });
-      const byCommand = commandNotifier({
-        command: () => {
-          try {
-            return loadConfig(paths).notifyCommand;
-          } catch {
-            return undefined; // a config that cannot be read runs nothing
-          }
-        },
-        log,
-      });
+      // While the config cannot be read (a typo, an editor in the middle of its save), the last
+      // command read stays, as the last limits do: a notice is not lost to an edit.
+      const byCommand = commandNotifier({ command: keepLast<string | undefined>(() => loadConfig(paths).notifyCommand, undefined), log });
       noticeCommand = byCommand;
       const notifyBoth = (notice: Notice): void => {
         notifyHuman(notice);

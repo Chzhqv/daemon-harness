@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import type { Notice } from "../board/board.js";
-import { commandNotifier, type CommandNotifier } from "./notify.js";
+import { commandNotifier, ENV_VALUE_BYTES, keepLast, noticeEnv, noticeInput, type CommandNotifier } from "./notify.js";
 
 let root: string;
 let out: string;
@@ -67,10 +67,28 @@ it("gives the command the notice in its environment and whole on its input", asy
 
 it("hands a post over as data: nothing in it is run", async () => {
   const text = `$(touch '${root}/a') \`touch '${root}/b'\` '; touch '${root}/c' # "; touch '${root}/d'`;
-  notifier(`printf '%s' "$DAEMON_NOTICE_TEXT" > '${out}'; echo done >> '${root}/ran'`).send({ ...notice, title: null, from: "$(touch x)", text });
+  const from = `$(touch '${root}/e')`;
+  notifier(`printf '%s\\n%s' "$DAEMON_NOTICE_FROM" "$DAEMON_NOTICE_TEXT" > '${out}'; echo done >> '${root}/ran'`).send({ ...notice, title: null, from, text });
   await until(() => existsSync(join(root, "ran")));
-  expect(written()).toBe(text);
-  for (const name of ["a", "b", "c", "d"]) expect(existsSync(join(root, name)), name).toBe(false);
+  expect(written()).toBe(`${from}\n${text}`);
+  for (const name of ["a", "b", "c", "d", "e"]) expect(existsSync(join(root, name)), name).toBe(false);
+});
+
+it("gives the environment what an environment can hold, and the input the whole text", async () => {
+  // 1 + 2 × 60,000 bytes: over the limit, and the limit falls in the middle of a character.
+  const text = `a\0${"é".repeat(60_000)}`;
+  const given = noticeEnv({ ...notice, text }, { KEPT: "yes" });
+  expect(given["KEPT"]).toBe("yes");
+  expect(given["DAEMON_NOTICE_TEXT"]).toBe(`a${"é".repeat(49_999)}`);
+  expect(Buffer.byteLength(given["DAEMON_NOTICE_TEXT"] ?? "")).toBe(ENV_VALUE_BYTES - 1);
+  expect(JSON.parse(noticeInput({ ...notice, text })).text).toBe(text);
+
+  // A text far over what one environment value may be still starts the command, and reaches it whole.
+  const long = "x".repeat(300_000);
+  notifier(`printf '%s' "$DAEMON_NOTICE_TEXT" | wc -c > '${out}'; cat | wc -c >> '${out}'`).send({ ...notice, text: long });
+  await until(() => lines().length === 2);
+  expect(lines().map(Number)).toEqual([ENV_VALUE_BYTES, Buffer.byteLength(noticeInput({ ...notice, text: long }))]);
+  expect(logs).toEqual([]);
 });
 
 it("runs one command at a time, in the order of the notices", async () => {
@@ -80,13 +98,79 @@ it("runs one command at a time, in the order of the notices", async () => {
   expect(lines()).toEqual(["start a", "end a", "start b", "end b", "start c", "end c"]);
 });
 
-it("logs a command that fails, with what it said, and goes on with the next notice", async () => {
-  const n = notifier(`if [ "$DAEMON_NOTICE_FROM" = bad ]; then echo 'no route' >&2; exit 7; fi; echo "ok $DAEMON_NOTICE_FROM" >> '${out}'`);
+const TEST_HINT = "; `daemon notify test` runs it where you see what it says";
+
+it("logs how a command that fails ended, never what it printed, and goes on with the next notice", async () => {
+  // What a command prints can hold what its command line holds: a token, a private topic.
+  const n = notifier(`if [ "$DAEMON_NOTICE_FROM" = bad ]; then echo 'no route to https://example.test/secret-topic' >&2; echo token-123; exit 7; fi; echo "ok $DAEMON_NOTICE_FROM" >> '${out}'`);
   n.send({ ...notice, from: "bad" });
   n.send({ ...notice, from: "good" });
   await until(() => lines().length === 1);
   expect(lines()).toEqual(["ok good"]);
-  expect(logs).toEqual(["notify: the command exited 7: no route"]);
+  expect(logs).toEqual([`notify: the command exited 7${TEST_HINT}`]);
+});
+
+it("does not wait for a process the command leaves behind", async () => {
+  const pidFile = join(root, "pid");
+  // The process is in a session of its own and holds the command's input open, as a server the command starts would.
+  const n = notifier(`if [ "$DAEMON_NOTICE_FROM" = a ]; then setsid sleep 30 & echo $! > '${pidFile}'; fi; echo "ok $DAEMON_NOTICE_FROM" >> '${out}'`, 2000);
+  try {
+    n.send({ ...notice, from: "a" });
+    n.send({ ...notice, from: "b" });
+    await until(() => lines().length === 2);
+    expect(lines()).toEqual(["ok a", "ok b"]);
+    expect(logs).toEqual([]);
+    expect(alive(Number(readFileSync(pidFile, "utf8")))).toBe(true); // it is the command's own to end
+  } finally {
+    if (existsSync(pidFile)) {
+      const pid = Number(readFileSync(pidFile, "utf8"));
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // gone already
+      }
+      await until(() => !alive(pid), "the process left behind to be gone");
+    }
+  }
+});
+
+it("goes on with the next notice when a command cannot even be started", async () => {
+  // The second start is given an environment no process can have.
+  let starts = 0;
+  const odd: NodeJS.ProcessEnv = { ...env };
+  Object.defineProperty(odd, "ODD", { enumerable: true, get: () => (++starts === 2 ? "a\0b" : "fine") });
+  const n = commandNotifier({ command: () => `echo "start $DAEMON_NOTICE_FROM" >> '${out}'; sleep 0.2`, log: (m) => logs.push(m), env: odd });
+  made.push(n);
+  n.send({ ...notice, from: "a" });
+  await until(() => lines().length === 1);
+  n.send({ ...notice, from: "b" }); // started when a ends: refused
+  n.send({ ...notice, from: "c" });
+  await until(() => lines().length === 2);
+  expect(lines()).toEqual(["start a", "start c"]);
+  expect(logs).toHaveLength(1);
+  expect(logs[0]).toMatch(/^notify: the command could not be started: /);
+});
+
+it("keeps the last command read while the setting cannot be read", async () => {
+  let read: () => string | undefined = () => `echo "one $DAEMON_NOTICE_FROM" >> '${out}'`;
+  const n = notifier(keepLast<string | undefined>(() => read(), undefined));
+  n.send({ ...notice, from: "a" });
+  await until(() => lines().length === 1);
+  read = () => {
+    throw new Error("the config has a typo");
+  };
+  n.send({ ...notice, from: "b" });
+  await until(() => lines().length === 2);
+  read = () => undefined; // read again, and turned off
+  n.send({ ...notice, from: "c" });
+  await sleep(200);
+  expect(lines()).toEqual(["one a", "one b"]);
+  expect(logs).toEqual([]);
+  // Until a first read succeeds there is nothing to keep.
+  const never = keepLast<string | undefined>(() => {
+    throw new Error("unreadable");
+  }, undefined);
+  expect(never()).toBeUndefined();
 });
 
 it("stops a command that runs too long, with what it started, and goes on", async () => {
@@ -96,7 +180,7 @@ it("stops a command that runs too long, with what it started, and goes on", asyn
   n.send({ ...notice, from: "next" });
   await until(() => lines().length === 1);
   expect(lines()).toEqual(["ok next"]);
-  expect(logs).toEqual(["notify: the command did not end within 300 ms and was stopped"]);
+  expect(logs).toEqual([`notify: the command did not end within 300 ms and was stopped${TEST_HINT}`]);
   const pid = Number(readFileSync(pidFile, "utf8"));
   await until(() => !alive(pid), "the command's child to be gone");
 });
@@ -149,5 +233,5 @@ it("at the daemon's stop, ends the command that runs and forgets the rest, with 
 it("logs a command that the shell does not find", async () => {
   notifier("definitely-not-a-command-xyz").send(notice);
   await until(() => logs.length === 1);
-  expect(logs[0]).toMatch(/^notify: the command exited 127: .*not found/);
+  expect(logs).toEqual([`notify: the command exited 127${TEST_HINT}`]);
 });

@@ -53,7 +53,8 @@ export function desktopNotifier(o: DesktopNotifierOptions): (notice: Notice) => 
 
 const COMMAND_TIMEOUT_MS = 30_000;
 const COMMAND_QUEUE = 100;
-const STDERR_CHARS = 500;
+/** Linux takes no single environment value over 128 KiB (`MAX_ARG_STRLEN`): with one, the command does not start. */
+export const ENV_VALUE_BYTES = 100_000;
 
 export interface CommandNotifierOptions {
   /** `[notify] command`, read at each notice, so a change needs no restart. Undefined: none. */
@@ -76,12 +77,50 @@ export function noticeFields(n: Notice): { kind: Notice["kind"]; board: string; 
   return { kind: n.kind, board: formatBoardId(n.board), title: n.title ?? "", from: n.from, ...noticeText(n), text: n.text };
 }
 
+/** A value as an environment can hold it: no NUL character, and its first `ENV_VALUE_BYTES` bytes when it is longer. */
+function envValue(value: string): string {
+  const clean = value.replaceAll("\0", "");
+  if (Buffer.byteLength(clean) <= ENV_VALUE_BYTES) return clean;
+  // A character cut in the middle decodes as U+FFFD: it goes.
+  return Buffer.from(clean).subarray(0, ENV_VALUE_BYTES).toString("utf8").replace(/\uFFFD$/, "");
+}
+
+/** The environment the command runs in: `base`, and the notice as `DAEMON_NOTICE_*`. */
+export function noticeEnv(n: Notice, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base };
+  for (const [key, value] of Object.entries(noticeFields(n))) env[`DAEMON_NOTICE_${key.toUpperCase()}`] = envValue(value);
+  return env;
+}
+
+/**
+ * A setting read at each use, with the last value read kept while the read throws (a config with a
+ * typo, or read in the middle of an editor's save). `first`: what it is until a read succeeds.
+ */
+export function keepLast<T>(read: () => T, first: T): () => T {
+  let last = first;
+  return () => {
+    try {
+      last = read();
+    } catch {
+      // the last one stays
+    }
+    return last;
+  };
+}
+
+/** The command's input: the notice whole, as one line of JSON. */
+export const noticeInput = (n: Notice): string => `${JSON.stringify(noticeFields(n))}\n`;
+
 /**
  * Runs the human's command with each notice, one at a time and in order, so two notices never
  * overtake each other. The notice is data: it reaches the command in its environment and on its
  * input, never in the command line the shell reads, so a post cannot run anything.
  *
- * A command that fails or runs over 30 s (it is then stopped with everything it started) is logged.
+ * Nothing the command prints is read. It may print what its own command line holds (a token, the
+ * name of a private topic), and the daemon's log is no place for that; so a failure is logged as
+ * how the command ended, and `daemon notify test` runs it where the human sees what it says.
+ *
+ * A command that fails or runs over 30 s (it is then stopped with its process group) is logged.
  * With more than 100 notices waiting, a new one is dropped and that is logged.
  */
 export function commandNotifier(o: CommandNotifierOptions): CommandNotifier {
@@ -99,49 +138,49 @@ export function commandNotifier(o: CommandNotifierOptions): CommandNotifier {
     }
   };
 
-  const next = (): void => {
-    if (running !== null || stopped) return;
-    const notice = waiting.shift();
-    if (notice === undefined) return;
-    const command = o.command();
-    if (command === undefined) {
-      waiting.length = 0; // turned off while notices waited
-      return;
-    }
-    const fields = noticeFields(notice);
-    const env: NodeJS.ProcessEnv = { ...(o.env ?? process.env) };
-    for (const [key, value] of Object.entries(fields)) env[`DAEMON_NOTICE_${key.toUpperCase()}`] = value;
-
-    const child = spawn("/bin/sh", ["-c", command], { env, detached: true, stdio: ["pipe", "ignore", "pipe"] });
+  const start = (command: string, notice: Notice): void => {
+    const child = spawn("/bin/sh", ["-c", command], { env: noticeEnv(notice, o.env), detached: true, stdio: ["pipe", "ignore", "ignore"] });
     running = child;
-    let stderr = "";
-    let timedOut = false;
     let ended = false;
     const timer = setTimeout(() => {
-      timedOut = true;
       kill(child);
+      end(`did not end within ${timeoutMs} ms and was stopped`);
     }, timeoutMs);
     const end = (problem: string | null): void => {
       if (ended) return;
       ended = true;
       clearTimeout(timer);
-      running = null;
-      if (problem !== null && !stopped) o.log(`notify: the command ${problem}`);
+      child.stdin?.destroy();
+      if (running === child) running = null;
+      if (problem !== null && !stopped) o.log(`notify: the command ${problem}; \`daemon notify test\` runs it where you see what it says`);
       next();
     };
-    child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
-      if (stderr.length < STDERR_CHARS) stderr = (stderr + chunk).slice(0, STDERR_CHARS);
-    });
     child.on("error", (err) => end(`could not be started: ${err.message}`));
-    child.on("close", (code, signal) => {
-      const said = stderr.trim() === "" ? "" : `: ${stderr.trim()}`;
-      if (timedOut) end(`did not end within ${timeoutMs} ms and was stopped`);
-      else if (code === 0) end(null);
-      else end(`${code !== null ? `exited ${code}` : `was killed (${signal ?? "?"})`}${said}`);
-    });
+    // `exit`, not `close`: `close` waits for the command's pipes, and a process the command leaves
+    // behind (an ssh master connection, a server it starts) can hold one open for hours. The next
+    // notice does not wait for that.
+    child.on("exit", (code, signal) => end(code === 0 ? null : code !== null ? `exited ${code}` : `was killed (${signal ?? "?"})`));
     // A command that reads nothing closes its input early: that is no failure.
     child.stdin?.on("error", () => {});
-    child.stdin?.end(`${JSON.stringify(fields)}\n`);
+    child.stdin?.end(noticeInput(notice));
+  };
+
+  const next = (): void => {
+    while (running === null && !stopped) {
+      const notice = waiting.shift();
+      if (notice === undefined) return;
+      const command = o.command();
+      if (command === undefined) {
+        waiting.length = 0; // turned off while notices waited
+        return;
+      }
+      try {
+        start(command, notice);
+      } catch (err) {
+        // The start itself was refused (an environment too large as a whole): the next notice may fit.
+        o.log(`notify: the command could not be started: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
   };
 
   return {
@@ -155,7 +194,7 @@ export function commandNotifier(o: CommandNotifierOptions): CommandNotifier {
         waiting.push(notice);
         next();
       } catch (err) {
-        o.log(`notify: the command could not be run: ${err instanceof Error ? err.message : String(err)}`);
+        o.log(`notify: a notice could not be handed to the command: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
     stop: () => {

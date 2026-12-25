@@ -62,14 +62,14 @@ max_runs = 4
 board_budget_usd = 12.5
 [notify]
 desktop = false
-command = '  curl -s -d "$DAEMON_NOTICE_SUMMARY" https://example.test/topic '
+command = '  curl -s --data-raw "$DAEMON_NOTICE_SUMMARY" https://example.test/topic '
 [projects."~/work/app"]
 worktree_setup = "ln -s x y"
 `);
     const config = loadConfig(paths);
     expect(config.limits).toEqual({ maxRuns: 4, boardBudgetMicros: 12_500_000 });
     expect(config.notifyDesktop).toBe(false);
-    expect(config.notifyCommand).toBe('curl -s -d "$DAEMON_NOTICE_SUMMARY" https://example.test/topic');
+    expect(config.notifyCommand).toBe('curl -s --data-raw "$DAEMON_NOTICE_SUMMARY" https://example.test/topic');
     expect(config.projects?.get("~/work/app")).toEqual({ worktreeSetup: "ln -s x y" });
     await writeConfig("");
     const empty = loadConfig(paths);

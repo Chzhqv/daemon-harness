@@ -37,6 +37,7 @@ Rules everything else follows:
 |             | `cli.ts`                                                         | Parses `daemon ...` commands; `daemon daemon run` *is* the daemon                             |
 |             | `board.ts`, `commands.ts`, `monitor.ts`, `connect.ts`      | Board, thread and daemon commands (`daemon daemon restart` and `upgrade` among them); live `--follow` output    |
 |             | `jobs.ts`, `setup.ts`, `service.ts`                                            | The human's job commands (`daemon job`); `daemon setup claude`, which installs the session plugin for the user |
+|             | `notify.ts`                                                      | `daemon notify test`: runs `[notify] command` once with a made-up notice, in front of the human |
 | `daemon/` | `main.ts`                                                        | Start-up: lock, socket, recovery, then serving; shutdown; an upgrade's exec in place (`execInPlace`) |
 |             | `pin.ts`                                                         | The `js` tool's QuickJS, copied per build into the state folder at the start                       |
 |             | `handler.ts`                                                     | Maps each JSON-RPC method to the hub/registry                                                       |
@@ -1291,14 +1292,29 @@ a desktop.
 - The notice is data. It reaches the command as `DAEMON_NOTICE_KIND`, `_BOARD`, `_TITLE`, `_FROM`,
   `_SUMMARY`, `_BODY` (the two lines a desktop notification shows) and `_TEXT` in its environment,
   and as one line of JSON with the same fields on its input. It is never put into the command line,
-  so the text of a post, which a model wrote, runs nothing.
+  so the shell runs nothing in the text of a post, which a model wrote. A program the command hands
+  a value to may still read it its own way (`curl -d` reads a value that starts with `@` as a file
+  name): that is the command's to get right, and the README's example uses `--data-raw`.
+- An environment value holds no NUL character and, on Linux, at most 128 KiB, or the command does
+  not start. So a value is given without its NUL characters and cut at 100,000 bytes
+  (`ENV_VALUE_BYTES`); the JSON on the input has the text whole.
 - Commands run one at a time, in the order of the notices, each in its own process group. One that
-  runs over 30 s is killed with its group; a failure is logged (`notify: the command exited 7: …`)
-  and never tried again. At most a hundred notices wait; one more is dropped, and that is logged.
-- The setting is read at each notice. A config that cannot be read runs nothing.
+  runs over 30 s is killed with its group. The next notice starts at the command's exit, not when
+  its pipes close, so a process the command leaves behind in another session (an ssh master
+  connection, a server) holds nothing up. A start the system refuses is logged and the next notice
+  is tried. At most a hundred notices wait; one more is dropped, and that is logged.
+- Nothing the command prints is read. It may print what its own command line holds (a token, the
+  name of a private topic), and `daemon.log` is no place for what `config.toml` keeps (AGENTS.md
+  rule 5). A failure is logged as how the command ended (`notify: the command exited 7`) and never
+  tried again. **`daemon notify test`** (`cli/notify.ts`) runs the command once with a made-up
+  notice, in front of the human, with what it prints and how it ends; it needs no daemon.
+- The setting is read at each notice. While the config cannot be read, the last command read
+  stays (`keepLast`), as the last limits do.
 - The waiting notices are held in memory only: like the desktop notification, a notice is an alert
   about a post that is in the log, not a fact of its own. The daemon's stop kills the command that
-  runs and forgets the rest, so no command outlives the daemon.
+  runs and forgets the rest, so no command outlives a daemon that stops. A daemon that is killed
+  leaves the command it ran: its group is in no record the next start sweeps, and it runs until it
+  ends by itself.
 
 ## 8. Models (`config.ts`, `provider.ts`, `loop.ts`)
 
@@ -1953,4 +1969,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-22 | `daemon board branches` lists the worktrees and branches of a board's members with what is unmerged, the size and the merge command. `[projects."<folder>"] worktree_setup` runs a command in each new worktree, to share packages between them |
 | 2026-12-22 | `daemon setup service` installs a systemd user service that starts the daemon at login and again after a failure; `daemon daemon restart` of such a daemon goes through systemd |
 | 2026-12-22 | `scripts/first-install.sh` goes from a fresh clone to a `daemon` command: the pinned Node (checked against its published SHA-256), the build and the launcher. GitHub Actions runs the typecheck and the unit tests on `main` and on pull requests |
-| 2026-12-25 | `[notify] command`: the daemon runs a shell command of the human's with each notice (a post that wakes them, a hold, a finished board), so it reaches a phone or a chat. The notice is given in the environment (`DAEMON_NOTICE_*`) and as JSON on the input, never in the command line; one command at a time, stopped after 30 s and at the daemon's stop |
+| 2026-12-25 | `[notify] command`: the daemon runs a shell command of the human's with each notice (a post that wakes them, a hold, a finished board), so it reaches a phone or a chat. The notice is given in the environment (`DAEMON_NOTICE_*`) and as JSON on the input, never in the command line; one command at a time, stopped after 30 s and at the daemon's stop. What it prints is not logged; `daemon notify test` runs it once in front of the human |

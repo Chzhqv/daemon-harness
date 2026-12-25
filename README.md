@@ -380,8 +380,11 @@ of the three notices above, with or without a desktop:
 
 ```toml
 [notify]
-command = 'curl -s -H "Title: $DAEMON_NOTICE_SUMMARY" -d "$DAEMON_NOTICE_BODY" https://ntfy.example/my-topic'
+command = 'curl -s --max-time 20 -H "Title: $DAEMON_NOTICE_SUMMARY" --data-raw "$DAEMON_NOTICE_BODY" https://ntfy.example/my-topic'
 ```
+
+Then try it: `daemon notify test` runs the command once with a made-up notice, in front of you, and
+shows what it prints and how it ends.
 
 The command gets the notice in its environment and, whole, as one line of JSON on its input:
 
@@ -395,13 +398,25 @@ The command gets the notice in its environment and, whole, as one line of JSON o
 | `DAEMON_NOTICE_TEXT` | the whole text |
 
 - Write the variables in double quotes, as above. The text of a post is an agent's: it is handed to
-  the command as data and is never part of the command line, so it runs nothing unless your command
-  itself runs it (`eval`, or a variable with no quotes).
-- Commands run one at a time, in the order of the notices. One that takes over 30 seconds is stopped;
-  one that fails is logged in `daemon.log` (`notify: …`) and not tried again. With a hundred notices
-  waiting, new ones are dropped.
-- The setting is read at each notice, so a change needs no restart. A command that still runs when
-  the daemon stops is stopped with it.
+  the command as data and is never part of the command line, so the shell runs nothing in it unless
+  your command itself does (`eval`, or a variable with no quotes).
+- The program you hand a value to may still read it its own way. `curl -d` takes a value that
+  starts with `@` as the name of a file to send, and a post may start with `@human`: use
+  `--data-raw`, as above. A value may also start with `-`; give it after `--` or as an option's
+  own value.
+- A variable holds at most 100,000 bytes and no NUL character (an environment takes no more):
+  a longer text is cut there. The JSON on the input always has the text whole.
+- Commands run one at a time, in the order of the notices. One that takes over 30 seconds is stopped
+  with what it started, and the next notice does not wait for a process a command leaves running in
+  the background.
+- A command that fails is logged in `daemon.log` as how it ended (`notify: the command exited 7`)
+  and is not tried again. What it printed is not logged, since it may hold what your command line
+  holds, such as a token: `daemon notify test` shows it to you. With a hundred notices waiting, new
+  ones are dropped.
+- The setting is read at each notice, so a change needs no restart; while the config cannot be read
+  (a typo), the last command read is used. A command that still runs when the daemon stops is
+  stopped with it. After a daemon that was killed, one that hangs runs on, so give a network
+  command its own time limit (`--max-time` above).
 
 ### Workers that use the desktop
 

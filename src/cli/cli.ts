@@ -15,6 +15,7 @@ import { claudeSetup, claudeStatusLine, installClaude, removeClaude, SETUP_TARGE
 import { installService, removeService, serviceStatusLine } from "./service.js";
 import { connectDaemon } from "./connect.js";
 import { jobList, jobRead, jobStop } from "./jobs.js";
+import { notifyTest } from "./notify.js";
 
 const USAGE = `usage:
   daemon daemon run
@@ -56,7 +57,8 @@ jobs (every command a member runs is a job of its board):
 set up for this user:
   daemon setup     (says what is installed)
   daemon setup claude [--remove]     (the plugin that puts your own Claude Code sessions on boards)
-  daemon setup service [--remove]     (a systemd user service: the daemon starts when you log in)`;
+  daemon setup service [--remove]     (a systemd user service: the daemon starts when you log in)
+  daemon notify test     (runs \`[notify] command\` once with a made-up notice, and shows what it prints and how it ends)`;
 
 /** Set by the commands that stay attached: when their reader goes away (`| head`) they stop quietly. */
 let exitOnClosedStdout = false;
@@ -90,6 +92,7 @@ type Parsed =
   | { kind: "member-retire"; board: BoardId; handle: string }
   | { kind: "trace"; board: BoardId; handle: string; after: number; json: boolean; follow: boolean }
   | { kind: "setup"; target: typeof SETUP_TARGET | "service" | null; remove: boolean }
+  | { kind: "notify-test" }
   | { kind: "job-list"; board: BoardId; all: boolean; json: boolean }
   | { kind: "job-read"; board: BoardId; job: number; lines?: number }
   | { kind: "job-stop"; board: BoardId; job: number; reason?: string };
@@ -617,6 +620,15 @@ function parseSetup(rest: readonly string[]): Parsed {
   return { kind: "setup", target: target ?? null, remove: flags.has("--remove") };
 }
 
+function parseNotify(rest: readonly string[]): Parsed {
+  const { positionals } = scanArgs(rest, new Map<string, FlagKind>());
+  const [sub, ...more] = positionals;
+  if (sub === undefined) throw new UsageError("notify needs a command: test");
+  if (sub !== "test") throw new UsageError(`unknown notify command ${sub}`);
+  expectNoArgs(more);
+  return { kind: "notify-test" };
+}
+
 function parse(argv: readonly string[]): Parsed {
   const [command, ...rest] = argv;
   switch (command) {
@@ -638,6 +650,8 @@ function parse(argv: readonly string[]): Parsed {
       return parseTrace(rest);
     case "setup":
       return parseSetup(rest);
+    case "notify":
+      return parseNotify(rest);
     case "job":
       return parseJob(rest);
     case "member-tool": {
@@ -767,6 +781,8 @@ export async function main(argv: string[], output: Output): Promise<number> {
       return jobRead(paths, { board: parsed.board, job: parsed.job, ...(parsed.lines !== undefined ? { lines: parsed.lines } : {}) }, output);
     case "job-stop":
       return jobStop(paths, { board: parsed.board, job: parsed.job, ...(parsed.reason !== undefined ? { reason: parsed.reason } : {}) }, output);
+    case "notify-test":
+      return notifyTest(paths, output);
     case "setup": {
       const setup = claudeSetup(paths);
       if (parsed.target === null) {
