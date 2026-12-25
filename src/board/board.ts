@@ -814,7 +814,7 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
     return this.fold.seenThrough;
   }
 
-  /** The dossier: the posts pinned now, oldest first, as every member is given them. */
+  /** The dossier: the posts pinned now, oldest first, whole. A member is given 4 KiB of it (`dossierText`). */
   dossier(): PostView[] {
     return this.fold.dossier.map((p) => ({ ...p, wake: [...p.wake], refs: [...p.refs] }));
   }

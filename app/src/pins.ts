@@ -71,18 +71,18 @@ export function postOf(note: BoardNote): PostView {
  * loaded, so the dossier must be read again. Any other event changes nothing.
  *
  * - `posted`: the new post. When it supersedes a loaded post that no post superseded before, that
- *   post too: unpinned and marked. A post that is loaded already is left as it is, since what
- *   `board.get` gave is at least as new as the event.
+ *   post too: unpinned and marked. A new post that is loaded already is left as it is, since what
+ *   `board.get` gave is at least as new as its event. The post it replaces is still marked: a
+ *   read of the dossier alone can have loaded the new post, and it gives no post that is not pinned.
  * - `pin_changed`: its target, pinned or unpinned. A superseded target stays as it is.
  */
 export function pinChanges(get: (seq: number) => PostView | undefined, note: BoardNote): { posts: PostView[]; missing: number | null } {
   const e = note.event;
   if (e.type === "posted") {
-    if (get(note.seq) !== undefined) return { posts: [], missing: null };
     const post = postOf(note);
     const old = post.supersedes != null ? get(post.supersedes) : undefined;
     const replaced = old !== undefined && postMarks(old).supersededBy === null ? [{ ...old, pinned: false, superseded_by: note.seq }] : [];
-    return { posts: [...replaced, post], missing: null };
+    return { posts: get(note.seq) !== undefined ? replaced : [...replaced, post], missing: null };
   }
   if (e.type === "pin_changed") {
     const target = seqOrNull(e["target"]);
