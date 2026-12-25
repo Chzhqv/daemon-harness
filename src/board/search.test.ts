@@ -53,6 +53,24 @@ describe("snippet", () => {
     expect(snippet(`w30 ${WORDS}`, "w30", 40)).toBe("w30 w00 w01 w02 w03 w04 w05 w06 w07 w08…");
   });
 
+  it("never cuts a character of two code units in half", () => {
+    const face = "😀"; // two UTF-16 code units
+    // The cut at the end falls inside the second face: that face is left out whole.
+    expect(snippet(`needle${face.repeat(10)}`, "needle", 10)).toBe(`needle${face}…`);
+    // The cut at the start falls inside a face: the snippet starts with the next one.
+    expect(snippet(`${face.repeat(10)}needle`, "needle", 10)).toBe(`…${face}needle`);
+    // At any length: no half of a pair, never longer than asked, and the match is in it.
+    const half = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+    for (const body of [`${face.repeat(20)} needle ${face.repeat(20)}`, `a${face.repeat(20)} needle a${face.repeat(20)}`]) {
+      for (let max = 10; max <= 40; max++) {
+        const s = snippet(body, "needle", max);
+        expect(half.test(s), `${max}: ${s}`).toBe(false);
+        expect(s.length, `${max}: ${s}`).toBeLessThanOrEqual(max);
+        expect(s, String(max)).toContain("needle");
+      }
+    }
+  });
+
   it("keeps one space where the match starts in a run of whitespace", () => {
     expect(snippet("x  \n y", " y")).toBe("x y");
     expect(snippet(" \n lead in", " lead")).toBe("lead in");

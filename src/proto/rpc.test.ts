@@ -151,6 +151,9 @@ describe("params", () => {
     expect(search.safeParse({ text: "x".repeat(1001) }).success).toBe(false);
     expect(search.safeParse({ text: "x", limit: 0 }).success).toBe(false);
     expect(search.safeParse({ text: "x", limit: 201 }).success).toBe(false);
+    // SQLite would read the pattern up to the NUL only, and match every post that holds "foo".
+    expect(search.safeParse({ text: "foo\u0000bar" }).success).toBe(false);
+    expect(search.safeParse({ text: "\u0000" }).success).toBe(false);
   });
 
   it("default force to false in daemon.shutdown and accept a nullable reason", () => {

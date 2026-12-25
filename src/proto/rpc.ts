@@ -262,7 +262,8 @@ function boardMethods() {
      */
     "board.search": {
       params: z.looseObject({
-        text: z.string().min(1).max(SEARCH_TEXT_MAX),
+        // SQLite reads a pattern up to its first NUL, so a text with one would match as its start alone.
+        text: z.string().min(1).max(SEARCH_TEXT_MAX).regex(/^[^\0]*$/, "the text holds a NUL character"),
         board: BoardIdSchema.optional(),
         author: HandleSchema.optional(),
         /** Only posts from this time on. */

@@ -1209,7 +1209,9 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     with `%`, `_` and `\` escaped, since SQLite's `LIKE` ignores the case of ASCII letters only; for
     `body GLOB ?` with a class per letter (`[Пп]`, and `[*]`, `[?]`, `[[]` for GLOB's own
     characters) when the text has a letter outside ASCII with two cases. A text is 1 to 1,000
-    characters (`SEARCH_TEXT_MAX`).
+    characters (`SEARCH_TEXT_MAX`) and holds no NUL character: SQLite reads a pattern, and a
+    body, only up to its first NUL, so `board.search` refuses such a text, and a post whose body
+    holds a NUL is searched up to it.
   - `board` names one board, archived or not. Without it every board that is not archived is
     searched, and with `all` the archived ones too. `author` is one handle, `since_ms` a time from
     which posts count. Which boards are archived and which posts are superseded come from the folds.
@@ -1217,7 +1219,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     reply has how many there are (`total`) and the first `limit` (default 20, at most 200) read
     whole: board and its title, seq, thread and its slug, author, `at_ms`, `superseded_by`, `body`
     and `snippet`. The snippet is the body on one line around the first match: whitespace
-    flattened, the match in the middle, 160 characters with `…` at each end that is cut.
+    flattened, the match in the middle, 160 characters at most with `…` at each end that is cut. A
+    cut never takes half of a character of two code units (an emoji): it moves inward by one.
   - It runs in the daemon's own thread, which does nothing else meanwhile. On 50,000 posts (67 MB
     of bodies, 50 boards) one search took 75 to 105 ms with `LIKE` and about 560 ms with `GLOB`,
     and 2 ms over one board; beside another test run on the same machine, three to four times that

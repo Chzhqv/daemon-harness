@@ -61,5 +61,9 @@ export function snippet(body: string, text: string, max = SNIPPET_MAX): string {
   const to = from + max;
   const left = from > 0 ? "…" : "";
   const right = to < line.length ? "…" : "";
-  return left + line.slice(from + left.length, to - right.length) + right;
+  // A character of two code units (an emoji) is never cut in half: the cut moves inward by one.
+  const pairAt = (i: number): boolean => i > 0 && i < line.length && /[\ud800-\udbff]/.test(line[i - 1]!) && /[\udc00-\udfff]/.test(line[i]!);
+  const start = from + left.length;
+  const end = to - right.length;
+  return left + line.slice(pairAt(start) ? start + 1 : start, pairAt(end) ? end - 1 : end) + right;
 }
