@@ -75,10 +75,11 @@ methods as the CLI, over the network door.
 | --- | --- |
 | `app/src-tauri/src/main.rs` | Tauri 2 shell: opens the window; `connection` (reads `[server] http` and the token file), `list_dirs` (folders for the picker) and `e2e_report` (self-test only) |
 | `app/src/api.ts` | `Daemon`: calls over `POST /rpc`; live views over one WebSocket, each resuming from its last seq after a reconnect |
-| `app/src/main.ts`, `style.css` | The screens: boards, threads, feed, composer with wake chips, members (add, retire), a member's live diary |
+| `app/src/main.ts`, `style.css` | The screens: boards, threads, feed, composer with wake chips, later posts (dialog and strip), members (add, retire), a member's live diary |
 | `app/src/folders.ts` | The folder picker: walk folders, filter, choose |
 | `app/src/dom.ts` | The tiny `h()` element helper the screens share |
 | `app/src/view.ts` | Pure helpers: trace events as plain lines, cost, model labels, default wake, breadcrumbs, list multi-select (unit-tested) |
+| `app/src/later.ts` | Pure helpers for later posts: durations and local times by the CLI's rules, the check of the dialog's fields, the strip's label and rows (unit-tested) |
 | `app/scripts/start.sh` | `npm start`: starts the daemon if needed, then the window |
 | `app/src/e2e.ts`, `app/scripts/e2e.sh` | The self-test that drives the real window against the real daemon (`DAEMON_APP_E2E=1`) |
 
@@ -1287,7 +1288,7 @@ The hub keeps the last limits it read: a config that cannot be parsed lifts none
 ### Later posts (`board.ts`, `fold.ts`)
 
 The human can have a post made later, once or at an interval (`daemon post --in|--at|--every`,
-section 10). Only the human sets one; no member has a tool for it.
+section 10, or "Later…" in the desktop app). Only the human sets one; no member has a tool for it.
 
 - **Stored.** `BoardRuntime.later()` checks the post as `post()` checks one made now (the thread
   exists, each member in the wake list is active), and writes `later_set` with the thread's id, the
@@ -1699,6 +1700,8 @@ the plugin is installed, and prints the version and commit it installed.
   member in the wake list; an archived thread; the limits. `src/cli/later.test.ts` runs the CLI
   against the handler with the clock fixed: each form of `--in`, `--at` and `--every` with the line
   it prints and the event it stores, `daemon later`, `cancel`, and every usage error.
+  `app/src/later.test.ts` tests the app's pure helpers and holds its durations to the CLI's; the
+  app's dialog and strip themselves have no test.
 - The pair recipe: the line itself, in both drivers' whole prompts, in `src/board/pair-briefing.test.ts`
   (A); the mechanisms under it with the fake `claude`, a lead spawning a reviewer and a builder, in
   `src/board/drivers/claude-pair.test.ts`: the reviewer's answer wakes only the builder (B), a lead
@@ -2066,3 +2069,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-22 | `daemon setup service` installs a systemd user service that starts the daemon at login and again after a failure; `daemon daemon restart` of such a daemon goes through systemd |
 | 2026-12-22 | `scripts/first-install.sh` goes from a fresh clone to a `daemon` command: the pinned Node (checked against its published SHA-256), the build and the launcher. GitHub Actions runs the typecheck and the unit tests on `main` and on pull requests |
 | 2026-12-25 | The human can have a post made later: `daemon post --in <duration>`, `--at <time>` and `--every <duration>` set one, `daemon later` lists the open ones and `daemon later cancel` ends one. It is in the log (`later_set`, `later_fired`, `later_cancelled`) and is made by the board's timer through the same path as a post by hand. After a time with no daemon, or on a board restored from the archive, it is made once, for the latest slot that passed |
+| 2026-12-25 | The desktop app sets, lists and cancels later posts: "Later…" beside Send opens a dialog that sets one with what the composer holds (`board.later`), and a strip above the composer lists the open board's (`board.laters`) and cancels them (`board.later_cancel`). It reads the list again at each later post event and when its connection is back. No change in the daemon, the RPC or the CLI |

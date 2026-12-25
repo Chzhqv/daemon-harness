@@ -80,6 +80,19 @@ export interface BoardGet {
   posts: PostView[];
 }
 
+/** An open later post, as `board.laters` lists it. */
+export interface LaterInfo {
+  board: number;
+  later: number;
+  slug: string;
+  body: string;
+  wake: string[];
+  /** The time it is due at next. */
+  due_ms: number;
+  /** Null: it is posted once. */
+  every_ms: number | null;
+}
+
 /** A `board.event` or `trace.event` notification. */
 export interface LiveNote {
   subscription: number;
