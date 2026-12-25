@@ -1,6 +1,6 @@
 /** Phase I: the app's pure helpers (what the diary and panels show). */
 import { describe, expect, it } from "vitest";
-import { baseName, clock, costOf, count, crumbs, defaultWake, filterFolders, foundNote, foundWhere, highlight, modelLabel, money, moveChoice, nowNote, oneLine, runOpen, SEARCH_SHOWN, searchText, selectClick, slashSearches, tokensOf, traceLines } from "./view.ts";
+import { baseName, clock, costOf, count, crumbs, ctrlKSearches, defaultWake, filterFolders, foundNote, foundWhere, highlight, modelLabel, money, moveChoice, nowNote, oneLine, runOpen, SEARCH_SHOWN, searchText, selectClick, slashSearches, tokensOf, traceLines } from "./view.ts";
 
 describe("traceLines", () => {
   it("tells a run's story in plain words", () => {
@@ -207,5 +207,20 @@ describe("search", () => {
     for (const tagName of ["INPUT", "textarea", "SELECT"]) expect(slashSearches({ tagName }, false), tagName).toBe(false);
     expect(slashSearches({ tagName: "DIV", isContentEditable: true }, false)).toBe(false);
     expect(slashSearches({ tagName: "BODY" }, true)).toBe(false);
+  });
+
+  it("takes Ctrl+K and Cmd+K for the search box, by the key's place too, and not over a dialog", () => {
+    const press = (over: Partial<{ key: string; code: string; ctrlKey: boolean; metaKey: boolean; altKey: boolean }>) => ({ key: "k", code: "KeyK", ctrlKey: false, metaKey: false, altKey: false, ...over });
+    expect(ctrlKSearches(press({ ctrlKey: true }), false)).toBe(true);
+    expect(ctrlKSearches(press({ metaKey: true, key: "K" }), false)).toBe(true);
+    // A Russian layout: the K key types "л".
+    expect(ctrlKSearches(press({ ctrlKey: true, key: "л" }), false)).toBe(true);
+    // A layout that has K on another key, and an event without a code.
+    expect(ctrlKSearches(press({ ctrlKey: true, code: "KeyT" }), false)).toBe(true);
+    expect(ctrlKSearches({ key: "k", ctrlKey: true, metaKey: false, altKey: false }, false)).toBe(true);
+    expect(ctrlKSearches(press({}), false)).toBe(false);
+    expect(ctrlKSearches(press({ ctrlKey: true, altKey: true }), false)).toBe(false);
+    expect(ctrlKSearches(press({ ctrlKey: true, key: "j", code: "KeyJ" }), false)).toBe(false);
+    expect(ctrlKSearches(press({ ctrlKey: true }), true)).toBe(false);
   });
 });

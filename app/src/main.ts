@@ -8,7 +8,7 @@ import { Daemon, loadConnection, RpcError, type BoardGet, type BoardInfo, type C
 import { $, h } from "./dom.ts";
 import { pickFolder } from "./folders.ts";
 import { baseName, clock, count, nowNote, runOpen, type NowNote, selectClick, tokensOf, costOf, defaultWake, modelLabel, money, traceLines } from "./view.ts";
-import { FOUND_MARK_MS, foundNote, foundWhere, highlight, moveChoice, SEARCH_SHOWN, SEARCH_WAIT_MS, searchText, slashSearches } from "./view.ts";
+import { ctrlKSearches, FOUND_MARK_MS, foundNote, foundWhere, highlight, moveChoice, SEARCH_SHOWN, SEARCH_WAIT_MS, searchText, slashSearches } from "./view.ts";
 
 // ------------------------------------------------------------ state
 
@@ -813,10 +813,16 @@ function onSearchInput(): void {
   if (text !== "") searchTimer = window.setTimeout(() => void readSearch(), SEARCH_WAIT_MS);
 }
 
+/**
+ * Back in the field with a text in it: the text is asked again, not the old answer shown. The open
+ * board, the archived boards in the list and the posts may all have changed since.
+ */
 function onSearchFocus(): void {
   if (search.text === "" || search.open) return;
-  search.open = true;
+  clearTimeout(searchTimer);
+  Object.assign(search, { open: true, results: null, total: 0, chosen: null, failed: null });
   renderSearch();
+  void readSearch();
 }
 
 async function readSearch(): Promise<void> {
@@ -898,8 +904,10 @@ function onSearchKey(e: KeyboardEvent): void {
       void readSearch();
     }
   } else if (e.key === "Escape") {
-    // The first closes the results, the second leaves the field. Not the board selection's Escape.
+    // The first closes the results, the second leaves the field. Not the board selection's Escape,
+    // and not the browser's own, which empties a search field.
     e.stopPropagation();
+    e.preventDefault();
     if (search.open) closeSearch();
     else $("#search-text").blur();
   }
@@ -909,8 +917,9 @@ function onSearchKey(e: KeyboardEvent): void {
 async function openFound(r: SearchResult): Promise<void> {
   closeSearch();
   $("#search-text").blur();
-  if (state.boardId !== r.board || state.data === null) await openBoard(r.board);
-  if (state.boardId !== r.board || state.data === null) return; // it could not be opened, and the toast said why
+  // `state.data` is the board that is loaded: `state.boardId` changes before a board's read has answered.
+  if (state.boardId !== r.board || state.data?.board.id !== r.board) await openBoard(r.board);
+  if (state.boardId !== r.board || state.data?.board.id !== r.board) return; // it could not be opened, and the toast said why
   const thread = state.data.threads.find((t) => t.id === r.thread);
   if (thread !== undefined && thread.slug !== state.thread) {
     state.thread = thread.slug;
@@ -922,7 +931,9 @@ async function openFound(r: SearchResult): Promise<void> {
   const el = $("#feed").querySelector<HTMLElement>(`[data-seq="${r.seq}"]`);
   // The app loads a board's newest 500 posts. An older one is shown by itself: the search has its text.
   if (el === null) return showFoundPost(r);
-  el.scrollIntoView({ block: "center" });
+  // Only the feed is moved (the page never scrolls): the post to its middle, or its top when it is taller.
+  const feed = $("#feed");
+  feed.scrollTop += el.getBoundingClientRect().top - feed.getBoundingClientRect().top - Math.max(0, (feed.clientHeight - el.offsetHeight) / 2);
   el.classList.add("found");
   window.setTimeout(() => el.classList.remove("found"), FOUND_MARK_MS);
 }
@@ -948,7 +959,7 @@ function searchKeys(): void {
   document.addEventListener("keydown", (e) => {
     const dialog = document.querySelector("dialog[open]") !== null;
     const slash = e.key === "/" && !e.ctrlKey && !e.metaKey && !e.altKey && slashSearches(e.target as HTMLElement | null, dialog);
-    const ctrlK = e.key.toLowerCase() === "k" && (e.ctrlKey || e.metaKey) && !e.altKey && !dialog;
+    const ctrlK = ctrlKSearches(e, dialog);
     if (!slash && !ctrlK) return;
     e.preventDefault();
     const field = $<HTMLInputElement>("#search-text");
