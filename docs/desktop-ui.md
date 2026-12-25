@@ -23,7 +23,8 @@ talk to the lead, watch agents work, and read any member's diary, without a term
 ## Stack
 
 - **Tauri 2.** The Rust side only opens the window and has one command that reads the daemon's token
-  file. No board logic lives in Rust.
+  file. No board logic lives in Rust. The window's capability (`src-tauri/capabilities/default.json`)
+  lets the page set the window's title (`core:window:allow-set-title`), for the count of what waits.
 - **Frontend:** vanilla TypeScript with Vite, in `app/`.
 - **Talks to the daemon** over HTTP and WebSocket on `127.0.0.1` with a bearer token (built in phase G:
   `[server] http = "127.0.0.1:7700"`; `POST /rpc` for calls, `ws://…/ws?token=…` for live views; the
@@ -36,7 +37,8 @@ talk to the lead, watch agents work, and read any member's diary, without a term
 
 | Screen | Shows | Daemon methods it uses |
 |---|---|---|
-| Board list (**built**) | Every board: id, title, how many members are working; the open board's folder in the top bar. Archived boards fold under "Archived (n)"; the top bar has Archive (with an are-you-sure step) or, for an archived board, Restore, and its composer is locked. Ctrl+click selects several boards (the open one too), Shift+click a range, Esc clears; a bar above the list then offers "Archive n" (with an are-you-sure step) and "Restore n" | `board.list` (every 2 s), `board.archive`, `board.restore` |
+| Board list (**built**) | Every board: id, title, how many members are working, and a count on its row when something of it waits for the human (its hover text says so); the open board's folder in the top bar. Archived boards fold under "Archived (n)"; the top bar has Archive (with an are-you-sure step) or, for an archived board, Restore, and its composer is locked. Ctrl+click selects several boards (the open one too), Shift+click a range, Esc clears; a bar above the list then offers "Archive n" (with an are-you-sure step) and "Restore n" | `board.list` (every 2 s), `board.archive`, `board.restore`, `board.attention` (the counts) |
+| Waiting for you (**built**) | Above the board list, only while something waits: what `daemon attention` lists, over every board that is not archived, oldest first. Its head shows the count. Each item: the board (its title, or its id when it has none), `@from in #thread` or, for a member on hold at a usage limit, that it is on hold and when it goes on by itself (when that is known), how long ago, and the start of the text on two lines at most. A click on a post opens its board and thread and brings the post into view, marked for two seconds; the member that asked is chosen in "Wakes" beside the thread's default, and the text field takes the focus, so the answer can be typed at once. A click on a hold opens its board and the member's diary. A post has a **Seen** button; a hold has none. **Seen all** in the head marks each board through its last listed post, behind an are-you-sure step when more than one post is listed. The window's title is `(n) daemon` while n things wait, so a taskbar shows it | `board.attention` (every 2 s, with the board list), `board.seen` |
 | New board (**built**) | Folder (typed, or **Browse…**), title (filled from the folder name), lead driver (Default driver, daemon, Claude Code or no lead; "Default driver" follows `default_driver` in the config), model, first message to the lead | `board.create` (`driver`) |
 | Folder picker (**built**) | Walk your folders inside the app: click a folder to go in, **↑ Up**, **⌂ Home** or a breadcrumb to go back, type to filter (Enter opens the only match), show hidden folders on request. Git projects carry a **git** mark. **Choose this folder** fills in the path | the app's own `list_dirs` (Rust), not the daemon |
 | Board view: threads sidebar (**built**) | `#main`, `#general`, topic threads with their titles; an archived topic thread is shown faded, its hover note "Archived. A post here opens it again." Threads are made, renamed and archived by members (`thread`) and with `daemon board thread`; the app has no control for them, and shows a change at its next refresh (2 s) | `board.get` |
@@ -51,6 +53,16 @@ talk to the lead, watch agents work, and read any member's diary, without a term
 - **Live views resume from the last seq they showed**, so a reconnect has no gaps or duplicates (the
   self-test drops the socket and checks this). Members' working/waiting state is not an event, so the
   open board is re-read every 2 s.
+- **The "Waiting for you" list is read, never kept.** Each refresh shows what `board.attention`
+  returned, and the counts on the board rows and in the window's title come from the same read. The
+  app takes nothing out itself: "Seen" calls `board.seen` and reads the list again. When a read
+  fails, the last one stays shown and the board list is not affected; with a daemon that has no
+  `board.attention`, the section never appears.
+- **"Seen" marks a board through that post.** That is what `board.seen` records, so an earlier post
+  of the same board that waits leaves the list with it (the button's hover text says so). A seen
+  mark cannot be taken back. A member on hold cannot be marked seen: it stays until its hold ends.
+- **A post opened from the list must be loaded.** The app loads a board's newest 500 posts. A click
+  on an older post that waits opens its board and thread and says that the post is not loaded.
 - **Job events are not shown.** A member's commands arrive on the board's live view as `job_*`
   events (start, move to the background, stop, end). The feed shows posts only, and a job event
   does not make the app re-read the board.
@@ -102,3 +114,4 @@ talk to the lead, watch agents work, and read any member's diary, without a term
 | 2026-12-09 | Members and the human make, rename and archive topic threads (`thread`, `board.thread`); the sidebar shows them, with their titles, at its next refresh, and an archived thread's hover note is now "Archived. A post here opens it again.", since the `thread` tool archives too. No thread control in the app |
 | 2026-12-22 | Diary: a run stopped at a usage limit names the time the member goes on by itself, when it is known |
 | 2026-12-22 | Board list: a board that has spent its budget has a "budget spent" badge |
+| 2026-12-25 | "Waiting for you" above the board list: what `board.attention` lists, with "Seen" on a post and "Seen all" (`board.seen`); a click opens the post or, for a hold, the member's diary; a count on each board's row and in the window's title. The self-test has no step for it |

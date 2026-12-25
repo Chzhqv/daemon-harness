@@ -80,6 +80,23 @@ export interface BoardGet {
   posts: PostView[];
 }
 
+/** One thing that waits for the human (`board.attention`): a post that woke them and has no answer, or a member on hold at a usage limit. */
+export interface AttentionItem {
+  board: number;
+  title: string | null;
+  kind: "post" | "hold";
+  /** Who wrote the post, or who is on hold. */
+  from: string;
+  /** The post's thread, by slug; null for a hold. */
+  thread: string | null;
+  /** The post's seq, which `board.seen` takes as `through`. A hold cannot be marked seen. */
+  seq: number;
+  at_ms: number;
+  text: string;
+  /** For a hold: when the member goes on by itself; null when that is not known, or it is a post. */
+  resumes_ms: number | null;
+}
+
 /** A `board.event` or `trace.event` notification. */
 export interface LiveNote {
   subscription: number;

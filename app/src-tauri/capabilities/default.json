@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "The main window: core only. The app's own commands (connection, e2e_report) need no plugin permissions.",
+  "description": "The main window: core, and setting its own title (the count of what waits for the human). The app's own commands (connection, e2e_report) need no plugin permissions.",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": ["core:default", "core:window:allow-set-title"]
 }

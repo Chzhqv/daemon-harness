@@ -204,6 +204,30 @@ button.danger { color: var(--bad); border-color: var(--bad); }
 .section-head:has(.diary-cost) { flex-wrap: wrap; }
 .diary-cost { flex-basis: 100%; text-transform: none; letter-spacing: 0; font-size: 12px; cursor: help; }
 
+/* "Waiting for you": what waits for the human, above the boards. Its list scrolls on its own. */
+#attention { flex: 0 1 auto; max-height: 45%; min-height: 64px; display: flex; flex-direction: column; }
+#attention[hidden] { display: none; }
+/* "Seen all" is plain text in the head, so the head stays on one line in the narrow column. */
+#attention .section-head button { margin-left: auto; white-space: nowrap; border: 0; background: none; padding: 0 2px; color: var(--accent); }
+#attention .section-head button:hover { text-decoration: underline; }
+.attention-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+.attention-item { display: flex; flex-direction: column; gap: 2px; padding: 6px 8px; border-radius: 6px; cursor: pointer; }
+.attention-item:hover { background: var(--bg); }
+.attention-head, .attention-what { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.attention-head .board-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+/* The start of the post: two lines at most. */
+.attention-text { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+.attention-head .muted { font-size: 12px; white-space: nowrap; }
+.attention-what { font-size: 12.5px; }
+.attention-what span { min-width: 0; overflow-wrap: anywhere; }
+.attention-what button { flex: 0 0 auto; }
+.attention-text { font-size: 12.5px; }
+.badge.attention { background: var(--accent); border-color: var(--accent); color: #fff; }
+/* On a board's row the count stands at the right edge, also when the title takes the line. */
+.board-item .badge.attention { margin-left: auto; }
+/* A post opened from that list: marked for a moment. */
+.post.found { outline: 2px solid var(--accent); background: var(--accent-soft); }
+
 /* A member card's "Now" box: its latest words, and the tool call it is making. */
 .now { margin-top: 6px; padding: 6px 8px; border-radius: 8px; background: var(--bg); border-left: 3px solid var(--line); font-size: 12px; cursor: pointer; }
 .now.busy { border-left-color: var(--ok); }
