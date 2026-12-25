@@ -13,6 +13,7 @@ import type { BoardHub } from "../board/hub.js";
 import type { BoardStore } from "../board/store.js";
 import { LogPump } from "../board/subscription.js";
 import { HUMAN, MAIN_THREAD } from "../proto/board.js";
+import type { KeepAwakeState } from "./power.js";
 import { InvalidCwd, ThreadLoadError, ThreadNotFound, ThreadRegistry, UnknownModel } from "./registry.js";
 import { Subscription } from "./subscription.js";
 
@@ -20,6 +21,8 @@ export interface DaemonControl {
   readonly info: { version: string; build: string; pid: number; started_ms: number };
   readonly connections: number;
   readonly stopping: boolean;
+  /** What `[power] keep_awake` does now. Absent in tests without it: reported as off. */
+  readonly keepAwake?: KeepAwakeState;
   /**
    * Stops the daemon. With reason "upgrade" it first waits for the members in a run, unless `force`,
    * and then starts again in the same process; with "restart" it does not wait. Both leave the note
@@ -146,6 +149,7 @@ export class DaemonHandler implements RpcHandler {
           boards_loaded: this.#boards?.hub.loaded ?? 0,
           members_working: this.#boards?.hub.working ?? 0,
           members_queued: this.#boards?.hub.slots.waiting ?? 0,
+          keep_awake: this.#control.keepAwake ?? "off",
         };
       }
       case "daemon.shutdown": {

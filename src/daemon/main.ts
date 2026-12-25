@@ -30,6 +30,7 @@ import { GONE_WAIT_MS } from "../agent/tools/processes.js";
 import { Jobs, STOP_GRACE_MS } from "../jobs/jobs.js";
 import { BoardStore } from "../board/store.js";
 import { pinQuickjs, pruneBuilds } from "./pin.js";
+import { keepAwake, keepAwakeSetting, workAhead, type KeepAwake, type KeepAwakeState } from "./power.js";
 
 export interface RunDaemonOptions {
   /** Default: os.homedir(). */
@@ -163,6 +164,7 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
   let boardStore: BoardStore | null = null;
   let hub: BoardHub | null = null;
   let noticeCommand: CommandNotifier | null = null;
+  let power: KeepAwake | null = null;
   let door: HttpDoor | null = null;
   let memberApi: MemberApi | null = null;
   // One set of run tokens for both ways a member's process reaches the daemon.
@@ -247,6 +249,13 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
       }
       // After the boards: nothing makes a notice any more, and no command of one outlives the daemon.
       noticeCommand?.stop();
+
+      // The runs and the jobs are over: the computer may sleep again.
+      try {
+        await power?.stop();
+      } catch (err) {
+        log(`releasing the sleep inhibitor failed: ${describe(err)}`);
+      }
 
       if (live.size > 0) {
         await new Promise<void>((resolve) => {
@@ -452,6 +461,8 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
       hub = new BoardHub({ store: boardStore, paths, logMessage: log, jobs: engine, notify: notifyBoth, ...(quickjs !== undefined ? { quickjs } : {}) });
       const loaded = hub.loadAll(swept);
       log(`loaded ${loaded.boards} board(s), closed ${loaded.interrupted} interrupted run(s), recorded the end of ${loaded.jobs} job(s)`);
+      // `[power] keep_awake`: a sleep inhibitor while work is under way on any board, or soon ahead.
+      power = keepAwake({ enabled: keepAwakeSetting(paths), busy: workAhead(hub), log });
     }
 
     // 6. serve
@@ -463,6 +474,9 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
         },
         get stopping(): boolean {
           return stopping;
+        },
+        get keepAwake(): KeepAwakeState {
+          return power?.state() ?? "off";
         },
         // An upgrade drains unless forced, then starts the daemon again in this process; a restart
         // never drains, and the CLI starts the next daemon. Both leave the note. Anything else stops.
@@ -551,6 +565,7 @@ export async function runDaemon(options: RunDaemonOptions = {}): Promise<number>
       }
       // Members whose runs a crash or stop cut short are woken again now.
       hub?.startAll();
+      power?.start();
     }
   } catch (err) {
     stopping = true;

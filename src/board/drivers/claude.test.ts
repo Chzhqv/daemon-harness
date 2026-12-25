@@ -823,6 +823,34 @@ describe("a Claude Code member", () => {
       expect([settled("w1")[0]!["held_until"], settled("w2")[0]!["held_until"]]).toEqual([at * 1000, (at + 70) * 1000]);
     });
 
+    it("says when its first member on hold runs again by itself: not for a hold with no time, a retired member or an archived board", async () => {
+      const at = Math.ceil(Date.now() / 1000) + 3600;
+      const HOUR = 3_600_000;
+      await script({ w1: [limited({ resetsAt: at + 70 })], w2: [limited({ resetsAt: at })], w3: [limited({})] });
+      for (const h of ["w2", "w3"]) b.addMember({ handle: h, permission: "worker", driver: "claude" });
+      expect(b.resumesAt).toBeNull();
+      expect(hub.resumesWithin(24 * HOUR)).toBe(false);
+
+      // A hold with no time: only a post ends it.
+      go("the task", ["w3"]);
+      await until(() => settled("w3").length === 1, "the limited run with no reset");
+      expect(settled("w3")[0]).toHaveProperty("held_through");
+      expect(b.resumesAt).toBeNull();
+      expect(hub.resumesWithin(24 * HOUR)).toBe(false);
+
+      go("the task", ["w1", "w2"]);
+      await until(() => settled("w1").length === 1 && settled("w2").length === 1, "the limited runs");
+      expect(b.resumesAt).toBe(at * 1000);
+      expect(hub.resumesWithin(2 * HOUR)).toBe(true);
+      expect(hub.resumesWithin(HOUR / 2)).toBe(false);
+
+      await b.retire("w2", "human");
+      expect(b.resumesAt).toBe((at + 70) * 1000);
+      expect(await b.archive("human")).toBe(true);
+      expect(b.resumesAt).toBeNull();
+      expect(hub.resumesWithin(24 * HOUR)).toBe(false);
+    });
+
     it("is held anew when the limit stops it again", async () => {
       await script({ w1: [limited({ resetsIn: 500 }), limited({ resetsIn: 500 }), [{ text: "back" }]] });
       go();

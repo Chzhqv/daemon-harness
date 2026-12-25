@@ -47,6 +47,8 @@ Rules everything else follows:
 |             | `member-api.ts`, `session.ts`, `session-plugin.ts`               | The member API (a member's own process; the human's own Claude Code session, with the owner token); a session's attach; the session plugin's files |
 |             | `lock.ts`, `orphans.ts`, `recovery.ts`                       | Single-instance lock; the start-up sweep that stops what a dead daemon's jobs and runs left, and reports each job; thread recovery |
 |             | `notify.ts` | Notifications for the human: on the desktop (`notify-send`), and through a command of their own (`[notify] command`) |
+|             | `notify.ts` | Desktop notifications for the human (`notify-send`) |
+|             | `power.ts` | The sleep inhibitor held while members work (`[power] keep_awake`, `systemd-inhibit`) |
 |             | `registry.ts`, `thread.ts`, `subscription.ts`, `derive.ts` | Milestone-1 threads (one agent, one prompt, JSONL log)                                              |
 | `board/`  | `store.ts`                                                       | **BoardStore**: the SQLite database. Every write goes through here                            |
 |             | `fold.ts`                                                        | **BoardFold**: pure replay of board events into "who is where" and the dossier, plus `deliverable()` |
@@ -1527,6 +1529,54 @@ it lasts: until the member runs again, is retired, or `held_until` passes.
   through the last post it read, so a post that comes in meanwhile stays; it prints each post it
   cleared (`seen: …`) and each member that stays listed (`still on hold: …`).
 
+### Keeping the computer awake (`daemon/power.ts`)
+
+With `[power] keep_awake = true` the daemon holds a systemd sleep inhibitor while work is under way: a
+member of any board is in a run, or a job of any board runs (`BoardHub.busy`: `working`, and the job
+engine's running jobs under a board's scope; a thread's run and its jobs do not count). It is an effect
+on the machine, like a notice: nothing of it is in the log, and the boards do not know of it. From the
+time it serves, the daemon checks every 2 s, on a timer that does not keep the process alive.
+
+Work that is soon ahead counts too (`workAhead` in `power.ts`): a member on hold until its usage
+limit resets, when it runs again by itself within 6 hours (`HOLD_AWAKE_MS`; `BoardHub.resumesWithin`
+over each board's `resumesAt`, the first `held_until` of its active members that are not in a run).
+The board's timer cannot fire while the computer sleeps, so without this the member would run again
+only once somebody woke the machine. A usage window is five hours; a longer hold (a weekly limit)
+does not keep the computer awake, nor does a hold with no time, an archived board, or a board that
+has spent its budget.
+
+- **The inhibitor** is one child process in its own process group,
+  `systemd-inhibit --what=sleep:idle --who="Daemon Harness" --why="agents are working" --mode=block cat`,
+  whose standard input is a pipe the daemon holds open. `cat` ends when the pipe closes, so the
+  inhibitor is released the moment the daemon is gone, however it died: after `kill -9` the kernel
+  closes the pipe. So it needs no record and no sweep at the next start. A command the daemon starts
+  later does not hold the pipe open: with the daemon killed and such a command still running, the
+  inhibitor is gone (`src/daemon/main.test.ts`).
+- **Taken.** The daemon writes one line into the pipe and `cat` copies it back. `cat` runs only once
+  `systemd-inhibit` has the lock, so that answer is what makes the state `holding` and logs
+  `power: keeping the computer awake while members work`.
+- **Released** by closing the pipe; a child that has not ended 3 s later has its process group killed.
+  `power: released` is logged once the process has ended. It is released when no work has been seen
+  for 60 s (`LINGER_MS`, on the monotonic clock), so the gap between two runs does not drop it; at
+  once when the setting is turned off; and at the daemon's stop, after its runs and jobs have stopped
+  and before it gives its lock back.
+- **The setting** is read at each check, so a change needs no restart. While the config cannot be
+  read, the last value stays.
+- **Failure.** A `systemd-inhibit` that is missing, or that ends by itself (no logind, a container),
+  is logged in one line (`power: … so the computer is not kept awake`, with what the program wrote to
+  its standard error) and is not started again until the setting has been off and on, or the daemon
+  restarts. The same holds for one that ends while it held the lock (somebody killed it): `cat`,
+  left behind, ends as well, because Node closes a child's standard input when the child exits, and
+  the state goes to `unavailable` once the pipes have closed.
+- **The lid.** By default logind ignores `sleep` inhibitors for the lid switch
+  (`LidSwitchIgnoreInhibited=yes`), and the daemon takes no `handle-lid-switch` lock, so closing the
+  lid still suspends.
+- `daemon.status` reports `keep_awake`: `off`, `idle` (on, and no work is under way), `holding`, or
+  `unavailable` (on, and it failed).
+
+The tests put a script in the program's place (`test/helpers/fake-inhibit.ts`): it records its start
+and runs the real `cat`. The setting is off by default, so no other test's daemon takes an inhibitor.
+
 ## 8. Models (`config.ts`, `provider.ts`, `loop.ts`)
 
 - **Ids:** model ids are `<provider>/<model>`, for example
@@ -2263,3 +2313,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-25 | `daemon backup` writes a consistent copy of `daemon.db` while the daemon runs or not (`VACUUM INTO` from a read-only connection), checks it with `PRAGMA integrity_check` before it gets its name, and keeps the newest 5 (`--keep`); `daemon backup list` and `daemon backup verify <file>`. No restore command and no event type: the README gives the restore by hand |
 | 2026-12-25 | `daemon search` (`board.search`) finds the posts whose body contains a text on every board, newest first, with a one-line snippet around the match; `--board`, `--author`, `--since <days>` and `--limit` narrow it, `--all` adds archived boards. A query over the `posts` table with a bound pattern, nothing stored |
 | 2026-12-25 | The ledger says how full each member's context was: `prompt_last` and `prompt_max` per run and per member (one call's input, cache-read and cache-write tokens together). `daemon board cost` shows the last as a `prompt` column and names each member whose largest was more |
+| 2026-12-25 | `[power] keep_awake = true` keeps the computer from sleeping while members work: the daemon holds a `systemd-inhibit` child while a member of any board is in a run or a board's job runs, or a member on hold runs again by itself within 6 hours, and releases it 60 s after the last work. The child's standard input is a pipe the daemon holds, so the inhibitor ends with the daemon, `kill -9` included. `daemon daemon status` shows `keep_awake` |

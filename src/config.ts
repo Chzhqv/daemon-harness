@@ -45,6 +45,8 @@ export interface Config {
   notifyDesktop?: boolean;
   /** `[notify] command`: a shell command the daemon runs with each notice. Unset: none. */
   notifyCommand?: string;
+  /** `[power] keep_awake`: whether the daemon keeps the computer from sleeping while members work. Default off. */
+  keepAwake?: boolean;
   /** `[projects."<folder>"]`, by the repository's folder as written, `~/` included. */
   projects?: Map<string, ProjectConfig>;
 }
@@ -207,6 +209,7 @@ const FileSchema = z.object({
   desktop: z.object({ enabled: z.boolean().default(false), display: z.string().min(1).optional() }).optional(),
   limits: z.object({ max_runs: z.number().int().positive().optional(), board_budget_usd: z.number().positive().optional() }).optional(),
   notify: z.object({ desktop: z.boolean().optional(), command: z.string().trim().min(1).optional() }).optional(),
+  power: z.object({ keep_awake: z.boolean().optional() }).optional(),
   projects: z.record(z.string().min(1), z.object({ worktree_setup: z.string().min(1).optional() })).optional(),
   drivers: z
     .object({
@@ -284,7 +287,7 @@ export function loadConfig(paths: StatePaths): Config {
   if (result.data.default_worker_model !== undefined) config.defaultWorkerModel = result.data.default_worker_model;
   const desktop = result.data.desktop;
   if (desktop !== undefined) config.desktop = { enabled: desktop.enabled, ...(desktop.display !== undefined ? { display: desktop.display } : {}) };
-  const { limits, notify, projects } = result.data;
+  const { limits, notify, power, projects } = result.data;
   if (limits !== undefined) {
     config.limits = {
       ...(limits.max_runs !== undefined ? { maxRuns: limits.max_runs } : {}),
@@ -293,6 +296,7 @@ export function loadConfig(paths: StatePaths): Config {
   }
   if (notify?.desktop !== undefined) config.notifyDesktop = notify.desktop;
   if (notify?.command !== undefined) config.notifyCommand = notify.command;
+  if (power?.keep_awake !== undefined) config.keepAwake = power.keep_awake;
   if (projects !== undefined) {
     config.projects = new Map(Object.entries(projects).map(([dir, p]) => [dir, p.worktree_setup !== undefined ? { worktreeSetup: p.worktree_setup } : {}]));
   }

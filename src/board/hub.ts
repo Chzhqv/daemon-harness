@@ -530,6 +530,27 @@ export class BoardHub {
     return n;
   }
 
+  /** Whether work is under way: a member of any board is in a run, or a job of any board is running. */
+  get busy(): boolean {
+    if (this.working > 0) return true;
+    // The engine also runs the commands of threads, under scopes of their own.
+    const mine = new Set([...this.#boards.keys()].map(formatBoardId));
+    return this.jobs.running().some((job) => mine.has(job.scope));
+  }
+
+  /**
+   * Whether a member of any board, on hold until its usage limit resets, runs again by itself
+   * within `ms` from now.
+   */
+  resumesWithin(ms: number): boolean {
+    const by = Date.now() + ms;
+    for (const b of this.#boards.values()) {
+      const at = b.resumesAt;
+      if (at !== null && at <= by) return true;
+    }
+    return false;
+  }
+
   /** Whether the daemon drains for a restart or an upgrade. */
   get draining(): boolean {
     return this.#draining;

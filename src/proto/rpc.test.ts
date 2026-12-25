@@ -196,6 +196,9 @@ describe("results", () => {
       connections: 1,
     });
     expect(result.threads_loaded).toBe(2);
+    // A daemon that predates the field says nothing of it: off.
+    expect(result.keep_awake).toBe("off");
+    expect(methods["daemon.status"].result.parse({ ...result, keep_awake: "holding" }).keep_awake).toBe("holding");
   });
 
   it("thread.create, with a started or null disposition", () => {

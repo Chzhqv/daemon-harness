@@ -473,6 +473,13 @@ export const methods = {
       /** Members ready to run that wait for a slot (`[limits] max_runs`). Absent (0) from a daemon that predates the field. */
       members_queued: CountSchema.default(0),
       connections: CountSchema,
+      /**
+       * `[power] keep_awake`: "off", "idle" (on, and no work is under way), "holding" (the sleep
+       * inhibitor is held) or "unavailable" (on, but the inhibitor could not be taken). A string, so
+       * that a state added later does not fail an older client. Absent (off) from a daemon that
+       * predates the field.
+       */
+      keep_awake: z.string().default("off"),
     }),
   },
   "daemon.shutdown": {

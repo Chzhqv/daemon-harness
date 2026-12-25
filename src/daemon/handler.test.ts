@@ -219,7 +219,7 @@ describe("methods", () => {
     await c.call("thread.create", { cwd: work, text: "go" });
     await c.call("thread.create", { cwd: work });
     const status = await c.call("daemon.status", {});
-    expect(status).toMatchObject({ started_ms: control.info.started_ms, build: "test-build", running: 1, threads_loaded: 2, connections: 3 });
+    expect(status).toMatchObject({ started_ms: control.info.started_ms, build: "test-build", running: 1, threads_loaded: 2, connections: 3, keep_awake: "off" });
     expect(status["uptime_ms"]).toBeGreaterThanOrEqual(5000);
     expect(await c.call("daemon.status")).toMatchObject({ running: 1 }); // params may be absent
   });

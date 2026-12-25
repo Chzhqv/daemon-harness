@@ -95,6 +95,17 @@ worktree_setup = "ln -s x y"
     expect(() => loadConfig(paths)).toThrow();
   });
 
+  it("reads [power] keep_awake, leaves it unset when absent, and refuses one that is not true or false", async () => {
+    await writeConfig("[power]\nkeep_awake = true\n");
+    expect(loadConfig(paths).keepAwake).toBe(true);
+    await writeConfig("[power]\nkeep_awake = false\n");
+    expect(loadConfig(paths).keepAwake).toBe(false);
+    await writeConfig("[power]\n");
+    expect(loadConfig(paths).keepAwake).toBeUndefined();
+    await writeConfig(`[power]\nkeep_awake = "yes"\n`);
+    expect(() => loadConfig(paths)).toThrow(/power\.keep_awake is not valid/);
+  });
+
   it.each(["max_runs = 0", "max_runs = 1.5", "board_budget_usd = 0", 'board_budget_usd = "10"'])("refuses the limit %s", async (line) => {
     await writeConfig(`[limits]\n${line}\n`);
     expect(() => loadConfig(paths)).toThrow(/limits\..* is not valid/);
