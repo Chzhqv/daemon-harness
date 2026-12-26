@@ -1226,6 +1226,13 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     tokens, cost, duration, and how it ended (`done`, `error`, `interrupted`, `held` at a usage
     limit, `running`), plus whether it redid an interrupted run (`resumed`), switched to its
     fallback model, or compacted. Then each member's sum and the board's.
+  - A Claude Code run that was stopped before Claude Code's result (interrupted, timed out, the
+    daemon killed) has its tokens, read from the stream, and a cost of 0, because the result is
+    the only place Claude Code says what a turn cost. Such a run has `cost_unreported: true` and
+    `cost not reported` on its line, and the board's total counts them (`total.cost_unreported`,
+    `N with cost not reported`): the total's cost leaves theirs out. The daemon does not estimate
+    it. If the member runs again in the same session, that run's cost is Claude Code's new total
+    less the last total it reported, so what the cut run cost may be counted there.
   - How full a member's context was: `prompt_last` and `prompt_max` of a run are what its last
     call, and its largest, gave the model to read (that one call's input, cache-read and
     cache-write tokens together). A member's `prompt_last` is that of its last run that says one,
@@ -2703,3 +2710,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-25 | `daemon board branches` and the app's Branches tab say whether each branch with commits would merge into the main checkout's HEAD: cleanly, with conflicts in the files named, or not checked and why (`merge_check` in `board.branches`). `git merge-tree --write-tree` does the merge in memory; what it stores goes into a temporary folder, so nothing is written into the repository. In the app's **Changes** list the files that would conflict have a mark |
 | 2026-12-25 | The desktop app has a **Usage** button in the top bar: a dialog with the report of `board.usage` for a range to pick (today, 7, 14 or 30 days, all): the totals, a bar a day, by model, board and driver, by what started the run, and the cache figures. Read when it opens, when a range is picked and on Refresh, never on a timer. The wording is in the new `app/src/usage.ts`, the elements in `app/src/panels.ts`. No daemon change |
 | 2026-12-25 | The app's self-test (`app/src/e2e.ts`) has six more steps, for what waits for the human, the dossier, the search, later posts, the Cost, Jobs and Branches tabs and the Usage dialog; it adds an orchestrator on the daemon driver for the first, so it makes two small model calls |
+| 2026-12-26 | The ledger says when a run's cost was never reported: a Claude Code run stopped before its result has tokens and a cost of 0, and now `cost_unreported: true`, `cost not reported` on its line of `daemon board cost`, and a count in the board's total. Read from the trace as before; nothing is estimated |

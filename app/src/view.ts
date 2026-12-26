@@ -385,7 +385,14 @@ export interface CostTotal {
 
 export function costTotal(l: BoardLedger): CostTotal {
   const t = l.total;
-  const odd = [...(t.errors > 0 ? [`${count(t.errors)} failed`] : []), ...(t.interrupted > 0 ? [`${count(t.interrupted)} interrupted`] : []), ...(t.held > 0 ? [`${count(t.held)} held`] : [])];
+  const unreported = t.cost_unreported ?? 0;
+  const odd = [
+    ...(t.errors > 0 ? [`${count(t.errors)} failed`] : []),
+    ...(t.interrupted > 0 ? [`${count(t.interrupted)} interrupted`] : []),
+    ...(t.held > 0 ? [`${count(t.held)} held`] : []),
+    // Their cost is not in the total above: Claude Code was stopped before it said it.
+    ...(unreported > 0 ? [`${count(unreported)} with cost not reported`] : []),
+  ];
   return {
     cost: usd(t.cost_usd_micros),
     line: `${some(t.runs, "run")} · ${some(t.calls, "model call")} · ${duration(t.duration_ms)} in runs`,
