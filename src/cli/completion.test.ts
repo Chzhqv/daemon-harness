@@ -262,7 +262,7 @@ describe("the bash script", () => {
     ["daemon notify ", ["test"]],
     ["daemon recap --", ["--hours", "--board", "--json"]],
     ["daemon daemon ", ["run", "status", "stop", "restart", "upgrade"]],
-    ["daemon board ", ["new", "list", "archive", "restore", "show", "watch", "wait", "cost", "usage", "export", "branches", "changes", "diff", "budget", "pin", "unpin", "thread"]],
+    ["daemon board ", ["new", "list", "archive", "restore", "show", "watch", "wait", "cost", "usage", "export", "branches", "changes", "diff", "budget", "recipe", "check", "pin", "unpin", "thread"]],
     ["daemon board export ", BOARDS],
     ["daemon board thread ", ["new", "rename", "archive"]],
     ["daemon member ", ["add", "retire"]],
@@ -377,7 +377,7 @@ describe("the bash script", () => {
 
     it("the word after the folder is the command's next argument again", () => {
       expect(complete(`daemon member add --repo ${work}/alpha `, { nounset })).toEqual(BOARDS);
-      expect(complete(`daemon board new --cwd ${work}/alpha --`, { nounset })).toEqual(["--cwd", "--model", "--driver", "--title", "--no-lead"]);
+      expect(complete(`daemon board new --cwd ${work}/alpha --`, { nounset })).toEqual(["--cwd", "--model", "--driver", "--title", "--recipe", "--no-lead"]);
     });
 
     it("no other flag's value is completed with a folder", () => {

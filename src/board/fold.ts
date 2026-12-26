@@ -12,11 +12,13 @@ import {
   type BoardEnvelope,
   type BoardId,
   type BoardSeq,
+  type BranchCheckResult,
   type Handle,
   type JobEndedEvent,
   type Participants,
   type Permission,
   type PostView,
+  type Recipe,
   type RetireReason,
 } from "../proto/board.js";
 import { subtree } from "./retire.js";
@@ -115,6 +117,12 @@ export class BoardFold {
   archived = false;
   /** The budget the human set, in micro-dollars (null: none); undefined: never set, so the config's default holds. */
   budget: number | null | undefined = undefined;
+  /** The recipe the board works by; null: none. */
+  recipe: Recipe | null = null;
+  /** A check of the branches that began and has not ended; null: none runs. */
+  openCheck: { by: Handle; command: string; handles: readonly Handle[] } | null = null;
+  /** The last check of the branches that ran to its end (`branches_checked`); null: none yet. */
+  lastCheck: { seq: BoardSeq; at_ms: number; by: Handle; command: string; results: readonly BranchCheckResult[] } | null = null;
   /** The budget the last `budget_reached` was written for; null once a budget is set after it. */
   budgetReached: number | null = null;
   /** The seq up to which the human has seen what waited for them (`human_seen`); 0: nothing yet. */
@@ -239,6 +247,17 @@ export class BoardFold {
         break;
       case "budget_reached":
         this.budgetReached = event.limit_usd_micros;
+        break;
+      case "recipe_set":
+        this.recipe = event.recipe;
+        break;
+      case "branches_check_started":
+        this.openCheck = { by: event.by, command: event.command, handles: event.handles };
+        break;
+      case "branches_checked":
+        this.openCheck = null;
+        // An interrupted check has no results: what the one before it said still stands.
+        if (!event.interrupted) this.lastCheck = { seq: env.seq, at_ms: env.at_ms, by: event.by, command: event.command, results: event.results };
         break;
       case "human_seen":
         this.seenThrough = Math.max(this.seenThrough, event.through);

@@ -160,6 +160,8 @@ function logBlock(j: JobRow, log: OpenLog, on: JobActions): HTMLElement {
 /** What `board.branches` returned. */
 export interface BranchesRead {
   data: readonly BranchView[];
+  /** The command of a check of the branches that runs now; null: none. Undefined: the daemon does not say, so it knows no check. */
+  checking?: string | null;
 }
 
 /** The list of changes open in a member's card. `data` and `error` are null until `board.changes` has answered. */
@@ -195,6 +197,8 @@ export interface BranchActions {
   refresh: () => void;
   /** Puts a merge command on the clipboard. */
   copy: (command: string) => void;
+  /** Starts a check of the branches with this command. */
+  check?: (command: string) => void;
 }
 
 /**
@@ -207,7 +211,43 @@ export function branchesPanel(read: BranchesRead | null, reading: boolean, open:
   const head = (say: string): HTMLElement => h("div", { class: "member branches-total", dataset: { e2e: "branches-total" } }, h("div", { class: "cost-head" }, h("span", { class: "muted small" }, say), refresh));
   if (read === null) return [head(reading ? "Reading the members' branches…" : "The branches were not read.")];
   if (read.data.length === 0) return [head("No member's worktree or branch is left.")];
-  return [head(branchesTotal(read.data)), ...branchRows(read.data).map((b) => branchCard(b, open?.handle === b.handle ? open : null, can, on))];
+  // A check runs in worktrees: with none left, or a daemon that knows no check, there is nothing to offer.
+  const checkable = read.checking !== undefined && on.check !== undefined && read.data.some((b) => b.path !== null);
+  return [head(branchesTotal(read.data)), ...(checkable ? [checkBar(read.checking ?? null, on.check!)] : []), ...branchRows(read.data).map((b) => branchCard(b, open?.handle === b.handle ? open : null, can, on))];
+}
+
+/**
+ * The check of the branches: one command, run in every member's worktree. While one runs, its
+ * command is shown in place of the field. The field keeps what was typed across a redraw: `put`
+ * keeps an element that stays, and the button reads the field that is beside it.
+ */
+function checkBar(running: string | null, check: (command: string) => void): HTMLElement {
+  if (running !== null) {
+    return h("div", { class: "member branch-test", dataset: { e2e: "branch-test" } }, h("div", { class: "muted small" }, "Checking every worktree, two at a time:"), h("div", { class: "job-cmd", title: running }, running));
+  }
+  const start = (from: HTMLElement): void => {
+    const field = from.parentElement?.querySelectorAll<HTMLInputElement>("[data-field]")[0];
+    const command = field?.value.trim() ?? "";
+    if (command !== "") check(command);
+  };
+  return h(
+    "div",
+    { class: "member branch-test", dataset: { e2e: "branch-test" } },
+    h(
+      "div",
+      { class: "branch-merge" },
+      h("input", {
+        placeholder: "A test command, such as npm test",
+        title: "Runs in every member's worktree. A branch passed when the command exits 0.",
+        "aria-label": "The command that checks the branches",
+        dataset: { field: "check", e2e: "branch-test-command" },
+        onkeydown: (e: Event) => {
+          if ((e as KeyboardEvent).key === "Enter") start(e.currentTarget as HTMLElement);
+        },
+      }),
+      h("button", { class: "small", title: "Runs the command in every member's worktree and marks the branches that passed", dataset: { e2e: "branch-test-run" }, onclick: (e: Event) => start(e.currentTarget as HTMLElement) }, "Check"),
+    ),
+  );
 }
 
 function branchCard(b: BranchRow, open: OpenChanges | null, can: Lists, on: BranchActions): HTMLElement {
@@ -227,6 +267,7 @@ function branchCard(b: BranchRow, open: OpenChanges | null, can: Lists, on: Bran
         )
       : work,
     b.check !== null ? h("div", { class: `small tone-${b.check.tone}`, dataset: { e2e: "branch-check" }, ...(b.check.hover !== null ? { title: b.check.hover } : {}) }, b.check.text) : null,
+    b.tested !== null ? h("div", { class: `small tone-${b.tested.tone}`, dataset: { e2e: "branch-tested" }, ...(b.tested.hover !== null ? { title: b.tested.hover } : {}) }, b.tested.text) : null,
     canList && open !== null ? changesBlock(open, b, can.diff, on) : null,
     // Cut at its start when it is too long (the style sheet): the end of a path says which worktree it is.
     b.path !== null ? h("div", { class: "muted branch-path", title: b.path }, h("bdi", {}, b.path)) : null,

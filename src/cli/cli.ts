@@ -10,9 +10,9 @@ import { statePaths } from "../paths.js";
 import { parseThreadId, type ThreadId } from "../proto/ids.js";
 import { CLI_MAIN, createThread, daemonRestart, daemonStatus, daemonStop, daemonUpgrade, describeError, threadShow, UPGRADE_WAIT_S, type Output } from "./commands.js";
 import { monitor } from "./monitor.js";
-import { parseBoardId, type BoardId } from "../proto/board.js";
+import { parseBoardId, RECIPES, type BoardId, type Recipe } from "../proto/board.js";
 import { SEARCH_LIMIT_MAX, SEARCH_TEXT_MAX } from "../proto/rpc.js";
-import { boardArchive, boardBranches, boardBudget, boardChanges, boardCost, boardDiff, boardExport, boardList, boardNew, boardPin, boardPost, boardSearch, boardShow, boardsRecap, boardThread, boardUsage, boardWait, followLog, laterCancel, laterList, memberAdd, memberRetire, memberTool, parseDuration, parseLocalTime, postLater, type ThreadCommand } from "./board.js";
+import { boardArchive, boardBranches, boardBudget, boardCheck, boardRecipe, boardChanges, boardCost, boardDiff, boardExport, boardList, boardNew, boardPin, boardPost, boardSearch, boardShow, boardsRecap, boardThread, boardUsage, boardWait, followLog, laterCancel, laterList, memberAdd, memberRetire, memberTool, parseDuration, parseLocalTime, postLater, type ThreadCommand } from "./board.js";
 import { claudeSetup, claudeStatusLine, installClaude, removeClaude, SETUP_TARGET, SetupError } from "./setup.js";
 import { installService, removeService, serviceStatusLine } from "./service.js";
 import { connectDaemon } from "./connect.js";
@@ -34,7 +34,7 @@ const USAGE = `usage:
   daemon thread <id> show [--json]
 
 boards (a lead and workers that talk through posts):
-  daemon board new [--cwd <dir>] [--model <id>] [--driver daemon|claude] [--title <t>] [--no-lead] [--] ["<first message>"]
+  daemon board new [--cwd <dir>] [--model <id>] [--driver daemon|claude] [--title <t>] [--recipe <name>] [--no-lead] [--] ["<first message>"]
   daemon board list [--all] [--json]
   daemon board archive <board>     (stops its agents and hides it; nothing is deleted)
   daemon board restore <board>
@@ -48,6 +48,8 @@ boards (a lead and workers that talk through posts):
   daemon board changes <board> <handle> [--json]     (the commits and files of that member's branch and worktree that are not merged)
   daemon board diff <board> <handle> <path> [--json]     (what changed in one of those files, as a unified diff)
   daemon board budget <board> [<usd>|none]     (shows it, or sets it: once the board's runs have cost that much, no new run starts)
+  daemon board recipe <board> [candidates|none]     (shows it, or sets it; candidates: several workers try the task, one command checks every branch, a branch that passes is merged)
+  daemon board check <board> [--timeout <seconds>] [--] <command>     (runs the command in every member's worktree, two at a time, waits, and says which branches passed: exit 0)
   daemon board pin <board> <seq>     (into the board's dossier, which every member is given)
   daemon board unpin <board> <seq>
   daemon board thread new <board> <slug> [--title <t>] [--participants <h,h|all>]     (default: all)
@@ -98,7 +100,9 @@ type Parsed =
   | { kind: "new"; cwd: string; model: string | undefined; follow: boolean; json: boolean; prompt: string }
   | { kind: "monitor"; id: ThreadId; after: number; json: boolean }
   | { kind: "thread-show"; id: ThreadId; json: boolean }
-  | { kind: "board-new"; cwd: string; model?: string; title?: string; lead: boolean; text?: string; driver?: "daemon" | "claude" }
+  | { kind: "board-new"; cwd: string; model?: string; title?: string; lead: boolean; text?: string; driver?: "daemon" | "claude"; recipe?: Recipe }
+  | { kind: "board-recipe"; board: BoardId; recipe?: Recipe | null }
+  | { kind: "board-check"; board: BoardId; command: string; timeoutS?: number }
   | { kind: "member-tool"; name: string; args: string }
   | { kind: "board-list"; json: boolean; all: boolean }
   | { kind: "board-archive"; board: BoardId; restore: boolean }
@@ -320,6 +324,14 @@ function countFlag(flags: ReadonlyMap<string, string | true>, name: string, fall
   return n;
 }
 
+/** A recipe's name; null for "none"; undefined when none was given. */
+function recipeArg(text: string | undefined): Recipe | null | undefined {
+  if (text === undefined) return undefined;
+  if (text === "none") return null;
+  if ((RECIPES as readonly string[]).includes(text)) return text as Recipe;
+  throw new UsageError(`not a recipe: ${text}; there is ${RECIPES.join(", ")}, and none`);
+}
+
 function parseBoard(rest: readonly string[]): Parsed {
   const [sub, ...tail] = rest;
   switch (sub) {
@@ -332,8 +344,12 @@ function parseBoard(rest: readonly string[]): Parsed {
           ["--title", "value"],
           ["--no-lead", "bool"],
           ["--driver", "value"],
+          ["--recipe", "value"],
         ]),
       );
+      const named = stringFlag(flags, "--recipe");
+      if (named !== undefined && !(RECIPES as readonly string[]).includes(named)) throw new UsageError(`--recipe is ${RECIPES.join(" or ")}, not ${named}`);
+      const recipe = named as Recipe | undefined;
       if (positionals.length > 1) throw new UsageError("board new takes at most one first message");
       const text = positionals[0];
       const lead = !flags.has("--no-lead");
@@ -349,7 +365,26 @@ function parseBoard(rest: readonly string[]): Parsed {
         ...(model !== undefined ? { model } : {}),
         ...(title !== undefined ? { title } : {}),
         ...(text !== undefined ? { text } : {}),
+        ...(recipe !== undefined ? { recipe } : {}),
       };
+    }
+    case "recipe": {
+      const { positionals } = scanArgs(tail, new Map());
+      const board = boardArg(positionals[0], "board recipe");
+      expectNoArgs(positionals.slice(2));
+      const recipe = recipeArg(positionals[1]);
+      return { kind: "board-recipe", board, ...(recipe !== undefined ? { recipe } : {}) };
+    }
+    case "check": {
+      // The words after the board are the command. After `--` its own flags are words too:
+      // `board check b1 -- npm test -- --run`.
+      const { flags, positionals } = scanArgs(tail, new Map<string, FlagKind>([["--timeout", "value"]]));
+      const board = boardArg(positionals[0], "board check");
+      const command = positionals.slice(1).join(" ");
+      if (command.trim() === "") throw new UsageError('board check needs a command, such as: daemon board check b1 -- npm test');
+      const timeoutS = flags.has("--timeout") ? countFlag(flags, "--timeout", 0) : undefined;
+      if (timeoutS !== undefined && timeoutS < 1) throw new UsageError("--timeout must be at least 1 second");
+      return { kind: "board-check", board, command, ...(timeoutS !== undefined ? { timeoutS } : {}) };
     }
     case "list": {
       const { flags, positionals } = scanArgs(
@@ -484,7 +519,7 @@ function parseBoard(rest: readonly string[]): Parsed {
     case "thread":
       return parseBoardThread(tail);
     case undefined:
-      throw new UsageError("board needs a command: new, list, show, watch, wait, cost, export, branches, changes, diff, budget, pin, unpin or thread");
+      throw new UsageError("board needs a command: new, list, show, watch, wait, cost, export, branches, changes, diff, budget, recipe, check, pin, unpin or thread");
     default:
       throw new UsageError(`unknown board command ${sub}`);
   }
@@ -1030,6 +1065,10 @@ export async function main(argv: string[], output: Output): Promise<number> {
       return boardChanges(paths, { board: parsed.board, handle: parsed.handle, json: parsed.json }, output);
     case "board-diff":
       return boardDiff(paths, { board: parsed.board, handle: parsed.handle, path: parsed.path, json: parsed.json }, output);
+    case "board-recipe":
+      return boardRecipe(paths, { board: parsed.board, ...(parsed.recipe !== undefined ? { recipe: parsed.recipe } : {}) }, output);
+    case "board-check":
+      return boardCheck(paths, { board: parsed.board, command: parsed.command, ...(parsed.timeoutS !== undefined ? { timeoutS: parsed.timeoutS } : {}) }, output);
     case "board-budget":
       return boardBudget(paths, { board: parsed.board, ...(parsed.usdMicros !== undefined ? { usdMicros: parsed.usdMicros } : {}) }, output);
     case "board-show":

@@ -12,7 +12,7 @@ import { boardTool, threadTool } from "../board/member.js";
 import type { BoardHub } from "../board/hub.js";
 import type { BoardStore } from "../board/store.js";
 import { LogPump } from "../board/subscription.js";
-import { HUMAN, MAIN_THREAD } from "../proto/board.js";
+import { HUMAN, MAIN_THREAD, type Recipe } from "../proto/board.js";
 import type { KeepAwakeState } from "./power.js";
 import { InvalidCwd, ThreadLoadError, ThreadNotFound, ThreadRegistry, UnknownModel } from "./registry.js";
 import { Subscription } from "./subscription.js";
@@ -196,8 +196,9 @@ export class DaemonHandler implements RpcHandler {
       }
       case "board.create": {
         if (this.#control.stopping) throw new RpcError(code.SHUTTING_DOWN, "daemon is shutting down");
-        const p = params as { cwd: string; title?: string; model?: string; lead: boolean; text?: string; driver?: "daemon" | "claude" };
+        const p = params as { cwd: string; title?: string; model?: string; lead: boolean; text?: string; driver?: "daemon" | "claude"; recipe?: Recipe };
         const board = this.#hub.create({
+          ...(p.recipe !== undefined ? { recipe: p.recipe } : {}),
           cwd: p.cwd,
           lead: p.lead,
           ...(p.title !== undefined ? { title: p.title } : {}),
@@ -232,8 +233,25 @@ export class DaemonHandler implements RpcHandler {
       }
       case "board.recap":
         return this.#hub.recap(params["since_ms"] as number, params["board"] as number | undefined);
-      case "board.branches":
-        return { branches: await this.#hub.get(params["board"] as number).branches() };
+      case "board.branches": {
+        const board = this.#hub.get(params["board"] as number);
+        // Read before the branches, which take a while: a check that ends meanwhile is then still
+        // said to run, with results that may be the earlier one's, and the next read has its own.
+        // Read after, it would be said to be over beside results it did not give.
+        const checking = board.fold.openCheck?.command ?? null;
+        return { branches: await board.branches(), checking };
+      }
+      case "board.check": {
+        const board = this.#hub.get(params["board"] as number);
+        const command = params["command"] as string;
+        const { handles } = board.startBranchCheck(HUMAN, command, params["timeout_ms"] as number | undefined);
+        return { board: board.id, command, handles };
+      }
+      case "board.recipe": {
+        const board = this.#hub.get(params["board"] as number);
+        board.setRecipe(HUMAN, params["recipe"] as Recipe | null);
+        return { board: board.info() };
+      }
       case "board.changes":
         return this.#hub.get(params["board"] as number).changes(params["handle"] as string);
       case "board.diff":

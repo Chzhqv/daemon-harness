@@ -4,7 +4,7 @@
  */
 import { closeSync, fchmodSync, fstatSync, openSync, writeFileSync } from "node:fs";
 import type { StatePaths } from "../paths.js";
-import { BoardEventSchema, formatBoardId, type BoardEnvelope, type BoardId, type BoardLedger, type Recap, type UsageReport } from "../proto/board.js";
+import { BoardEventSchema, formatBoardId, type BoardEnvelope, type BoardId, type BoardLedger, type Recap, type Recipe, type UsageReport } from "../proto/board.js";
 import { nativeParts } from "../proto/events.js";
 import { SEARCH_LIMIT_MAX, notify, type Result } from "../proto/rpc.js";
 import { NO_DAEMON_MESSAGE, NoDaemon, connectDaemon } from "./connect.js";
@@ -112,6 +112,15 @@ export function renderBoardEvent(raw: Raw, slugs: Map<number, string>): string {
       return `${at} board restored by @${String(e["by"])}`;
     case "budget_set":
       return `${at} @${String(e["by"])} ${e["usd_micros"] === null ? "removed the board's budget" : `set the board's budget to ${dollars(Number(e["usd_micros"]))}`}`;
+    case "recipe_set":
+      return `${at} @${String(e["by"])} ${e["recipe"] === null ? "took the board's recipe away" : `set the board's recipe to ${String(e["recipe"])}`}`;
+    case "branches_check_started":
+      return `${at} @${String(e["by"])} started a check of the branches: ${String(e["command"])}`;
+    case "branches_checked": {
+      const results = Array.isArray(e["results"]) ? (e["results"] as { ended?: unknown; exit_code?: unknown }[]) : [];
+      const passed = results.filter((r) => r.ended === "exited" && r.exit_code === 0).length;
+      return e["interrupted"] === true ? `${at} the check of the branches was interrupted by a restart` : `${at} the check of the branches ended: ${passed} of ${results.length} passed`;
+    }
     case "budget_reached":
       return `${at} budget reached: ${dollars(Number(e["spent_usd_micros"]))} of ${dollars(Number(e["limit_usd_micros"]))}; no new run starts`;
     case "human_seen":
@@ -252,13 +261,14 @@ export function renderTraceEvent(raw: Raw): string {
 
 export async function boardNew(
   paths: StatePaths,
-  opts: { cwd: string; model?: string; title?: string; lead: boolean; text?: string; driver?: "daemon" | "claude" },
+  opts: { cwd: string; model?: string; title?: string; lead: boolean; text?: string; driver?: "daemon" | "claude"; recipe?: Recipe },
   output: Output,
 ): Promise<number> {
   return withDaemon(paths, output, 2, async ({ client }) => {
     const { board, defaults } = await client.call("board.create", {
       cwd: opts.cwd,
       lead: opts.lead,
+      ...(opts.recipe !== undefined ? { recipe: opts.recipe } : {}),
       ...(opts.model !== undefined ? { model: opts.model } : {}),
       ...(opts.driver !== undefined ? { driver: opts.driver } : {}),
       ...(opts.title !== undefined ? { title: opts.title } : {}),
@@ -568,7 +578,7 @@ export function mergeLine(c: NonNullable<Result<"board.branches">["branches"][nu
 /** `daemon board branches`: each worktree and branch of the board's members that is still there, and how to merge it. */
 export async function boardBranches(paths: StatePaths, opts: { board: BoardId; json: boolean }, output: Output): Promise<number> {
   return withDaemon(paths, output, 2, async ({ client }) => {
-    const { branches } = await client.call("board.branches", { board: opts.board });
+    const { branches, checking } = await client.call("board.branches", { board: opts.board });
     if (opts.json) {
       output.out(JSON.stringify(branches));
       return 0;
@@ -584,9 +594,59 @@ export async function boardBranches(paths: StatePaths, opts: { board: BoardId; j
       if (b.path !== null) output.out(`    ${b.path}`);
       if (b.merge !== null) output.out(`    ${b.merge}`);
       if (b.merge_check) output.out(`    ${mergeLine(b.merge_check)}`);
+      if (b.check) output.out(`    ${checkLine(b.check)}`);
       if (b.retired && b.ahead === 0 && b.uncommitted === 0) output.out("    merged and clean: the next retire or daemon start removes it");
     }
+    if (checking) output.out(`a check is running: ${checking}`);
     return 0;
+  });
+}
+
+type BranchCheck = NonNullable<Result<"board.branches">["branches"][number]["check"]>;
+
+/** What the board's last check said of one branch, in a line. */
+export function checkLine(c: BranchCheck): string {
+  const how = c.passed ? "passed" : c.ended === "exited" ? `failed (exit ${String(c.exit_code)})` : c.ended === "not_run" ? "not run" : `failed (${c.ended.replaceAll("_", " ")})`;
+  const notes = [
+    ...(c.uncommitted > 0 ? [`ran with ${c.uncommitted} uncommitted file(s), which a merge would not have`] : []),
+    ...(c.stale ? ["the branch has changed since: check again"] : []),
+  ];
+  return `check ${how} in ${seconds(c.ms)}: ${c.command}${notes.length > 0 ? ` (${notes.join("; ")})` : ""}`;
+}
+
+/** `daemon board recipe`: shows a board's recipe, sets it or takes it away (null). */
+export async function boardRecipe(paths: StatePaths, opts: { board: BoardId; recipe?: Recipe | null }, output: Output): Promise<number> {
+  return withDaemon(paths, output, 2, async ({ client }) => {
+    const { board } =
+      opts.recipe === undefined ? await client.call("board.get", { board: opts.board, posts: 0 }) : await client.call("board.recipe", { board: opts.board, recipe: opts.recipe });
+    output.out(`${formatBoardId(board.id)} ${board.recipe === null ? "has no recipe" : `recipe ${board.recipe}`}`);
+    return 0;
+  });
+}
+
+/**
+ * `daemon board check`: starts a check of the branches and waits for its end, then says how each
+ * branch did. Exit 0 when at least one passed, 1 when none did or the check was cut.
+ */
+export async function boardCheck(paths: StatePaths, opts: { board: BoardId; command: string; timeoutS?: number }, output: Output): Promise<number> {
+  return withDaemon(paths, output, 2, async ({ client }) => {
+    // Results older than this are an earlier check's (the CLI and the daemon are on one machine, so one clock).
+    const from = Date.now() - 1;
+    const started = await client.call("board.check", { board: opts.board, command: opts.command, ...(opts.timeoutS !== undefined ? { timeout_ms: opts.timeoutS * 1000 } : {}) });
+    output.err(`checking ${started.handles.map((h) => `@${h}`).join(", ")}`);
+    for (;;) {
+      await delay(500);
+      const { branches, checking } = await client.call("board.branches", { board: opts.board });
+      if (checking) continue;
+      const checked = branches.filter((b) => b.check != null && started.handles.includes(b.handle) && b.check.at_ms >= from);
+      // No result though it ended: the daemon was restarted while it ran.
+      if (checked.length === 0) {
+        output.err("the check was interrupted and has no results; run it again");
+        return 1;
+      }
+      for (const b of checked) output.out(`@${b.handle}  ${b.branch}  ${checkLine(b.check!)}`);
+      return checked.some((b) => b.check!.passed) ? 0 : 1;
+    }
   });
 }
 

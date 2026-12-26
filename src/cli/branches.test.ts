@@ -52,6 +52,7 @@ afterEach(async () => {
   else process.env["HOME"] = savedHome;
   await server.close();
   await hub.interruptAll();
+  await hub.jobs.close("system", "the test is over");
   hub.closeAll();
   store.close();
   await fake.close();
@@ -116,6 +117,45 @@ it("says under each branch with commits what merging it would do, and gives it a
   ]);
   // Reading writes no event, and asks no model.
   expect([store.boardEnvelopes(b.id).length, fake.requests.length]).toEqual([events, 0]);
+});
+
+it("sets a board's recipe, checks its branches with a command and says which passed, each check with its own results", async () => {
+  expect(await cli("board", "new", "--cwd", repo, "--no-lead", "--recipe", "candidates")).toMatchObject({ code: 0, out: "b1" });
+  expect((await cli("board", "recipe", "b1")).out).toBe("b1 recipe candidates");
+  expect(await cli("board", "recipe", "b1", "other")).toMatchObject({ code: 2, err: expect.stringContaining("not a recipe: other; there is candidates, and none") });
+  expect(await cli("board", "check", "b1")).toMatchObject({ code: 2, err: expect.stringContaining("board check needs a command") });
+  // No member has a worktree yet: the daemon refuses, and nothing is written.
+  expect(await cli("board", "check", "b1", "true")).toMatchObject({ code: 1, out: "" });
+
+  const b = hub.get(1);
+  const good = await b.spawnMember({ handle: "good", permission: "worker", workspace: "worktree" });
+  await b.spawnMember({ handle: "bad", permission: "worker", workspace: "worktree" });
+  await writeFile(join(good.cwd, "fix.txt"), "the fix\n");
+  git(good.cwd, "add", ".");
+  git(good.cwd, "commit", "-q", "-m", "the fix");
+
+  const first = await cli("board", "check", "b1", "--", "test", "-f", "fix.txt");
+  expect([first.code, first.err]).toEqual([0, "checking @good, @bad"]);
+  expect(first.out.split("\n")).toEqual([
+    expect.stringMatching(/^@good {2}daemon\/b1\/good {2}check passed in \d+\.\ds: test -f fix\.txt$/),
+    expect.stringMatching(/^@bad {2}daemon\/b1\/bad {2}check failed \(exit 1\) in \d+\.\ds: test -f fix\.txt$/),
+  ]);
+  expect((await cli("board", "branches", "b1")).out).toMatch(/merges cleanly\n {4}check passed in \d+\.\ds: test -f fix\.txt\n/);
+
+  // The next check gives its own results, not the ones before it; none passed, so it exits 1.
+  const second = await cli("board", "check", "b1", "--timeout", "1", "--", "sleep", "20");
+  expect(second.code).toBe(1);
+  expect(second.out.split("\n")).toEqual([
+    expect.stringMatching(/^@good {2}daemon\/b1\/good {2}check failed \(timed out\) in 1\.\ds: sleep 20$/),
+    expect.stringMatching(/^@bad {2}daemon\/b1\/bad {2}check failed \(timed out\) in 1\.\ds: sleep 20$/),
+  ]);
+
+  expect((await cli("board", "recipe", "b1", "none")).out).toBe("b1 has no recipe");
+  const log = (await cli("board", "watch", "b1", "--no-follow")).out;
+  expect(log).toContain("@human set the board's recipe to candidates");
+  expect(log).toContain("@human started a check of the branches: test -f fix.txt");
+  expect(log).toContain("the check of the branches ended: 1 of 2 passed");
+  expect(log).toContain("@human took the board's recipe away");
 });
 
 it("says how many more files would conflict, and that git named none", () => {

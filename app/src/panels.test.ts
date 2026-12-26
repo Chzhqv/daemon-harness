@@ -30,6 +30,12 @@ class FakeElement {
   readonly style: Record<string, string>;
   scrollTop = 0;
   scrollLeft = 0;
+  /** What was typed into a field: not in its HTML. */
+  value = "";
+
+  get parentElement(): FakeElement | null {
+    return this.parent;
+  }
 
   constructor(tag: string) {
     this.tagName = tag.toUpperCase();
@@ -457,6 +463,37 @@ describe("the Branches tab's elements", () => {
     expect(marked(box, "branches-total").textContent).toBe("No member's worktree or branch is left.Refresh");
     marked(box, "branches-refresh").click();
     expect(done).toEqual(["refresh"]);
+  });
+
+  it("offers a check of the branches where the daemon knows one and a worktree is left, keeps what was typed, and shows what each branch did", () => {
+    const done: string[] = [];
+    const on: BranchActions = { ...actions().on, check: (command) => done.push(command) };
+    const box = new FakeElement("div");
+    // An older daemon says nothing of a check; with no worktree left there is nothing to run it in.
+    show(box, panel({ data: [branch()] }, false, on));
+    expect(marked(box, "branch-test")).toBeUndefined();
+    show(box, panel({ data: [branch({ path: null })], checking: null }, false, on));
+    expect(marked(box, "branch-test")).toBeUndefined();
+
+    show(box, panel({ data: [branch()], checking: null }, false, on));
+    marked(box, "branch-test-run").click(); // nothing typed: nothing starts
+    const field = marked(box, "branch-test-command");
+    field.value = "  npm test  ";
+    show(box, panel({ data: [branch()], checking: null }, true, on)); // a redraw keeps the field
+    expect(marked(box, "branch-test-command")).toBe(field);
+    marked(box, "branch-test-run").click();
+    expect(done).toEqual(["npm test"]);
+
+    show(box, panel({ data: [branch()], checking: "npm test" }, false, on));
+    expect([marked(box, "branch-test").textContent, marked(box, "branch-test-run")]).toEqual(["Checking every worktree, two at a time:npm test", undefined]);
+
+    const check = { command: "npm test", at_ms: 1, passed: true, ended: "exited", exit_code: 0, ms: 1234, tail: "ok", uncommitted: 0, stale: false };
+    show(box, panel({ data: [branch({ check }), branch({ handle: "w2", check: { ...check, passed: false, exit_code: 1, tail: "1 failed" } })], checking: null }, false, on));
+    const lines = box.querySelectorAll("[data-e2e]").filter((x) => x.dataset["e2e"] === "branch-tested");
+    expect(lines.map((l) => [l.textContent, l.className, l.attrs.get("title")])).toEqual([
+      ["check passed · 1.2 s", "small tone-live", "npm test\n\nok"],
+      ["check failed (exit 1) · 1.2 s", "small tone-bad", "npm test\n\n1 failed"],
+    ]);
   });
 
   it("shows a card a branch, the ones with work first, and copies the merge command its button shows", () => {

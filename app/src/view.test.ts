@@ -13,6 +13,7 @@ import {
   branchesTotal,
   branchRows,
   checkLine,
+  testedLine,
   wouldConflict,
   budgetLine,
   changesStay,
@@ -573,6 +574,7 @@ describe("the Branches tab", () => {
       merge: "git -C /home/u/shop merge daemon/b1-w1",
       check: null, // as from a daemon that does not give the field
       conflicts: [],
+      tested: null,
       note: null,
       changes: true,
     });
@@ -628,6 +630,17 @@ describe("the Branches tab", () => {
     const cut = changesView({ ...changes, commits_more: 1, files: [{ ...file, uncommitted: true }], files_more: 12 });
     expect([cut.total, cut.uncommitted, cut.moreCommits, cut.moreFiles]).toEqual(["2 commits · 13 files", "1 of those listed not committed", "and 1 more commit", "and 12 more files"]);
     expect(changesView({ ...changes, commits: [], files: [] }).total).toBe("Nothing differs from main.");
+  });
+
+  it("words what the last check said of a branch, and does not colour a result the branch has left behind", () => {
+    const c = { command: "npm test", at_ms: 1, passed: true, ended: "exited", exit_code: 0, ms: 2040, tail: "", uncommitted: 0, stale: false };
+    expect([undefined, null].map(testedLine)).toEqual([null, null]);
+    expect(testedLine(c)).toEqual({ text: "check passed · 2.0 s", tone: "live", hover: "npm test" });
+    expect(testedLine({ ...c, passed: false, exit_code: 2, tail: "boom\n" })).toEqual({ text: "check failed (exit 2) · 2.0 s", tone: "bad", hover: "npm test\n\nboom\n" });
+    expect(testedLine({ ...c, passed: false, ended: "timed_out", exit_code: null })?.text).toBe("check failed (timed out) · 2.0 s");
+    expect(testedLine({ ...c, passed: false, ended: "not_run", exit_code: null })?.text).toBe("check not run · 2.0 s");
+    expect(testedLine({ ...c, uncommitted: 2 })).toMatchObject({ text: "check passed · 2.0 s · with 2 files not committed, which a merge would not have", tone: "warn" });
+    expect(testedLine({ ...c, stale: true })).toMatchObject({ text: "check passed · 2.0 s · the branch has changed since", tone: "plain" });
   });
 
   it("words what a merge would do, with the files that would conflict or the reason in the hover text", () => {

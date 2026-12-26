@@ -405,6 +405,33 @@ When the board's directory is a git repository, a worker can get its own checkou
   reason is given. (`node_modules/` in `.gitignore` does not match a link; `node_modules` does.)
   Workers that share a folder also share what one of them changes in it.
 
+### Candidates chosen by a test
+
+For a task where one attempt often misses, a board can work by candidates: the lead has two or three
+workers try the same task, each in its own worktree, one command is run in every worktree, and a
+branch that passed is merged. It is off unless you ask for it, and it costs about as many times more
+as there are workers.
+
+```sh
+daemon board new --recipe candidates "Fix the rounding bug in the cart total"
+daemon board recipe b1 candidates    # the same for a board that exists; `none` takes it away
+daemon board recipe b1               # what it has
+daemon board check b1 -- npm test    # run it yourself: every worktree, two at a time
+daemon board check b1 --timeout 1200 -- npm test
+```
+
+- The recipe's steps are pinned into the board's dossier, and the lead gets one tool more,
+  `branches_check`. It first finds or writes a test command that fails now for the task's reason,
+  then starts the workers, runs the check, and merges one branch that passed. If none passed it says
+  so and merges nothing.
+- A branch passed when the command exited 0 in its worktree. The limit is 10 minutes a worktree
+  unless `--timeout` says (60 at most). `daemon board check` waits, prints a line a branch, and
+  exits 0 when at least one passed. It works on any board whose members have worktrees.
+- The result is a post in #main, and `daemon board branches` shows it under each branch until the
+  branch changes ("the branch has changed since: check again"). A worktree with uncommitted files is
+  said as that: a merge brings only what is committed.
+- The daemon picks no branch and makes no model call for the check; the command decides.
+
 ### Budgets and a cap on runs at once
 
 ```sh

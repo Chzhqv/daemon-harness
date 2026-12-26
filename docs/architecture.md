@@ -142,8 +142,9 @@ transaction so they can never disagree with the logs.
 section 7, The thread tool), `member_added`, `member_retired`, `posted`,
 `pin_changed` (section 7, The dossier), `archived`, `restored`, `budget_set` and `budget_reached`
 (section 7, Budget and run cap), `human_seen` (section 7, What waits for the human), and the job events:
-(section 7, Budget and run cap), the wait events and the later post events (both below), and the
-job events:
+(section 7, Budget and run cap), `recipe_set`, `branches_check_started` and `branches_checked`
+(section 7, Recipes and the check of the branches), the wait events and the later post events (both
+below), and the job events:
 
 | Type          | Meaning                                                                                                    |
 | ------------- | ---------------------------------------------------------------------------------------------------------- |
@@ -1496,6 +1497,44 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   as a unified diff (`daemon board diff`), with the file's line counts in its first line unless the
   diff was cut ("not counted"), and the app opens it under the file's row.
 
+### Recipes and the check of the branches (`board.ts`, `member.ts`)
+
+A board may have a **recipe**: a way of working the human chose for it. There is one, `candidates`,
+and a board has none unless the human sets it (`daemon board new --recipe candidates`,
+`daemon board recipe`, the app's New board form; RPC `board.create` with `recipe`, `board.recipe`).
+
+- Setting it writes `recipe_set` and posts the recipe's steps in #general as the human's pinned
+  post, so they are in the dossier every member is given, after a compaction too. The steps: find or
+  write one test command that fails now for the task's reason; start two or three workers in
+  worktrees with the same brief; run the command in every worktree; merge one branch that passed,
+  and none that failed. Setting the recipe a board already has writes nothing. Taking it away
+  (`none`) writes `recipe_set` with null and leaves the post, which the human unpins.
+- With `candidates` the board's leads are offered one tool more, `branches_check`; a worker is not,
+  and on a board without the recipe nobody is, so such a board's members get the prompt and tools
+  they got before.
+- **The check** (`BoardRuntime.startBranchCheck`; tool `branches_check`, RPC `board.check`,
+  `daemon board check <board> -- <command>`) runs one shell command in the worktree of every
+  member that has one, retired members' kept ones included, two at a time, each as a job outside
+  the board's job book with a time limit (10 minutes unless given, 60 at most). A branch **passed**
+  when the command ran to its end and exited 0. A worker cannot start one, and one runs at a time
+  (`EBUSY`). The human may start one on any board, with or without the recipe.
+- It answers at once with the members it covers: a Claude Code member's tool call is answered
+  within 35 s or not at all, and a test run takes longer. `branches_check_started` is written at
+  the start. At the end `branches_checked` is written with, for each branch, its head commit, how
+  many files were uncommitted in the worktree, how the command ended, its exit code, time and the
+  last 1.5 KB of its output; in the same transaction the daemon posts the result in #main, waking
+  whoever asked (the human for the human's or a client's check).
+- `board.branches` gives each branch what the last check said of it (`check`) and marks it
+  `stale` when the branch's head has moved or its count of uncommitted files has changed since,
+  and it gives the command of a check that runs now (`checking`). A result with uncommitted files
+  says so: a merge brings only what is committed.
+- **A daemon that ends while a check runs** leaves `branches_check_started` without its end. The
+  commands are stopped with the daemon's other jobs at the next start, and `recover()` then writes
+  `branches_checked` with `interrupted` and no results, and the post that tells whoever asked to
+  run it again. The results of the check before it stay.
+- The daemon makes no model call for any of this, and it chooses no branch: the command decides
+  which passed, and the lead or the human merges.
+
 ### Budget and run cap (`board.ts`, `slots.ts`)
 
 Two things hold new runs back. Neither moves a cursor, so what was held back is delivered when it may run.
@@ -1857,7 +1896,7 @@ and runs the real `cat`. The setting is off by default, so no other test's daemo
 | Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.budget`, `board.branches`, `board.search` |
 | Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.recap`, `board.budget`, `board.branches` |
 | Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.later`, `board.laters`, `board.later_cancel`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.budget`, `board.branches` |
-| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.budget`, `board.branches`, `board.changes` |
+| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.budget`, `board.branches`, `board.changes`, `board.recipe`, `board.check` |
 | Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.budget`, `board.branches`, `board.changes`, `board.diff` |
 | Members | `member.add`, `member.retire`, `member.tool` (member token only)                                                          |
 | Jobs    | `job.list`, `job.read`, `job.stop` (the human's job control, section 7)                                                   |
@@ -1949,7 +1988,8 @@ check, timed on the monotonic clock):
 
 ```
 daemon daemon run | status [--json] | stop [--force] | restart [--force] | upgrade [--now] [--wait <s>] [--always]
-daemon board new [--cwd <dir>] [--model <id>] [--driver daemon|claude] [--title <t>] [--no-lead] [--] ["<first message>"]
+daemon board new [--cwd <dir>] [--model <id>] [--driver daemon|claude] [--title <t>] [--recipe <name>] [--no-lead] [--] ["<first message>"]
+daemon board recipe <board> [candidates|none]  ·  daemon board check <board> [--timeout <seconds>] [--] <command>     # exit 0: a branch passed
 daemon board list | show <board> | watch <board> | wait <board> | cost <board> | branches <board> [--json]
 daemon board changes <board> <handle> [--json]  ·  daemon board diff <board> <handle> <path> [--json]
 daemon board budget <board> [<usd>|none]
@@ -2702,4 +2742,5 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-25 | `daemon board diff <board> <handle> <path>` (RPC `board.diff`) shows the diff of one file that `daemon board changes` lists, from the merge base to what the worktree holds, at most 2000 lines and 256 KiB. The path must be a file that differs, so nothing outside the worktree is read. It writes nothing. In the desktop app's **Changes** list a click on a file opens its diff under the row, and **Ask @member** there starts a question about it in the composer |
 | 2026-12-25 | `daemon board branches` and the app's Branches tab say whether each branch with commits would merge into the main checkout's HEAD: cleanly, with conflicts in the files named, or not checked and why (`merge_check` in `board.branches`). `git merge-tree --write-tree` does the merge in memory; what it stores goes into a temporary folder, so nothing is written into the repository. In the app's **Changes** list the files that would conflict have a mark |
 | 2026-12-25 | The desktop app has a **Usage** button in the top bar: a dialog with the report of `board.usage` for a range to pick (today, 7, 14 or 30 days, all): the totals, a bar a day, by model, board and driver, by what started the run, and the cache figures. Read when it opens, when a range is picked and on Refresh, never on a timer. The wording is in the new `app/src/usage.ts`, the elements in `app/src/panels.ts`. No daemon change |
+| 2026-12-26 | A board can have a recipe, `candidates` (`daemon board new --recipe candidates`, `daemon board recipe`, the app's New board form): its steps are pinned into the dossier and its lead is offered `branches_check`, which runs one command in every member's worktree, two at a time, and posts in #main which branches passed (exit 0). The human starts the same check with `daemon board check` or **Check** on the app's Branches tab, on any board. The start and the end are in the log (`recipe_set`, `branches_check_started`, `branches_checked`); a check the daemon's end cut is written as interrupted at the next start and whoever asked is told. A board without the recipe offers nobody a tool more. Off by default: several candidates cost about as many times more, and no measurement here has shown what they gain |
 | 2026-12-25 | The app's self-test (`app/src/e2e.ts`) has six more steps, for what waits for the human, the dossier, the search, later posts, the Cost, Jobs and Branches tabs and the Usage dialog; it adds an orchestrator on the daemon driver for the first, so it makes two small model calls |

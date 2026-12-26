@@ -625,7 +625,7 @@ function onBoardNote(note: LiveNote): void {
     // A member that comes or goes changes which worktrees there are. A retired member's clean
     // worktree goes a while after the event, so the read is then made again (`readBranches`).
     if (e.type === "member_retired" && tabs.open === "branches") tabs.branchesSettle = BRANCH_SETTLE_READS;
-    if (e.type === "member_added" || e.type === "member_retired") void readBranches(false);
+    if (e.type === "member_added" || e.type === "member_retired" || e.type === "branches_check_started" || e.type === "branches_checked") void readBranches(false);
   } else if (tabs.open === "jobs") {
     // A job's start and end change only what the Jobs tab shows, and a member's commands come many
     // a minute: the board is not read again, and the jobs only while that tab is open.
@@ -1213,7 +1213,15 @@ let branchTimer: number | undefined;
 let sureTimer: number | undefined;
 const costActions = { refresh: (): void => void readCost(true) };
 const jobActions = { log: toggleLog, stop: stopJob, refreshLog: (job: number): void => void readLog(job) };
-const branchActions = { changes: toggleChanges, diff: toggleDiff, ask: askMember, refresh: (): void => void readBranches(true), copy: (command: string): void => void copyCommand(command) };
+const branchActions = { changes: toggleChanges, diff: toggleDiff, ask: askMember, refresh: (): void => void readBranches(true), copy: (command: string): void => void copyCommand(command), check: (command: string): void => void checkBranches(command) };
+
+/** The Check button of the Branches tab: starts the command in every worktree; the read that follows shows it running. */
+async function checkBranches(command: string): Promise<void> {
+  const id = state.boardId;
+  if (id === null) return;
+  const r = await guard("Starting the check", () => daemon.call<{ handles: string[] }>("board.check", { board: id, command }));
+  if (r !== undefined) void readBranches(false);
+}
 
 /** A newly opened board starts on Members, with nothing of the board before it. */
 function closeTabs(): void {
@@ -1289,11 +1297,11 @@ async function readBranches(asked: boolean): Promise<void> {
   mine.branchesReading = true;
   mine.branchesOwed = false;
   renderTabs();
-  const call = (): Promise<{ branches: BranchView[] }> => daemon.call("board.branches", { board: id });
+  const call = (): Promise<{ branches: BranchView[]; checking?: string | null }> => daemon.call("board.branches", { board: id });
   const r = asked ? await guard("Reading the branches", call) : await call().catch(() => undefined);
   mine.branchesReading = false;
   if (mine !== tabs) return; // another tab or board was opened meanwhile
-  if (r !== undefined) mine.branches = { data: r.branches };
+  if (r !== undefined) mine.branches = { data: r.branches, ...(r.checking !== undefined ? { checking: r.checking } : {}) };
   // An open list is read again with the branches, or closed when its card has no changes any more.
   if (mine.changes !== null) {
     if (r !== undefined && !changesStay(mine.changes.handle, r.branches)) toggleChanges(mine.changes.handle);
@@ -1302,6 +1310,12 @@ async function readBranches(asked: boolean): Promise<void> {
   renderTabs();
   clearTimeout(branchTimer);
   if (mine.branchesOwed) return void readBranches(false);
+  // A check that runs is read again until it has ended: its end is an event too, which a
+  // connection that dropped meanwhile would not bring.
+  if (typeof r?.checking === "string") {
+    branchTimer = window.setTimeout(() => void readBranches(false), BRANCH_SETTLE_MS);
+    return;
+  }
   if (mine.branchesSettle > 0 && (r === undefined || r.branches.some(awaitsRemoval))) {
     mine.branchesSettle--;
     branchTimer = window.setTimeout(() => void readBranches(false), BRANCH_SETTLE_MS);
@@ -1576,6 +1590,12 @@ function openNewBoard(): void {
   const lead = h("select", { name: "lead" }, h("option", { value: "" }, "Default driver"), h("option", { value: "daemon" }, "daemon"), h("option", { value: "claude" }, "Claude Code"), h("option", { value: "none" }, "no lead"));
   const model = h("input", { name: "model", placeholder: "lead's model (blank: default)" });
   const text = h("textarea", { name: "text", rows: 3, placeholder: "First message to the lead (optional)" });
+  const recipe = h(
+    "select",
+    { name: "recipe", title: "Candidates: the lead has two or three workers try the task, each in its own worktree, runs one test command in every one, and merges a branch that passed. It costs about that many times more." },
+    h("option", { value: "" }, "One attempt (default)"),
+    h("option", { value: "candidates" }, "Candidates, chosen by a test"),
+  );
   dlg.replaceChildren(
     h(
       "form",
@@ -1593,6 +1613,7 @@ function openNewBoard(): void {
               ...(title.value.trim() !== "" ? { title: title.value.trim() } : {}),
               ...(withLead && model.value.trim() !== "" ? { model: model.value.trim() } : {}),
               ...(withLead && text.value.trim() !== "" ? { text: text.value.trim() } : {}),
+              ...(recipe.value !== "" ? { recipe: recipe.value } : {}),
             }),
           ).then(async (r) => {
             if (r === undefined) return;
@@ -1629,6 +1650,7 @@ function openNewBoard(): void {
       ),
       h("label", {}, "Title", title),
       h("div", { class: "row" }, h("label", {}, "Lead", lead), h("label", {}, "Model", model)),
+      h("label", {}, "Way of working", recipe),
       h("label", {}, "First message", text),
       h("div", { class: "row end" }, h("button", { type: "button", onclick: () => dlg.close() }, "Cancel"), h("button", { type: "submit", class: "primary", dataset: { e2e: "create-board" } }, "Create")),
     ),

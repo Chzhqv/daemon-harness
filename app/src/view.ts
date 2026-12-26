@@ -2,7 +2,7 @@
  * Pure helpers for what the app shows: no DOM, no Tauri, so they are tested on their own.
  */
 import type { AttentionItem } from "./api.ts";
-import type { BoardInfo, BoardLedger, BranchChanges, BranchView, ChangedFile, FileDiff, JobLog, JobView, LedgerRun, MergeCheck } from "./api.ts";
+import type { BoardInfo, BoardLedger, BranchChanges, BranchCheck, BranchView, ChangedFile, FileDiff, JobLog, JobView, LedgerRun, MergeCheck } from "./api.ts";
 
 export type TraceLineKind = "run" | "context" | "model" | "call" | "result" | "error" | "note";
 
@@ -702,6 +702,8 @@ export interface BranchRow {
   check: CheckLine | null;
   /** The files that would conflict, as far as the daemon names them, to mark them in the open list. */
   conflicts: readonly string[];
+  /** What the board's last check of the branches said of it. Null: it was not in one, or the daemon does not say. */
+  tested: CheckLine | null;
   /** What happens to a retired member's branch that is merged and clean. Null for any other. */
   note: string | null;
   /** It holds commits to merge or files to commit, so there are changes to list. */
@@ -724,6 +726,20 @@ export function checkLine(c: MergeCheck | null | undefined): CheckLine | null {
   return { text: `would conflict in ${some(c.files.length + c.files_more, "file")}`, tone: "warn", hover: [...c.files, ...(c.files_more > 0 ? [`and ${count(c.files_more)} more`] : [])].join("\n") };
 }
 
+/**
+ * What the board's last check said of a branch, in a few words. `hover`: the command and the end
+ * of its output. A result of a branch that has changed since is said as that, in no colour.
+ */
+export function testedLine(c: BranchCheck | null | undefined): CheckLine | null {
+  if (c === null || c === undefined) return null;
+  const how = c.passed ? "check passed" : c.ended === "exited" ? `check failed (exit ${String(c.exit_code)})` : c.ended === "not_run" ? "check not run" : `check failed (${c.ended.replaceAll("_", " ")})`;
+  const took = `${(c.ms / 1000).toFixed(1)} s`;
+  const hover = c.tail.trim() === "" ? c.command : `${c.command}\n\n${c.tail}`;
+  if (c.stale) return { text: `${how} · ${took} · the branch has changed since`, tone: "plain", hover };
+  if (c.passed && c.uncommitted > 0) return { text: `${how} · ${took} · with ${some(c.uncommitted, "file")} not committed, which a merge would not have`, tone: "warn", hover };
+  return { text: `${how} · ${took}`, tone: c.passed ? "live" : "bad", hover };
+}
+
 /** True when a branch holds work that is nowhere else: commits to merge, or files to commit. */
 function holdsWork(b: BranchView): boolean {
   return b.ahead > 0 || b.uncommitted > 0;
@@ -744,6 +760,7 @@ function branchRow(b: BranchView): BranchRow {
     merge: b.merge,
     check: checkLine(b.merge_check),
     conflicts: b.merge_check?.state === "conflicts" ? b.merge_check.files : [],
+    tested: testedLine(b.check),
     note: awaitsRemoval(b) ? "Merged and clean: the daemon removes it when its member's retire is done, or at its next start." : null,
     changes: holdsWork(b),
   };
