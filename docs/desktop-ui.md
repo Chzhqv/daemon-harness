@@ -127,7 +127,8 @@ every member, without a terminal.
   member's trace for `board.usage`. The Usage dialog reads it when it opens, when another range is
   picked and on **Refresh**: never on a timer, and never while it is closed. It makes one read at a
   time; a range picked during a read is read after it, and the answer for the range before is
-  dropped. Closing the dialog drops what was read, and it opens again with 14 days. With a daemon
+  dropped. Closing the dialog drops what was read, and it opens again with 14 days; a read that was
+  under way when it closed is not cut, and a dialog opened again meanwhile waits for it before its own. With a daemon
   that does not know `board.usage`, the dialog says that the daemon is older, and the **Usage**
   button goes away until the live connection opens again.
 - **The Branches tab does not follow a member's commits.** The daemon runs git and `du` for each

@@ -1641,6 +1641,8 @@ function openNewBoard(): void {
 
 /** The open Usage dialog; null while it is closed. Each opening starts from nothing. */
 let usage: UsageState | null = null;
+/** The last `board.usage` call, settled or not; it never rejects. */
+let usageCall: Promise<void> = Promise.resolve();
 const usageActions = { range: pickRange, refresh: (): void => void readUsage(), open: openUsageBoard, close: (): void => $<HTMLDialogElement>("#usage-dialog").close() };
 
 function openUsage(): void {
@@ -1651,6 +1653,8 @@ function openUsage(): void {
 
 /** However it was closed: an answer still on its way is dropped, and the keyboard is back on the button. */
 function usageClosed(): void {
+  // The event comes a moment after the close: a dialog opened again by then is left as it is.
+  if ($<HTMLDialogElement>("#usage-dialog").open) return;
   usage = null;
   $("#usage").replaceChildren();
   $("#usage-open").focus();
@@ -1679,9 +1683,15 @@ async function readUsage(): Promise<void> {
   renderUsage();
   let days: number | null;
   do {
+    // The read of a dialog that was closed meanwhile is still under way in the daemon: this one
+    // waits for it, so closing and opening again never has two of them running.
+    await usageCall;
+    if (mine !== usage) return;
     days = mine.days;
     try {
-      const { usage: data } = await daemon.call<{ usage: UsageReport }>("board.usage", usageParams(days, Date.now()));
+      const call = daemon.call<{ usage: UsageReport }>("board.usage", usageParams(days, Date.now()));
+      usageCall = call.then(() => undefined, () => undefined);
+      const { usage: data } = await call;
       mine.older = false;
       mine.error = null;
       if (mine.days === days) mine.read = { data, read_ms: Date.now() };

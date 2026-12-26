@@ -122,7 +122,7 @@ export function daysView(u: UsageReport, now: number): DaysView {
   const today = localDay(now);
   const last = had.at(-1) ?? today;
   const days = u.since_ms === null ? had.slice(-MOST_DAYS) : calendar(localDay(u.since_ms), last > today ? last : today);
-  // A subscription's driver records no cost: the bars are then the tokens.
+  // No day shown has a recorded cost (a provider may report none): the bars are then the tokens.
   const free = !days.some((d) => (byDay.get(d)?.cost_usd_micros ?? 0) > 0);
   const size = (t: UsageTotals): number => (free ? inputSide(t) + t.output : t.cost_usd_micros);
   const totals = days.map((d) => byDay.get(d) ?? NONE);
