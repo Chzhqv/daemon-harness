@@ -91,6 +91,12 @@ export interface ClaudeDriverConfig {
   leanSession?: { lead?: boolean; worker?: boolean };
   /** `code_mode`: whether members run with Claude Code's Code Mode (tools called from scripts). Default on. */
   codeMode?: boolean;
+  /**
+   * `cache_ttl`: how long Claude Code asks the prompt cache to keep a member's conversation, "5m"
+   * or "1h", for a lead and for a worker. One value in the file (`cache_ttl = "5m"`) is for both;
+   * `[drivers.claude.cache_ttl]` sets each. A role left unset: Claude Code's own choice.
+   */
+  cacheTtl?: { lead?: "5m" | "1h"; worker?: "5m" | "1h" };
   /** `[drivers.claude.deny_daemon_files]`: whether a lead, and a worker, get the deny rules for the daemon's own files. Both on unless set. */
   denyDaemonFiles?: { lead?: boolean; worker?: boolean };
   /** `resume_after_limit`: a member held at a usage limit runs again by itself once the limit resets. Default on. */
@@ -226,6 +232,9 @@ const FileSchema = z.object({
           strict_tools: z.object({ lead: z.boolean().optional(), worker: z.boolean().optional() }).optional(),
           lean_session: z.object({ lead: z.boolean().optional(), worker: z.boolean().optional() }).optional(),
           code_mode: z.boolean().optional(),
+          cache_ttl: z
+            .union([z.enum(["5m", "1h"]), z.strictObject({ lead: z.enum(["5m", "1h"]).optional(), worker: z.enum(["5m", "1h"]).optional() })])
+            .optional(),
           resume_after_limit: z.boolean().optional(),
         })
         .optional(),
@@ -314,6 +323,17 @@ export function loadConfig(paths: StatePaths): Config {
       ...(claude.strict_tools !== undefined ? { strictTools: perRole(claude.strict_tools) } : {}),
       ...(claude.lean_session !== undefined ? { leanSession: perRole(claude.lean_session) } : {}),
       ...(claude.code_mode !== undefined ? { codeMode: claude.code_mode } : {}),
+      ...(claude.cache_ttl !== undefined
+        ? {
+            cacheTtl:
+              typeof claude.cache_ttl === "string"
+                ? { lead: claude.cache_ttl, worker: claude.cache_ttl }
+                : {
+                    ...(claude.cache_ttl.lead !== undefined ? { lead: claude.cache_ttl.lead } : {}),
+                    ...(claude.cache_ttl.worker !== undefined ? { worker: claude.cache_ttl.worker } : {}),
+                  },
+          }
+        : {}),
       ...(claude.resume_after_limit !== undefined ? { resumeAfterLimit: claude.resume_after_limit } : {}),
     };
   }

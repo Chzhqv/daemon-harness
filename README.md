@@ -293,6 +293,10 @@ lead = false      # worker = false for workers
   [drivers.claude]
   code_mode = true                    # default: tools are called from scripts
 
+  [drivers.claude.cache_ttl]          # the prompt cache's lifetime, "5m" or "1h" (see below)
+  lead = "1h"                         # unset: Claude Code's own choice
+  worker = "5m"                       # unset: Claude Code's own choice
+
   [drivers.claude.strict_tools]       # the short tool list
   lead = false                        # default true: the lead gets every Claude Code tool but the team tools
   worker = true                       # default
@@ -301,6 +305,19 @@ lead = false      # worker = false for workers
   lead = false                        # default true: the lead gets your own plugins, skills and hooks back
   worker = true                       # default
   ```
+
+  `cache_ttl` sets how long the prompt cache keeps a member's conversation
+  (`CLAUDE_CODE_PROMPT_CACHE_TTL`). On a Claude subscription Claude Code asks for one hour, and
+  an hour's cache writes are charged at a higher rate than five minutes'. `"5m"` is cheaper for
+  members whose runs have no pause longer than five minutes between two model calls; after a
+  longer pause (a long command, a member woken again later) the whole conversation is written to
+  the cache again, which costs more than the hour would have. It changes only the price: a
+  member's conversation is kept in its session and sent whole with every call, whatever the
+  cache holds. A worker that works without pauses suits `"5m"`; a lead that waits for its
+  workers suits `"1h"`. `cache_ttl = "5m"` under `[drivers.claude]` sets both roles at once. A
+  role left unset gets nothing from the daemon. `daemon board usage` shows the effect: its last
+  table says, by the time since the member's call before, how much was read from the cache and
+  how much was written to it.
 
 - `AGENTS.md` reaches every Claude Code member: the daemon sends the project's `AGENTS.md` files
   (from the project root down to the member's folder, each cut at 20,000 bytes) in the member's

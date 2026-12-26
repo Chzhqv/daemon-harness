@@ -231,8 +231,9 @@ function idleTable(u: UsageReport): CellTable {
     ["over 60 minutes", u.idle.over_1h],
   ];
   return {
-    head: ["time since the member's call before", "calls", "read", "from cache"],
-    rows: rows.map(([label, i]) => [label, count(i.calls), count(i.input_side), percent(i.cache_read, i.input_side)]),
+    // "written": large after a pause means the cache had expired and the conversation was written again.
+    head: ["time since the member's call before", "calls", "read", "written", "from cache"],
+    rows: rows.map(([label, i]) => [label, count(i.calls), count(i.input_side), i.cache_write === undefined ? "-" : count(i.cache_write), percent(i.cache_read, i.input_side)]),
   };
 }
 

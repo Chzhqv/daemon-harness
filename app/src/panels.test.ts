@@ -378,7 +378,8 @@ describe("the Usage dialog's elements", () => {
       [["run started by", "runs", "calls", "input", "cache write", "cache read", "output", "cost", "from cache"]],
       [["a post of the human", "1", "2", "10", "90", "900", "50", "$1.00", "90.0%"]],
     ]);
-    expect(times!.children[1]!.children.map(texts)[0]).toEqual(["a member's first call", "1", "100", "50.0%"]);
+    // "written" is a dash here: this report is from a daemon that does not say it yet.
+    expect(times!.children[1]!.children.map(texts)[0]).toEqual(["a member's first call", "1", "100", "-", "50.0%"]);
   });
 
   it("calls back with the range and the board clicked; a board that is not listed is a plain row", () => {

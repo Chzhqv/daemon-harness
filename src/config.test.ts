@@ -226,6 +226,23 @@ effort = "minimal"
     expect(loadConfig(paths).claude).toEqual({});
   });
 
+  it("reads cache_ttl as 5m or 1h and refuses anything else", async () => {
+    // One value is for a lead and a worker alike.
+    await writeConfig('[drivers.claude]\ncache_ttl = "5m"\n');
+    expect(loadConfig(paths).claude).toEqual({ cacheTtl: { lead: "5m", worker: "5m" } });
+    await writeConfig('[drivers.claude]\ncache_ttl = "10m"\n');
+    expect(() => loadConfig(paths)).toThrow(/cache_ttl/);
+    // A table sets each role; a role it leaves out stays Claude Code's own choice.
+    await writeConfig('[drivers.claude.cache_ttl]\nlead = "1h"\nworker = "5m"\n');
+    expect(loadConfig(paths).claude).toEqual({ cacheTtl: { lead: "1h", worker: "5m" } });
+    await writeConfig('[drivers.claude.cache_ttl]\nworker = "5m"\n');
+    expect(loadConfig(paths).claude).toEqual({ cacheTtl: { worker: "5m" } });
+    await writeConfig('[drivers.claude.cache_ttl]\nworker = "2h"\n');
+    expect(() => loadConfig(paths)).toThrow(/cache_ttl/);
+    await writeConfig('[drivers.claude.cache_ttl]\nworkers = "5m"\n');
+    expect(() => loadConfig(paths)).toThrow(/cache_ttl/);
+  });
+
   it("reads the per-role session switches and code_mode; both roles are strict and lean unless set", async () => {
     await writeConfig(`
 [drivers.claude]

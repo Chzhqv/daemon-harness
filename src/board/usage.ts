@@ -41,7 +41,7 @@ interface Bucket {
 }
 
 const emptyTotals = (): UsageTotals => ({ runs: 0, calls: 0, input: 0, cache_read: 0, cache_write: 0, output: 0, cost_usd_micros: 0 });
-const emptyIdle = (): { calls: number; input_side: number; cache_read: number } => ({ calls: 0, input_side: 0, cache_read: 0 });
+const emptyIdle = (): { calls: number; input_side: number; cache_read: number; cache_write: number } => ({ calls: 0, input_side: 0, cache_read: 0, cache_write: 0 });
 
 /**
  * The report over `members`. With `since_ms`, only replies recorded at or after it are counted; the
@@ -112,6 +112,7 @@ export function usageReport(members: readonly UsageMember[], options: { since_ms
       kind.calls += 1;
       kind.input_side += reply.input + reply.cache_read + reply.cache_write;
       kind.cache_read += reply.cache_read;
+      kind.cache_write += reply.cache_write;
     }
   }
 
