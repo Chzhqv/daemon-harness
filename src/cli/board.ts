@@ -317,6 +317,13 @@ const STATE_LETTERS = { added: "A", changed: "M", deleted: "D", renamed: "R" } a
 /** A path on one line: one that holds a newline or another control character is quoted. */
 const pathText = (path: string): string => (/[\x00-\x1f\x7f]/.test(path) ? JSON.stringify(path) : path);
 
+/** A day in local time, `YYYY-MM-DD`: the day the person reading it had, not UTC's. */
+function localDay(ms: number): string {
+  const d = new Date(ms);
+  const two = (n: number): string => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
+}
+
 /** `daemon board changes`, as lines: the branch, its commits, its files and the totals. */
 export function renderChanges(c: Result<"board.changes">): string[] {
   const head = `@${c.handle}  ${c.branch}`;
@@ -325,7 +332,7 @@ export function renderChanges(c: Result<"board.changes">): string[] {
   if (c.commits.length === 0 && c.files.length === 0) return [`${head}  nothing differs from ${c.target}`, ...elsewhere];
   const out = [`${head}  into ${c.target}`, ...elsewhere];
   if (c.commits.length > 0) out.push("commits:");
-  for (const k of c.commits) out.push(`  ${k.sha.slice(0, 7)}  ${new Date(k.at_ms).toISOString().slice(0, 10)}  ${oneLine(k.subject)}`);
+  for (const k of c.commits) out.push(`  ${k.sha.slice(0, 7)}  ${localDay(k.at_ms)}  ${oneLine(k.subject)}`);
   if (c.commits_more > 0) out.push(`  and ${c.commits_more} more commit(s)`);
   if (c.files.length > 0) out.push("files:");
   for (const f of c.files) {

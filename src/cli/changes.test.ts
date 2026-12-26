@@ -23,8 +23,10 @@ let hub: BoardHub;
 let server: UnixServer;
 let savedHome: string | undefined;
 
+/** Noon on 2026-12-24 where the test runs: the CLI prints a commit's local day. */
+const NOON = new Date(2026, 11, 24, 12).toISOString();
 const git = (cwd: string, ...args: string[]): string =>
-  execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", env: { ...process.env, GIT_AUTHOR_DATE: "2026-12-24T12:00:00Z", GIT_COMMITTER_DATE: "2026-12-24T12:00:00Z" } }).trim();
+  execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", env: { ...process.env, GIT_AUTHOR_DATE: NOON, GIT_COMMITTER_DATE: NOON } }).trim();
 
 beforeEach(async () => {
   home = await mkdtemp("/tmp/daemon-chg-"); // short: a socket's path is limited to 108 bytes
@@ -100,21 +102,24 @@ it("prints the commits, the files and the totals, of a retired member too, and t
 
   const json = await cli("board", "changes", "b1", "w1", "--json");
   expect(JSON.parse(json.out)).toEqual(await b.changes("w1"));
-  expect(JSON.parse(json.out)).toMatchObject({ handle: "w1", branch: "daemon/b1/w1", target: "main", commits: [{ sha, subject: "the work", at_ms: Date.parse("2026-12-24T12:00:00Z") }], commits_more: 0, files_more: 0 });
+  expect(JSON.parse(json.out)).toMatchObject({ handle: "w1", branch: "daemon/b1/w1", target: "main", commits: [{ sha, subject: "the work", at_ms: Date.parse(NOON) }], commits_more: 0, files_more: 0 });
   // Reading writes no event, and asks no model.
   expect([store.boardEnvelopes(b.id).length, fake.requests.length]).toEqual([events, 0]);
 });
 
 it("says how much a cut list leaves out, and which file was too large to count", () => {
   const file = { path: "f", state: "added" as const, added: 4, removed: 0, committed: true, uncommitted: false };
+  // A commit's day is the local one: late in the evening west of UTC it is not UTC's next day.
+  const late = new Date(2026, 11, 25, 23, 30).getTime();
+  expect(renderChanges({ handle: "w1", branch: "x", elsewhere: null, target: "main", commits: [{ sha: "0123456789", subject: "s", at_ms: late }], commits_more: 0, files: [], files_more: 0 })[2]).toBe("  0123456  2026-12-25  s");
   expect(renderChanges({ handle: "w1", branch: "x", elsewhere: "feature", target: "main", commits: [], commits_more: 0, files: [], files_more: 0 })).toEqual([
     "@w1  x  nothing differs from main",
     "the worktree is on feature, not on x: this is what the worktree holds, and merging x does not bring it",
   ]);
-  expect(renderChanges({ handle: "w1", branch: "x", elsewhere: null, target: "main", commits: [{ sha: "0123456789", subject: "s", at_ms: 0 }], commits_more: 2, files: [file, { ...file, path: "big", added: null, uncommitted: true }], files_more: 12 })).toEqual([
+  expect(renderChanges({ handle: "w1", branch: "x", elsewhere: null, target: "main", commits: [{ sha: "0123456789", subject: "s", at_ms: new Date(2026, 11, 24, 12).getTime() }], commits_more: 2, files: [file, { ...file, path: "big", added: null, uncommitted: true }], files_more: 12 })).toEqual([
     "@w1  x  into main",
     "commits:",
-    "  0123456  1970-01-01  s",
+    "  0123456  2026-12-24  s",
     "  and 2 more commit(s)",
     "files:",
     "  A  +4 -0  f",
