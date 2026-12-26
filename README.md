@@ -318,7 +318,10 @@ When the board's directory is a git repository, a worker can get its own checkou
   are kept and a `[worktree]` post says where; the next retire or daemon start tries again.
 - `--repo <dir>` (tool: `repo`) picks a repository inside the board's directory.
 - `daemon board branches <board>` lists each worktree and branch that is left: what is not merged or
-  not committed, its size on disk, and the command that merges it.
+  not committed, its size on disk, and the command that merges it. Under a branch with commits to merge
+  it says what that command would do: "merges cleanly", "would conflict in 3 file(s): …" or "merge not
+  checked: …" (git before 2.38 cannot tell). It tries the merge in memory and changes nothing.
+  Uncommitted changes in the main checkout are not looked at, and git may refuse a merge over them.
 - `daemon board changes <board> <handle>` lists what one of them holds: the commits not merged yet, and
   each file with its state (A, M, D or R), its lines added and removed, and `(uncommitted)` when the
   worktree has changes to it that are not committed. It changes nothing. When the member switched its
@@ -449,8 +452,10 @@ run is going. **Jobs** shows what `daemon job list --all` does, the running jobs
 counts the running ones (`Jobs 2`). Click a job to read the end of its log (`daemon job read`), and
 stop a running one with **Stop**, then **Sure?** (`daemon job stop`). **Branches** shows what
 `daemon board branches` does: each member's worktree and branch that is still there, the ones with
-commits to merge or files to commit first, its size, and the merge command with a **Copy** button.
-**Changes** on such a card opens its commits and files (`daemon board changes`), and closes them.
+commits to merge or files to commit first, its size, whether it would merge cleanly, and the merge
+command with a **Copy** button.
+**Changes** on such a card opens its commits and files (`daemon board changes`), and closes them; a ✕
+marks a file in which the merge would conflict.
 Click a file there to see its diff under it (`daemon board diff`); **Ask @w1** under the diff starts a
 message to that member about the file in the composer, for you to finish and send.
 The tab is read when it opens, by **Refresh**, and when a member is added or retired (after a

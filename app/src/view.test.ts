@@ -8,6 +8,8 @@ import {
   baseName,
   branchesTotal,
   branchRows,
+  checkLine,
+  wouldConflict,
   budgetLine,
   changesStay,
   changesView,
@@ -394,6 +396,8 @@ describe("the Branches tab", () => {
       tone: "warn",
       path: "/wt/b1/w1",
       merge: "git -C /home/u/shop merge daemon/b1-w1",
+      check: null, // as from a daemon that does not give the field
+      conflicts: [],
       note: null,
       changes: true,
     });
@@ -427,7 +431,7 @@ describe("the Branches tab", () => {
       elsewhere: null,
       commits: [{ sha: "0123456", subject: "Add a cart" }],
       moreCommits: null,
-      files: [{ letter: "M", tone: "plain", file: "a.ts", path: "a.ts", lines: "+3 −1", uncommitted: false, hover: "changed, committed: a.ts" }],
+      files: [{ letter: "M", tone: "plain", file: "a.ts", path: "a.ts", lines: "+3 −1", uncommitted: false, conflict: null, hover: "changed, committed: a.ts" }],
       moreFiles: null,
     });
     const rows = changesView({
@@ -449,6 +453,29 @@ describe("the Branches tab", () => {
     const cut = changesView({ ...changes, commits_more: 1, files: [{ ...file, uncommitted: true }], files_more: 12 });
     expect([cut.total, cut.uncommitted, cut.moreCommits, cut.moreFiles]).toEqual(["2 commits · 13 files", "1 of those listed not committed", "and 1 more commit", "and 12 more files"]);
     expect(changesView({ ...changes, commits: [], files: [] }).total).toBe("Nothing differs from main.");
+  });
+
+  it("words what a merge would do, with the files that would conflict or the reason in the hover text", () => {
+    expect([undefined, null].map(checkLine)).toEqual([null, null]);
+    expect(checkLine({ state: "clean" })).toEqual({ text: "merges cleanly", tone: "live", hover: null });
+    expect(checkLine({ state: "unknown", reason: "no luck" })).toEqual({ text: "merge not checked", tone: "plain", hover: "no luck" });
+    expect(checkLine({ state: "conflicts", files: ["a.ts"], files_more: 0 })).toEqual({ text: "would conflict in 1 file", tone: "warn", hover: "a.ts" });
+    expect(checkLine({ state: "conflicts", files: ["a.ts", "b.ts"], files_more: 3 })).toEqual({ text: "would conflict in 5 files", tone: "warn", hover: "a.ts\nb.ts\nand 3 more" });
+    expect(checkLine({ state: "conflicts", files: [], files_more: 0 })).toEqual({ text: "would conflict", tone: "warn", hover: "git names no file" });
+    const rows = branchRows([branch({ handle: "a", ahead: 1, merge_check: { state: "conflicts", files: ["a.ts"], files_more: 2 } }), branch({ handle: "b", ahead: 1, merge_check: { state: "clean" } })]);
+    expect(rows.map((r) => [r.check?.text, r.conflicts])).toEqual([["would conflict in 3 files", ["a.ts"]], ["merges cleanly", []]]);
+  });
+
+  it("marks the listed files that would conflict, by either name of a renamed one, but none of a worktree that left its branch", () => {
+    const names = [{ path: "a.ts" }, { path: "new.ts", from: "old.ts" }, { path: "c.ts" }];
+    const marked = (conflicts: string[], elsewhere: string | null = null): boolean[] => names.map((f) => wouldConflict(f, elsewhere, conflicts));
+    expect(marked(["a.ts", "old.ts"])).toEqual([true, true, false]);
+    expect(marked(["new.ts", "other.ts"])).toEqual([false, true, false]);
+    expect(marked([])).toEqual([false, false, false]);
+    expect(marked(["a.ts"], "feature")).toEqual([false, false, false]);
+    const file: ChangedFile = { path: "a.ts", state: "changed", added: 3, removed: 1, committed: true, uncommitted: false };
+    const changes: BranchChanges = { handle: "w1", branch: "b", elsewhere: null, target: "dev", commits: [], commits_more: 0, files: [file, { ...file, path: "c.ts" }], files_more: 0 };
+    expect(changesView(changes, ["a.ts"]).files.map((f) => f.conflict)).toEqual(["would conflict when merged into dev", null]);
   });
 
   it("words a file's diff: each hunk's header, its lines with their signs, and a note", () => {

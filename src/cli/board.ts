@@ -288,6 +288,14 @@ export async function boardCost(paths: StatePaths, opts: { board: BoardId; json:
 
 const size = (bytes: number | null): string => (bytes === null ? "-" : bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.ceil(bytes / 1e6)} MB`);
 
+/** What merging a branch would do, on one line. */
+export function mergeLine(c: NonNullable<Result<"board.branches">["branches"][number]["merge_check"]>): string {
+  if (c.state === "clean") return "merges cleanly";
+  if (c.state === "unknown") return `merge not checked: ${oneLine(c.reason, 200)}`;
+  if (c.files.length === 0) return "would conflict; git names no file";
+  return `would conflict in ${c.files.length + c.files_more} file(s): ${c.files.map(pathText).join(", ")}${c.files_more > 0 ? ` and ${c.files_more} more` : ""}`;
+}
+
 /** `daemon board branches`: each worktree and branch of the board's members that is still there, and how to merge it. */
 export async function boardBranches(paths: StatePaths, opts: { board: BoardId; json: boolean }, output: Output): Promise<number> {
   return withDaemon(paths, output, 2, async ({ client }) => {
@@ -306,6 +314,7 @@ export async function boardBranches(paths: StatePaths, opts: { board: BoardId; j
       output.out(`@${b.handle}${b.retired ? " (retired)" : ""}  ${b.branch}  ${work.join(", ")}`);
       if (b.path !== null) output.out(`    ${b.path}`);
       if (b.merge !== null) output.out(`    ${b.merge}`);
+      if (b.merge_check) output.out(`    ${mergeLine(b.merge_check)}`);
       if (b.retired && b.ahead === 0 && b.uncommitted === 0) output.out("    merged and clean: the next retire or daemon start removes it");
     }
     return 0;

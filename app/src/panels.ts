@@ -4,7 +4,7 @@
  */
 import type { BoardInfo, BoardLedger, BranchChanges, BranchView, FileDiff, JobLog, JobView } from "./api.ts";
 import { h, type Child } from "./dom.ts";
-import { branchesTotal, branchRows, budgetLine, changesView, costRows, costTotal, diffView, earlier, jobRows, logView, runRows, tabLabel, TABS, UNCOMMITTED_MARK, type BranchRow, type CostRow, type FileRow, type JobRow, type RunRow, type Tab, type Tone } from "./view.ts";
+import { branchesTotal, branchRows, budgetLine, changesView, CONFLICT_MARK, costRows, costTotal, diffView, earlier, jobRows, logView, runRows, tabLabel, TABS, UNCOMMITTED_MARK, type BranchRow, type CostRow, type FileRow, type JobRow, type RunRow, type Tab, type Tone } from "./view.ts";
 
 /** What `board.cost` returned, and when. */
 export interface LedgerRead {
@@ -224,7 +224,8 @@ function branchCard(b: BranchRow, open: OpenChanges | null, can: Lists, on: Bran
           h("button", { class: "small", title: open !== null ? "Closes the list" : "Lists the commits and files", "aria-expanded": String(open !== null), dataset: { changes: b.handle }, onclick: (e: Event) => on.changes((e.currentTarget as HTMLElement).dataset["changes"] ?? "") }, "Changes"),
         )
       : work,
-    canList && open !== null ? changesBlock(open, b.retired, can.diff, on) : null,
+    b.check !== null ? h("div", { class: `small tone-${b.check.tone}`, dataset: { e2e: "branch-check" }, ...(b.check.hover !== null ? { title: b.check.hover } : {}) }, b.check.text) : null,
+    canList && open !== null ? changesBlock(open, b, can.diff, on) : null,
     // Cut at its start when it is too long (the style sheet): the end of a path says which worktree it is.
     b.path !== null ? h("div", { class: "muted branch-path", title: b.path }, h("bdi", {}, b.path)) : null,
     // The command is in the button's HTML: a button that a refresh keeps then copies what it shows.
@@ -241,11 +242,11 @@ function branchCard(b: BranchRow, open: OpenChanges | null, can: Lists, on: Bran
 }
 
 /** What a branch changed, inside its card: the commits, then the files, in a block that scrolls. */
-function changesBlock(open: OpenChanges, retired: boolean, canDiff: boolean, on: BranchActions): HTMLElement {
+function changesBlock(open: OpenChanges, { retired, conflicts }: BranchRow, canDiff: boolean, on: BranchActions): HTMLElement {
   const box = (...inside: Child[]): HTMLElement => h("div", { class: "branch-changes small", dataset: { e2e: "branch-changes" } }, ...inside);
   if (open.error !== null) return box(h("div", { class: "tone-bad change-error" }, open.error));
   if (open.data === null) return box(h("div", { class: "muted" }, "Reading its changes…"));
-  const v = changesView(open.data);
+  const v = changesView(open.data, conflicts);
   const more = (text: string | null): Child => (text !== null ? h("div", { class: "muted" }, text) : null);
   return box(
     h("div", { class: "muted" }, h("span", {}, v.total), v.uncommitted !== null ? h("span", {}, " · ", h("span", { class: "tone-warn" }, UNCOMMITTED_MARK), ` ${v.uncommitted}`) : null),
@@ -269,6 +270,7 @@ function fileLine(f: FileRow): Child[] {
     h("code", { class: `tone-${f.tone}` }, f.letter),
     h("span", { class: "branch-path" }, h("bdi", {}, f.path)),
     h("span", { class: "num muted" }, f.lines),
+    f.conflict !== null ? h("span", { class: "tone-warn", title: f.conflict }, CONFLICT_MARK) : null,
     f.uncommitted ? h("span", { class: "tone-warn" }, UNCOMMITTED_MARK) : null,
   ];
 }

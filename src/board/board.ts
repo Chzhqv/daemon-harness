@@ -1097,7 +1097,7 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
   async branches(): Promise<(BranchState & { handle: Handle; retired: boolean })[]> {
     const all = [...this.fold.members.values()].map(async (m) => {
       const w = worktreeOf(m.options);
-      const state = w === null ? null : await branchState(w);
+      const state = w === null ? null : await branchState(w, this.#tmpRoot());
       return state === null ? [] : [{ handle: m.handle, retired: m.retired !== null, ...state }];
     });
     return (await Promise.all(all)).flat();
@@ -2310,8 +2310,13 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
   }
 
   #tmpPath(handle: Handle): string {
+    return join(this.#tmpRoot(), `${formatBoardId(this.id)}-${handle}`);
+  }
+
+  /** This daemon's folder under the system's temp folder. */
+  #tmpRoot(): string {
     const daemon = createHash("sha256").update(this.#deps.paths.stateDir).digest("hex").slice(0, 8);
-    return join(tmpdir(), `daemon-harness-${userInfo().uid}`, daemon, `${formatBoardId(this.id)}-${handle}`);
+    return join(tmpdir(), `daemon-harness-${userInfo().uid}`, daemon);
   }
 
   /** The folder of the Claude Code plugin written for `handle`'s runs, written again at each. */
