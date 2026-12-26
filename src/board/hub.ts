@@ -7,7 +7,7 @@ import { isAbsolute, join } from "node:path";
 import { z } from "zod";
 import { ConfigError, loadConfig, modelTier, resolveModel, type ClaudeDriverConfig, type LimitsConfig, type ResolvedModel } from "../config.js";
 import type { StatePaths } from "../paths.js";
-import { GENERAL_THREAD, HUMAN, MAIN_THREAD, SYSTEM, formatBoardId, type AttentionItem, type BoardId, type BoardInfo, type Handle, type Recap, type SearchResult, type UsageReport } from "../proto/board.js";
+import { GENERAL_THREAD, HUMAN, MAIN_THREAD, SYSTEM, formatBoardId, type AttentionItem, type BoardId, type BoardInfo, type Handle, type Recap, type Recipe, type SearchResult, type UsageReport } from "../proto/board.js";
 import { AGENT_WAKE_DELAY_MAX_MS, AGENT_WAKE_DELAY_MS, BoardError, BoardRuntime, HEALTH_STALL_MS, type Driver, type MemberAccess, type MemberSocket, type Notice, type RestartCut } from "./board.js";
 import { recapBoards } from "./recap.js";
 import { IDLE_RETIRE_MS } from "./retire.js";
@@ -419,7 +419,7 @@ export class BoardHub {
     }
   }
 
-  create(params: { cwd: string; title?: string | null; leadModel?: string; leadDriver?: Driver; lead?: boolean; text?: string }): BoardRuntime {
+  create(params: { cwd: string; title?: string | null; leadModel?: string; leadDriver?: Driver; lead?: boolean; text?: string; recipe?: Recipe }): BoardRuntime {
     const { cwd } = params;
     if (!isAbsolute(cwd)) throw new BoardError("EINVALID", `cwd must be an absolute path: ${cwd}`);
     let isDir = false;
@@ -442,6 +442,8 @@ export class BoardHub {
     const env = this.#store.createBoard({ cwd, project_root: cwd, title: params.title ?? null });
     const runtime = this.#runtime(env.board);
     this.#boards.set(env.board, runtime);
+    // Before the lead and the first message: the recipe's steps are in the dossier of the lead's first run.
+    if (params.recipe !== undefined) runtime.setRecipe(HUMAN, params.recipe);
     if (withLead) {
       runtime.addMember({
         handle: "lead",

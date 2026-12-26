@@ -188,6 +188,59 @@ const BudgetSetSchema = z.looseObject({
   by: HandleSchema,
 });
 
+/** The recipes a board can work by. `candidates`: several workers try the same task, one command checks every branch, a branch that passes is merged. */
+export const RECIPES = ["candidates"] as const;
+export const RecipeSchema = z.enum(RECIPES);
+export type Recipe = z.infer<typeof RecipeSchema>;
+
+/** A check of the branches: how long its command may run in one worktree unless the caller says, and at most. */
+export const BRANCH_CHECK_MS = 10 * 60_000;
+export const BRANCH_CHECK_MOST_MS = 60 * 60_000;
+
+/** The human gave the board a recipe, or took it away (null). With `candidates` its lead is offered `branches_check`. */
+const RecipeSetSchema = z.looseObject({
+  type: z.literal("recipe_set"),
+  recipe: RecipeSchema.nullable(),
+  by: HandleSchema,
+});
+
+/** One branch in a check: how the command ended in the branch's worktree, and the commit it ran on. */
+export const BranchCheckResultSchema = z.looseObject({
+  handle: HandleSchema,
+  branch: z.string(),
+  /** The worktree's HEAD when the command started; null when it could not be read. */
+  head: z.string().nullable(),
+  /** Files changed or new in the worktree and not committed when the command started: the command saw them, a merge of the branch would not have them. */
+  uncommitted: z.number().int().nonnegative(),
+  /** `exited`, `timed_out`, `stopped` or what else the job engine says; `not_run` when the command could not be started. */
+  ended: z.string(),
+  exit_code: z.number().int().nullable(),
+  ms: z.number().int().nonnegative(),
+  /** The end of the command's output, cut. */
+  tail: z.string(),
+});
+export type BranchCheckResult = z.infer<typeof BranchCheckResultSchema>;
+
+/** A check of the branches began: one command, to run in the worktree of each of `handles`. Open until a `branches_checked` follows. */
+const BranchesCheckStartedSchema = z.looseObject({
+  type: z.literal("branches_check_started"),
+  by: HandleSchema,
+  command: z.string(),
+  handles: z.array(HandleSchema),
+});
+
+/**
+ * The check ended: a branch passed when its command exited 0. `interrupted`: the daemon went down
+ * while it ran, so there are no results; written at the daemon's next start.
+ */
+const BranchesCheckedSchema = z.looseObject({
+  type: z.literal("branches_checked"),
+  by: HandleSchema,
+  command: z.string(),
+  results: z.array(BranchCheckResultSchema),
+  interrupted: z.boolean().default(false),
+});
+
 /** The board's runs have cost its budget, and a member's run was held back for it: written once per budget, with the post that says so. */
 const BudgetReachedSchema = z.looseObject({
   type: z.literal("budget_reached"),
@@ -412,6 +465,9 @@ export const BoardEventSchema = z.discriminatedUnion("type", [
   RestoredSchema,
   BudgetSetSchema,
   BudgetReachedSchema,
+  RecipeSetSchema,
+  BranchesCheckStartedSchema,
+  BranchesCheckedSchema,
   HumanSeenSchema,
   JobSpawnedSchema,
   JobMovedSchema,
@@ -681,6 +737,8 @@ export interface BoardInfo {
   archived: boolean;
   /** The board's budget and what its runs have cost, in micro-dollars; null: it has none. `held`: it is spent, so no run starts; `waiting`: the members with work that waits for that. */
   budget: { limit_usd_micros: number; spent_usd_micros: number; held: boolean; waiting: number } | null;
+  /** The recipe the board works by; null: none. */
+  recipe: Recipe | null;
 }
 
 /** A post that `board.search` found. */

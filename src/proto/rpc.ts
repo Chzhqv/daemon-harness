@@ -5,7 +5,7 @@
  * this build does not know is accepted too, so a client can receive what a newer daemon wrote.
  */
 import { z } from "zod";
-import { AttentionItemSchema, BoardLedgerSchema, RecapSchema, UsageReportSchema } from "./board.js";
+import { AttentionItemSchema, BoardLedgerSchema, RecapSchema, RecipeSchema, UsageReportSchema } from "./board.js";
 import { SnapshotSchema, ThreadInfoSchema } from "./events.js";
 
 export const PROTOCOL = 1;
@@ -88,6 +88,8 @@ export const BoardInfoSchema = z.looseObject({
   archived: z.boolean().default(false),
   /** Absent (null) from a daemon that predates the field. */
   budget: z.looseObject({ limit_usd_micros: CountSchema, spent_usd_micros: CountSchema, held: z.boolean(), waiting: CountSchema.default(0) }).nullable().default(null),
+  /** Absent (null) from a daemon that predates the field. */
+  recipe: RecipeSchema.nullable().default(null),
 });
 
 export const MemberStateSchema = z.looseObject({ state: z.string() });
@@ -217,6 +219,8 @@ function boardMethods() {
         driver: z.enum(["daemon", "claude"]).optional(),
         /** A first message from the human in #main, waking the lead. */
         text: z.string().optional(),
+        /** The recipe the board works by, set before the first message. */
+        recipe: RecipeSchema.optional(),
       }),
       result: z.looseObject({
         board: BoardInfoSchema,
@@ -299,9 +303,44 @@ function boardMethods() {
               ])
               .nullable()
               .optional(),
+            /**
+             * What the board's last check said of this branch; null: it was not in it, or none ran.
+             * `stale`: the branch has moved or its uncommitted files have changed since. Absent
+             * from a daemon older than the field.
+             */
+            check: z
+              .looseObject({
+                command: z.string(),
+                at_ms: MillisSchema,
+                passed: z.boolean(),
+                ended: z.string(),
+                exit_code: z.number().int().nullable(),
+                ms: CountSchema,
+                tail: z.string(),
+                uncommitted: CountSchema,
+                stale: z.boolean(),
+              })
+              .nullable()
+              .optional(),
           }),
         ),
+        /** The command of a check that is running now; null: none. Absent from a daemon older than the field. */
+        checking: z.string().nullable().optional(),
       }),
+    },
+    /**
+     * Starts a check of the branches: `command` in the worktree of every member that has one. It
+     * answers at once with the members it covers; the end is a post of the daemon in #main, and
+     * `board.branches` then says how each branch did.
+     */
+    "board.check": {
+      params: z.looseObject({ board: BoardIdSchema, command: z.string().min(1), timeout_ms: z.number().int().positive().optional() }),
+      result: z.looseObject({ board: BoardIdSchema, command: z.string(), handles: z.array(HandleSchema) }),
+    },
+    /** Sets the board's recipe, or takes it away (null). Setting one pins its steps into the board's dossier. */
+    "board.recipe": {
+      params: z.looseObject({ board: BoardIdSchema, recipe: RecipeSchema.nullable() }),
+      result: z.looseObject({ board: BoardInfoSchema }),
     },
     /** What one member's branch and worktree hold that the main checkout does not: commits and files, cut lists with the count of the rest. */
     "board.changes": {

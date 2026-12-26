@@ -41,6 +41,8 @@ export interface BoardInfo {
   archived?: boolean;
   /** `held`: the board has spent its budget, so no new run starts. Absent from an older daemon. */
   budget?: { limit_usd_micros: number; spent_usd_micros: number; held: boolean } | null;
+  /** The recipe the board works by; null: none. Absent from an older daemon. */
+  recipe?: string | null;
 }
 
 export interface MemberInfo {
@@ -245,6 +247,25 @@ export interface BranchView {
   merge: string | null;
   /** What that merge would do; null when there is nothing to merge. A daemon older than the field does not give it. */
   merge_check?: MergeCheck | null;
+  /** What the board's last check of the branches said of this one; null: it was not in it, or none ran. Absent from an older daemon. */
+  check?: BranchCheck | null;
+}
+
+/** One branch's result of a check: the command exited 0 in its worktree (`passed`) or did not. */
+export interface BranchCheck {
+  command: string;
+  at_ms: number;
+  passed: boolean;
+  /** `exited`, `timed_out`, `stopped`, `not_run`. */
+  ended: string;
+  exit_code: number | null;
+  ms: number;
+  /** The end of the command's output. */
+  tail: string;
+  /** Uncommitted files in the worktree when the command ran: a merge would not have them. */
+  uncommitted: number;
+  /** The branch has changed since: the result is not of what is there now. */
+  stale: boolean;
 }
 
 /** `files` are the paths that would conflict, at most 20; `files_more` counts the rest. */

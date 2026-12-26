@@ -32,6 +32,8 @@ const specMethods = [
   "board.attention",
   "board.seen",
   "board.branches",
+  "board.check",
+  "board.recipe",
   "board.changes",
   "board.diff",
   "board.restore",

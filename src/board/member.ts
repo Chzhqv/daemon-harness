@@ -14,7 +14,7 @@ import { runTool, SHELL_TIMEOUT_DOC, shellDoc, TOOL_SCHEMAS, type ToolOutcome } 
 import { exitText, firstLine, type ShellContext } from "../agent/tools/shell.js";
 import { FOREGROUND_WAIT_MS, OUTPUT_BYTES } from "../jobs/jobs.js";
 import { END_LINES, logIfThere } from "../jobs/log.js";
-import { ALL, formatBoardId, isMemberHandle, isThreadSlug, WAKE_GUARD_STREAK, type Handle, type JobEndedEvent, type Participants, type PostView, type ThreadInfo } from "../proto/board.js";
+import { ALL, BRANCH_CHECK_MOST_MS, BRANCH_CHECK_MS, formatBoardId, isMemberHandle, isThreadSlug, WAKE_GUARD_STREAK, type Handle, type JobEndedEvent, type Participants, type PostView, type ThreadInfo } from "../proto/board.js";
 import type { BoardRuntime, JobReport } from "./board.js";
 import { BoardError } from "./errors.js";
 import { SQL_MAX_ROWS, SQL_VIEWS } from "./sql.js";
@@ -629,6 +629,22 @@ const JOB_WAIT_SCHEMA = jobWaitSchema(false);
 const STOP_DOC =
   "Stop a job of this board (`j<n>`) and everything it started: SIGTERM, then SIGKILL after 2 s. You may stop a job you started, and one started by a worker you started or by a worker below it; nobody else's, and a refusal says whose it is. Returns how it ended and its output. A job that had already ended is reported as it ended.";
 
+/** `branches_check`: offered to the lead of a board whose recipe is `candidates`, and to nobody else. */
+const BRANCHES_CHECK_SCHEMA = {
+  name: "branches_check",
+  description:
+    "Run one shell command in the worktree of every member of this board that has one, two at a time, to choose between their branches: a branch passed when the command exited 0. " +
+    "Returns at once with the members it covers. The result comes as a post of the daemon in #main that wakes you: for each branch whether it passed, its exit code and time, and whether its worktree had uncommitted files (which a merge would not have). " +
+    "One check runs at a time. Use a command that ends by itself: a test run, not a server.",
+  parameters: object(
+    {
+      command: { type: "string", description: "The shell command, run in each worktree's top folder." },
+      timeout: { type: "integer", description: `How long it may run in one worktree, in seconds. Default ${BRANCH_CHECK_MS / 1000}, at most ${BRANCH_CHECK_MOST_MS / 1000}.` },
+    },
+    ["command"],
+  ),
+};
+
 const JOB_STOP_SCHEMA = {
   name: "job_stop",
   description: STOP_DOC,
@@ -994,6 +1010,7 @@ const JobWaitArgs = z.object({ jobs: z.array(JobRef).min(1), until: z.enum(["any
 const JobStopArgs = z.object({ job: JobRef, reason: z.string().optional() });
 const SkillArgs = z.object({ name: z.string() });
 const SqlArgs = z.object({ query: z.string() });
+const BranchesCheckArgs = z.object({ command: z.string(), timeout: z.number().int().positive().optional() });
 
 function parse<T>(schema: z.ZodType<T>, args: unknown): T {
   const r = schema.safeParse(args);
@@ -1001,8 +1018,13 @@ function parse<T>(schema: z.ZodType<T>, args: unknown): T {
   return r.data;
 }
 
+/** Whether `handle` is offered `branches_check`: the lead of a board whose recipe is `candidates`. A board without it offers nobody a tool more, so its members' prompts are what they were. */
+function offersBranchesCheck(board: BoardRuntime, handle: Handle): boolean {
+  return board.fold.recipe === "candidates" && board.fold.members.get(handle)?.permission === "orchestrator";
+}
+
 /** The board tools, by name, as `handle`: the same in a run and through `member.tool`. */
-export const BOARD_TOOLS: readonly string[] = ["board_post", "board_read", "board_pass", "board_sql", "job_wait", "job_stop", "member_spawn", "member_retire", THREAD_TOOL, "skill", ...DESKTOP_SCHEMAS.map((s) => s.name)];
+export const BOARD_TOOLS: readonly string[] = ["board_post", "board_read", "board_pass", "board_sql", "job_wait", "job_stop", "branches_check", "member_spawn", "member_retire", THREAD_TOOL, "skill", ...DESKTOP_SCHEMAS.map((s) => s.name)];
 
 /**
  * Runs one board tool as `handle`. Null when `name` is not a board tool. Throws a BoardError when the
@@ -1109,6 +1131,13 @@ export async function boardTool(
       const budget = Math.floor(OUTPUT_BYTES / reports.length);
       return { text: capResult(reports.map((r) => renderJobReport(r, budget)).join("\n")), isError: reports.some(failed) };
     }
+    case "branches_check": {
+      // Only where it is offered: a board without the recipe has no such tool.
+      if (!offersBranchesCheck(board, handle)) return null;
+      const a = parse(BranchesCheckArgs, args);
+      const { handles } = board.startBranchCheck(handle, a.command, a.timeout !== undefined ? a.timeout * 1000 : undefined);
+      return { text: `check started in the worktrees of ${handles.map((h) => `@${h}`).join(", ")}. Its result is posted in #main and wakes you; you need not wait for it.`, isError: false };
+    }
     case "job_stop": {
       const a = parse(JobStopArgs, args);
       const { report, already } = await board.stopJob(handle, jobRef(a.job), a.reason);
@@ -1154,6 +1183,7 @@ export function boardToolSchemas(board: BoardRuntime, handle: Handle): { name: s
     ...(claude ? [] : [JOB_STOP_SCHEMA]),
     ...(offer !== null ? [spawnSchema(offer)] : []),
     ...(offer !== null || owns ? [RETIRE_SCHEMA] : []),
+    ...(offersBranchesCheck(board, handle) ? [BRANCHES_CHECK_SCHEMA] : []),
     threadSchema(board.fold.members.get(handle)?.permission === "worker"),
     SKILL_SCHEMA,
     ...(board.fold.members.get(handle)?.options["desktop"] === true ? DESKTOP_SCHEMAS : []),

@@ -38,6 +38,8 @@ import {
   MAIN_THREAD,
   SYSTEM,
   WAKE_GUARD_STREAK,
+  BRANCH_CHECK_MS,
+  BRANCH_CHECK_MOST_MS,
   formatBoardId,
   isMemberHandle,
   isThreadSlug,
@@ -49,6 +51,8 @@ import {
   type BoardLedger,
   type BoardRecap,
   type BoardSeq,
+  type BranchCheckResult,
+  type Recipe,
   type Handle,
   type AttentionItem,
   type JobEndedEvent,
@@ -79,7 +83,7 @@ import { BOARD_KINDS, boardSections, boardToolSchemas, CLAUDE_SHELL_TOOLS, DOSSI
 import { claudeBriefing, ENV_MEMBER_SOCKET, ENV_MEMBER_TOKEN, ENV_STRICT_TOOLS, memberBaseEnv, writeMemberPlugin } from "./drivers/claude-plugin.js";
 import { boardSql, type SqlOutcome } from "./sql.js";
 import { branchChanges, branchDiff, type BranchChanges, type FileDiff } from "./changes.js";
-import { branchState, cleanupWorktree, createWorktree, discardWorktree, untidy, worktreeOf, WorktreeError, type BranchState, type WorktreeInfo } from "./worktree.js";
+import { branchState, cleanupWorktree, createWorktree, discardWorktree, git, untidy, worktreeOf, WorktreeError, type BranchState, type WorktreeInfo } from "./worktree.js";
 import type { BoardStore } from "./store.js";
 import type { SweptJob } from "../daemon/orphans.js";
 import { looseBook, type Job, type JobBook, type Jobs, type JobScope } from "../jobs/jobs.js";
@@ -218,6 +222,54 @@ export const AGENT_WAKE_DELAY_MAX_MS = 8_000;
  * answered within 35 s or not at all (`MEMBER_FETCH_LIMIT_MS`).
  */
 export const WORKTREE_SETUP_MS = 20_000;
+
+/** A check of the branches: how many worktrees at once, and how much of each output is kept. */
+const BRANCH_CHECK_AT_ONCE = 2;
+const BRANCH_CHECK_TAIL_BYTES = 1_500;
+
+/** A branch passed its check when the command ran to its end and exited 0. */
+export function checkPassed(r: Pick<BranchCheckResult, "ended" | "exit_code">): boolean {
+  return r.ended === "exited" && r.exit_code === 0;
+}
+
+/** One branch of a check, as the daemon's post says it. */
+function checkLine(r: BranchCheckResult): string {
+  const how = checkPassed(r) ? "passed" : r.ended === "exited" ? `failed (exit ${String(r.exit_code)})` : r.ended === "not_run" ? `not run (${r.tail})` : `failed (${r.ended.replaceAll("_", " ")})`;
+  const loose = r.uncommitted > 0 ? `, with ${r.uncommitted} uncommitted file${r.uncommitted === 1 ? "" : "s"} that a merge would not have` : "";
+  return `- @${r.handle} (${r.branch}): ${how}, ${(r.ms / 1000).toFixed(1)} s${loose}`;
+}
+
+/** The last `most` bytes of `text`, from the start of a line where one is in reach. */
+function lastBytes(text: string, most: number): string {
+  if (Buffer.byteLength(text) <= most) return text;
+  const cut = Buffer.from(text).subarray(-most).toString("utf8").replace(/^\uFFFD+/, "");
+  const line = cut.indexOf("\n");
+  return line >= 0 && line < cut.length - 1 ? cut.slice(line + 1) : cut;
+}
+
+/** What a board's recipe asks of its members, pinned into the dossier when the recipe is set. */
+const RECIPE_TEXT: Record<Recipe, string> = {
+  candidates: `[recipe: candidates] This board works by candidates that a test chooses between.
+1. Before any fix, find or write one test command that fails now for the reason the task gives and will pass once the task is done. Post the command.
+2. Start two or three workers with member_spawn, each with workspace "worktree" and the same brief, the command included. Each commits its work on its own branch.
+3. When they have reported, call branches_check with the command (add the project's own quick tests to it). It runs in every worker's worktree; the result comes as a post in #main.
+4. Merge one branch that passed, then retire the workers. If none passed, say so and do not merge a branch that failed. A result with uncommitted files, or of a branch that has moved since, is not a result for what a merge would bring.`,
+};
+
+/** What a board's last check said of one branch (`BoardRuntime.branches`). */
+export interface BranchCheckView {
+  command: string;
+  at_ms: number;
+  passed: boolean;
+  ended: string;
+  exit_code: number | null;
+  ms: number;
+  tail: string;
+  /** Uncommitted files in the worktree when the command ran. */
+  uncommitted: number;
+  /** The branch has moved, or its uncommitted files have changed in number, since: the result is not of what is there now. */
+  stale: boolean;
+}
 
 /** A time as a post says it: local, "2026-12-11 02:11". */
 function localTime(ms: number): string {
@@ -693,6 +745,7 @@ export class BoardRuntime {
       due: this.#due(),
       archived: this.fold.archived,
       budget: budget === null ? null : { ...budget, waiting: budget.held ? this.#heldBack().length : 0 },
+      recipe: this.fold.recipe,
     };
   }
 
@@ -1223,14 +1276,143 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
     return kept;
   }
 
-  /** What is left of each member's worktree and branch, in the order the members joined. */
-  async branches(): Promise<(BranchState & { handle: Handle; retired: boolean })[]> {
+  /**
+   * What is left of each member's worktree and branch, in the order the members joined, and what
+   * the board's last check (`checkBranches`) said of each: `stale` when the branch has moved or has
+   * other uncommitted files since, so the result is of something else than what is there now.
+   */
+  async branches(): Promise<(BranchState & { handle: Handle; retired: boolean; check: BranchCheckView | null })[]> {
+    const last = this.fold.lastCheck;
     const all = [...this.fold.members.values()].map(async (m) => {
       const w = worktreeOf(m.options);
       const state = w === null ? null : await branchState(w, this.#tmpRoot());
-      return state === null ? [] : [{ handle: m.handle, retired: m.retired !== null, ...state }];
+      if (w === null || state === null) return [];
+      const r = last?.results.find((x) => x.handle === m.handle) ?? null;
+      let check: BranchCheckView | null = null;
+      if (last !== null && r !== null) {
+        const head = await git(w.repo, ["rev-parse", "--verify", "--quiet", `refs/heads/${w.branch}`]);
+        check = {
+          command: last.command,
+          at_ms: last.at_ms,
+          passed: checkPassed(r),
+          ended: r.ended,
+          exit_code: r.exit_code,
+          ms: r.ms,
+          tail: r.tail,
+          uncommitted: r.uncommitted,
+          stale: r.head === null || !head.ok || head.out !== r.head || state.uncommitted !== r.uncommitted,
+        };
+      }
+      return [{ handle: m.handle, retired: m.retired !== null, ...state, check }];
     });
     return (await Promise.all(all)).flat();
+  }
+
+  /** Sets the board's recipe, or takes it away (null). Setting one pins its steps into the dossier, as a post of `by`. */
+  setRecipe(by: Handle, recipe: Recipe | null): void {
+    this.#notArchived();
+    if (!this.fold.isHumanLike(by)) throw new BoardError("EPERM", "only the human sets a board's recipe");
+    if (this.fold.recipe === recipe) return;
+    this.#commit([{ type: "recipe_set", recipe, by }]);
+    if (recipe !== null) this.post({ author: by, thread: GENERAL_THREAD, body: RECIPE_TEXT[recipe], wake: [], pinned: true });
+  }
+
+  /**
+   * Starts a check of the branches and returns at once with the members it covers: `command` runs
+   * in the worktree of every member that has one, two at a time. A branch passed when the command
+   * exited 0. The start and the end are in the log (`branches_check_started`, `branches_checked`),
+   * and the end comes with a post of the daemon in #main that says how each branch did and wakes
+   * whoever asked, so a caller need not wait and a tool call is not held for a test run. One check
+   * at a time. `done` settles when the end is written (for the caller that does wait, and tests).
+   *
+   * Each run is a job of its own scope, not of the board, as the set-up of a worktree is: a daemon
+   * that dies while one runs stops what is left of it at its next start, and `recover` then writes
+   * the check's end as interrupted and says so to whoever asked.
+   */
+  startBranchCheck(by: Handle, command: string, timeoutMs: number = BRANCH_CHECK_MS): { handles: Handle[]; done: Promise<BranchCheckResult[]> } {
+    this.#notArchived();
+    if (!this.fold.isHumanLike(by) && this.#activeMember(by).permission === "worker") {
+      throw new BoardError("EPERM", "only the lead or the human checks the branches; ask your lead");
+    }
+    if (command.trim() === "") throw new BoardError("EINVALID", "a check needs a command");
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 1_000 || timeoutMs > BRANCH_CHECK_MOST_MS) {
+      throw new BoardError("EINVALID", `a check's time limit is between 1 and ${BRANCH_CHECK_MOST_MS / 1000} seconds`);
+    }
+    if (this.fold.openCheck !== null) throw new BoardError("EBUSY", `a check of ${formatBoardId(this.id)}'s branches is running (${this.fold.openCheck.command}); its end is posted in #main`);
+    const targets = [...this.fold.members.values()].flatMap((m) => {
+      const w = worktreeOf(m.options);
+      return w !== null && existsSync(w.path) ? [{ handle: m.handle, w }] : [];
+    });
+    if (targets.length === 0) throw new BoardError("EINVALID", `no member of ${formatBoardId(this.id)} has a worktree: start workers with workspace "worktree" first`);
+    const handles = targets.map((t) => t.handle);
+    this.#commit([{ type: "branches_check_started", by, command, handles }]);
+    const run = async (): Promise<BranchCheckResult[]> => {
+      const results: BranchCheckResult[] = new Array<BranchCheckResult>(targets.length);
+      let next = 0;
+      const one = async (): Promise<void> => {
+        for (;;) {
+          const i = next;
+          next += 1;
+          const t = targets[i];
+          if (t === undefined) return;
+          results[i] = await this.#checkBranch(t.handle, t.w, command, timeoutMs);
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(BRANCH_CHECK_AT_ONCE, targets.length) }, one));
+      this.#endBranchCheck(by, command, results, false);
+      return results;
+    };
+    const done = run();
+    done.catch((err: unknown) => this.#deps.logMessage(`${formatBoardId(this.id)}: the check of the branches failed: ${describe(err)}`));
+    return { handles, done };
+  }
+
+  /** Writes a check's end and the post that says it, in one transaction, waking whoever asked. */
+  #endBranchCheck(by: Handle, command: string, results: readonly BranchCheckResult[], interrupted: boolean): void {
+    this.#commit(this.#branchCheckEnd(by, command, results, interrupted));
+  }
+
+  #branchCheckEnd(by: Handle, command: string, results: readonly BranchCheckResult[], interrupted: boolean): BoardEvent[] {
+    const asker = this.fold.members.get(by);
+    // A member that has retired meanwhile is not woken; the post is still there to read.
+    const wake = this.fold.isHumanLike(by) ? [HUMAN] : asker !== undefined && asker.retired === null ? [by] : [];
+    const body = interrupted
+      ? `[check] The check of the branches (\`${command}\`) was interrupted: the daemon was restarted while it ran, so there are no results. Run it again.`
+      : `[check] \`${command}\` in ${results.length} worktree${results.length === 1 ? "" : "s"}: ${results.filter(checkPassed).length} passed.\n${results.map(checkLine).join("\n")}`;
+    return [
+      { type: "branches_checked", by, command, results: [...results], interrupted },
+      { type: "posted", thread: MAIN_THREAD, author: SYSTEM, kind: "system", body, wake, refs: parseMentions(body), reply_to: null, origin: "system" },
+    ];
+  }
+
+  async #checkBranch(handle: Handle, w: WorktreeInfo, command: string, timeoutMs: number): Promise<BranchCheckResult> {
+    const scope = `${formatBoardId(this.id)}-check-${handle}`;
+    const [head, status] = await Promise.all([
+      git(w.path, ["rev-parse", "--verify", "--quiet", "HEAD"]),
+      git(w.path, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=all"]),
+    ]);
+    const at = { handle, branch: w.branch, head: head.ok ? head.out : null, uncommitted: status.ok && status.out !== "" ? status.out.split("\n").length : 0 };
+    const started = Date.now();
+    try {
+      const { job } = this.#deps.jobs.start({
+        scope,
+        book: looseBook(),
+        owner: SYSTEM,
+        command,
+        cwd: w.path,
+        env: { DAEMON_REPO: w.repo },
+        baseEnv: memberBaseEnv(),
+        timeoutMs,
+        fresh: true,
+        foreground: true,
+      });
+      const end = await job.ended();
+      return { ...at, ended: end.ended, exit_code: end.exitCode, ms: Math.max(0, Math.round(end.ms)), tail: lastBytes(job.excerpt(BRANCH_CHECK_TAIL_BYTES * 2).text.trimEnd(), BRANCH_CHECK_TAIL_BYTES) };
+    } catch (err) {
+      return { ...at, ended: "not_run", exit_code: null, ms: Math.max(0, Date.now() - started), tail: describe(err) };
+    } finally {
+      this.#deps.jobs.removeLogs(scope);
+    }
   }
 
   /** The commits and files of one member's branch and worktree, the member retired or not. Changes nothing. */
@@ -2169,6 +2351,10 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
       this.#store.appendTrace(this.id, m.handle, { type: "run_settled", run: open.run, reason: "interrupted" });
       interrupted.push(m.handle);
     }
+    // A check of the branches that the daemon's end cut: its commands were stopped with the
+    // daemon's other jobs, and nobody would be told. Its end is written now, as interrupted.
+    const cut = this.fold.openCheck;
+    if (cut !== null) this.#store.appendBoard(this.id, this.#branchCheckEnd(cut.by, cut.command, [], true));
     return { interrupted, jobs };
   }
 
