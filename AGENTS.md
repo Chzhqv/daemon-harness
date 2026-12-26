@@ -25,7 +25,7 @@ Always put the pinned Node first: `export PATH=$PWD/.tools/node/bin:$PATH` (Node
 | `npm run release-check` | Typecheck, `npm test`, acceptance and the escape tests, one line per stage and a final PASS or FAIL; `-- --real` adds the real-Claude suite, `-- --baselines` the three smoke boards (`trivial`, `real`, `accuracy-easy`), `-- --baselines --accuracy` the `accuracy` benchmark as well (measured, not a gate; it fails only when it printed no `task check:` line: the baseline crashed or ran no board); a stage that is off is printed as NOT RUN |
 | `cd app && npx tsc --noEmit` | Typechecks the desktop app (its tests run with `npm test`) |
 | `cd app/src-tauri && cargo test` | Tests the app's Rust side |
-| `cd app && npm run e2e` | The app's window tests itself against a running daemon (one model call) |
+| `cd app && npm run e2e` | The app's window tests itself against a running daemon (two model calls) |
 | `scripts/install.sh` | The user's own update: pulls `main`, builds, upgrades a running daemon in place (`daemon daemon upgrade`, which waits in the CLI up to 30 minutes for the members' runs to end, is refused while a thread's run is active, and leaves the old daemon running when stopped with Ctrl-C; `--now` cuts the runs) and sets an installed Claude Code plugin up again (`daemon setup claude`). The user runs it. A test runs it, `daemon setup claude`, `daemon daemon upgrade` and `daemon daemon restart` only in a scratch home, never against the user's checkout, `~/.claude` or daemon |
 
 After a change, run `npm run release-check` (typecheck, `npm test`, acceptance, escape tests). All must

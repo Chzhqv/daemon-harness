@@ -4,7 +4,7 @@
 #
 # The app opens its real window, runs its self-test (src/e2e.ts) against the daemon, and prints one
 # line per check. This script plays the outside world: it posts "hello from the cli" to the board the
-# app creates. One check wakes a real worker, so it makes one small model call.
+# app creates. Two checks wake a real member, so it makes two small model calls.
 set -eu
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)/..

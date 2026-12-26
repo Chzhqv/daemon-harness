@@ -177,6 +177,23 @@ export async function runSelfTest(ctx: Ctx): Promise<void> {
     if (!/^\$[\d.]+ · [\d.]+[kM]? read · [\d.]+[kM]? written$/.test(totals) || /· 0 read/.test(totals)) throw new Error(`the diary totals read "${totals}"`);
   });
 
+  await step("a post that wakes you is listed under Waiting for you, with a count on the board, and Seen takes it out", async () => {
+    const mine = (): HTMLElement | null => el(`[data-e2e=attention-item][data-attention^="b${String(ctx.state().boardId)}:#"]`);
+    // Only an orchestrator may wake the human. On the daemon driver, like @w1: one more small call.
+    await ctx.daemon.call("member.add", { board: ctx.state().boardId, handle: "asker", permission: "orchestrator", driver: "daemon" });
+    await waitFor("@asker's wake chip", () => el('[data-wake="asker"]'), 10_000);
+    fill("#compose-text", "@asker Post the single word ready in #general with board_post, waking human. Nothing else.");
+    if (el('[data-wake="asker"].on') === null) click('[data-wake="asker"]');
+    if (el('[data-wake="w1"].on') !== null) click('[data-wake="w1"]');
+    await waitFor("the wake chips to be set", () => el('[data-wake="asker"].on') && el('[data-wake="w1"].on') === null);
+    click("[data-e2e=send]");
+    await waitFor("@asker's post under Waiting for you", mine, 120_000);
+    if (!/^Waiting for you \(\d+\)$/.test(el("[data-e2e=attention-count]")?.textContent ?? "")) throw new Error(`the heading reads "${el("[data-e2e=attention-count]")?.textContent ?? ""}"`);
+    await waitFor("the count on the board in the list", () => el(`#boards [data-board="${String(ctx.state().boardId)}"] [data-e2e=board-attention]`), 5_000);
+    mine()!.querySelector<HTMLElement>("[data-e2e=seen]")!.click();
+    await waitFor("the post to leave the list", () => mine() === null, 10_000);
+  });
+
   await step("the diary goes back to the members, the card shows what it last did, and Retire (two clicks) retires the worker", async () => {
     click("[data-e2e=diary-back]");
     await waitFor("the members panel", () => el('[data-retire="w1"]'));
@@ -240,6 +257,80 @@ export async function runSelfTest(ctx: Ctx): Promise<void> {
     if (Math.abs(list().scrollTop - kept) > 2) throw new Error(`a refresh moved the members list from ${kept} to ${list().scrollTop}`);
     if (el<HTMLInputElement>("[data-e2e=add-member] [name=handle]")!.value !== "half-typed") throw new Error("a refresh wiped the Add form");
     fill("[data-e2e=add-member] [name=handle]", "");
+  });
+
+  await step("Pin puts a post into the dossier, the Pinned view shows it and leads back to its thread, and Unpin takes it out", async () => {
+    click('[data-thread="main"]');
+    const post = await waitFor("the first post in #main", () => feedHas(/^hello from the app$/, "human"));
+    post.querySelector<HTMLElement>("[data-e2e=pin]")!.click();
+    await waitFor("Pinned (1) above the threads", () => /\(1\)/.test(el("[data-e2e=pinned]")?.textContent ?? ""));
+    click("[data-e2e=pinned]");
+    await waitFor("the pinned post and the note on what members are given", () => el("[data-e2e=pinned-note]") && feedHas(/^hello from the app$/, "human"));
+    click("[data-e2e=pinned-thread]");
+    await waitFor("#main again", () => el('[data-thread="main"].active') && el("[data-e2e=pinned-note]") === null);
+    (await waitFor("the post in #main", () => feedHas(/^hello from the app$/, "human"))).querySelector<HTMLElement>("[data-e2e=unpin]")!.click();
+    await waitFor("Pinned to go", () => el("[data-e2e=pinned]") === null);
+  });
+
+  await step("the search finds a post by a word, and a click on the result opens its thread at the post", async () => {
+    const word = `needle${Date.now()}`;
+    await ctx.daemon.call("board.post", { board: ctx.state().boardId, thread: "general", body: `a ${word} in the hay`, wake: [] });
+    fill("#search-text", word);
+    const found = await waitFor("the result", () => [...document.querySelectorAll<HTMLElement>("[data-e2e=search-item]")].find((r) => r.textContent?.includes(word)), 10_000);
+    if (!/^1 /.test(el("[data-e2e=search-note]")?.textContent ?? "")) throw new Error(`the note reads "${el("[data-e2e=search-note]")?.textContent ?? ""}"`);
+    found.click();
+    await waitFor("#general with the post", () => el('[data-thread="general"].active') && feedHas(new RegExp(word)), 10_000);
+    if (!el("#search-results")!.hidden) throw new Error("the results stayed open");
+  });
+
+  await step("Later… sets what the composer holds for later, the strip lists it, and Cancel (two clicks) takes it back", async () => {
+    await waitFor("the Later… button", () => el("#later-open") && !el("#later-open")!.hidden, 5_000);
+    fill("#compose-text", "look at this again");
+    click("[data-e2e=later-open]");
+    await waitFor("the dialog", () => el<HTMLDialogElement>("#later-dialog")?.open);
+    fill("#later-dialog [name=in]", "2h");
+    fill("#later-dialog [name=every]", "1d");
+    click("[data-e2e=later-set]");
+    await waitFor("the dialog to close and the composer to empty", () => !el<HTMLDialogElement>("#later-dialog")?.open && el<HTMLTextAreaElement>("#compose-text")?.value === "");
+    await waitFor("the strip", () => !el("#later-strip")?.hidden && /1 post set for later/.test(el("#later-toggle")?.textContent ?? ""));
+    if (el("[data-e2e=later-item]") === null) click("#later-toggle");
+    const item = await waitFor("the post in the strip", () => el("[data-e2e=later-item]"));
+    if (!/then every 1d/.test(item.textContent ?? "") || !/look at this again/.test(item.textContent ?? "")) throw new Error(`the strip reads "${item.textContent ?? ""}"`);
+    if (countInFeed("look at this again") !== 0) throw new Error("the post is in the feed already");
+    click("[data-e2e=later-cancel]");
+    click("[data-e2e=later-cancel]");
+    await waitFor("the strip to go", () => el("#later-strip")?.hidden, 10_000);
+  });
+
+  await step("the Cost, Jobs and Branches tabs open with the board's own figures, and Members comes back", async () => {
+    const tab = async (name: string): Promise<void> => {
+      click(`[data-tab="${name}"]`);
+      await waitFor(`the ${name} tab`, () => el(`[data-tab="${name}"].active`));
+    };
+    await tab("cost");
+    const total = await waitFor("the board's total", () => (/\$[\d.]+/.test(el("[data-e2e=cost-total]")?.textContent ?? "") ? el("[data-e2e=cost-total]") : null), 10_000);
+    if (!/2 runs/.test(total.textContent ?? "")) throw new Error(`the total reads "${total.textContent ?? ""}"`);
+    await waitFor("the two runs, @w1's and @asker's", () => document.querySelectorAll("[data-e2e=runs] [data-run]").length === 2, 5_000);
+    await tab("jobs");
+    await waitFor("the Jobs tab's own content", () => el("[data-e2e=cost-total]") === null && (el("#panel")?.textContent ?? "").trim() !== "", 10_000);
+    await tab("branches");
+    await waitFor("the Branches tab's summary", () => el("[data-e2e=branches-total]"), 10_000);
+    await tab("members");
+    await waitFor("the members", () => el("[data-e2e=members]"));
+  });
+
+  await step("Usage opens the report over every board, another range reads again, and Close gives the keyboard back", async () => {
+    click("[data-e2e=usage-open]");
+    await waitFor("the dialog", () => el<HTMLDialogElement>("#usage-dialog")?.open);
+    const total = (): string => el("[data-e2e=usage-total]")?.textContent ?? "";
+    await waitFor("the totals", () => /\d+ model calls?/.test(total()) && el("[data-e2e=usage-reading]")?.textContent === "", 30_000);
+    if (document.querySelectorAll("[data-e2e=usage-days] [data-day]").length !== 14) throw new Error(`${document.querySelectorAll("[data-e2e=usage-days] [data-day]").length} days are drawn for 14`);
+    if (el(`#usage [data-open="${String(ctx.state().boardId)}"]`) === null) throw new Error("this board is not in the table of boards");
+    click('#usage [data-range="1"]');
+    await waitFor("today alone", () => el('#usage [data-range="1"][aria-pressed="true"]') && document.querySelectorAll("[data-e2e=usage-days] [data-day]").length === 1 && el("[data-e2e=usage-reading]")?.textContent === "", 30_000);
+    click("[data-e2e=usage-close]");
+    await waitFor("the dialog to close", () => !el<HTMLDialogElement>("#usage-dialog")?.open);
+    await waitFor("the keyboard on the Usage button", () => document.activeElement === el("[data-e2e=usage-open]"), 3_000);
   });
 
   await step("Archive (two clicks) hides the board and stops the composer; Restore brings it back", async () => {

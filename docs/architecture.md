@@ -2568,7 +2568,11 @@ the plugin is installed, and prints the version and commit it installed.
 - `app/src/*.test.ts` run with `npm test` too. `cd app/src-tauri && cargo test` tests the Rust side.
 - `cd app && npm run e2e`: with a running daemon and a built app, the real window tests itself (create
   a board through the folder picker, post, see a CLI post arrive live, add a worker, wake it and watch its diary, retire it,
-  drop the connection and resume with no gap). It makes one small model call.
+  drop the connection and resume with no gap; a post of an orchestrator that wakes the human under
+  "Waiting for you" and **Seen**; **Pin**, the Pinned view and **Unpin**; the search and a click on its
+  result; **Later…**, the strip and **Cancel**; the Cost, Jobs and Branches tabs; the Usage dialog and
+  another range). It makes two small model calls. The Branches tab's cards (changes, a diff, the
+  merge check) are not walked: the test's board has no git worktree.
 - `src/cli/backup.test.ts` runs `daemon backup` through `main()` on a database the store wrote, in
   a scratch home, with no daemon and no model; the clock is set, so each name is known. A copy is
   compared with its source row by row, and opened by the store as `daemon.db`. The built CLI in a
@@ -2698,3 +2702,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-25 | `daemon board diff <board> <handle> <path>` (RPC `board.diff`) shows the diff of one file that `daemon board changes` lists, from the merge base to what the worktree holds, at most 2000 lines and 256 KiB. The path must be a file that differs, so nothing outside the worktree is read. It writes nothing. In the desktop app's **Changes** list a click on a file opens its diff under the row, and **Ask @member** there starts a question about it in the composer |
 | 2026-12-25 | `daemon board branches` and the app's Branches tab say whether each branch with commits would merge into the main checkout's HEAD: cleanly, with conflicts in the files named, or not checked and why (`merge_check` in `board.branches`). `git merge-tree --write-tree` does the merge in memory; what it stores goes into a temporary folder, so nothing is written into the repository. In the app's **Changes** list the files that would conflict have a mark |
 | 2026-12-25 | The desktop app has a **Usage** button in the top bar: a dialog with the report of `board.usage` for a range to pick (today, 7, 14 or 30 days, all): the totals, a bar a day, by model, board and driver, by what started the run, and the cache figures. Read when it opens, when a range is picked and on Refresh, never on a timer. The wording is in the new `app/src/usage.ts`, the elements in `app/src/panels.ts`. No daemon change |
+| 2026-12-25 | The app's self-test (`app/src/e2e.ts`) has six more steps, for what waits for the human, the dossier, the search, later posts, the Cost, Jobs and Branches tabs and the Usage dialog; it adds an orchestrator on the daemon driver for the first, so it makes two small model calls |
