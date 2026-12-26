@@ -87,6 +87,7 @@ export const COMMAND_LINES: readonly CommandLine[] = [
   line("board usage", "--days= --json"),
   onBoard("board export", "--out= --force"),
   onBoard("board branches", "--json"),
+  onBoard("board changes", "--json"),
   onBoard("board budget"),
   onBoard("board pin"),
   onBoard("board unpin"),

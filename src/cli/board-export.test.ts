@@ -267,6 +267,6 @@ it("refuses a board that is not there and a command line it cannot read", async 
   for (const [args, message] of usage) {
     expect(await cli("board", "export", ...args), args.join(" ")).toEqual({ code: 2, out: "", err: `daemon: ${message}\nrun "daemon --help" for usage` });
   }
-  expect(await cli("board")).toEqual({ code: 2, out: "", err: `daemon: board needs a command: new, list, show, watch, wait, cost, export, branches, budget, pin, unpin or thread\nrun "daemon --help" for usage` });
+  expect(await cli("board")).toEqual({ code: 2, out: "", err: `daemon: board needs a command: new, list, show, watch, wait, cost, export, branches, changes, budget, pin, unpin or thread\nrun "daemon --help" for usage` });
   expect((await cli("--help")).out).toContain("daemon board export <board> [--out <file> [--force]]");
 });

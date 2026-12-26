@@ -294,6 +294,32 @@ function boardMethods() {
         ),
       }),
     },
+    /** What one member's branch and worktree hold that the main checkout does not: commits and files, cut lists with the count of the rest. */
+    "board.changes": {
+      params: z.looseObject({ board: BoardIdSchema, handle: HandleSchema }),
+      result: z.looseObject({
+        handle: HandleSchema,
+        branch: z.string(),
+        /** What the worktree has checked out when that is not `branch`; the commits and files are then the worktree's. */
+        elsewhere: z.string().nullable(),
+        target: z.string(),
+        commits: z.array(z.looseObject({ sha: z.string(), subject: z.string(), at_ms: MillisSchema })),
+        commits_more: CountSchema,
+        files: z.array(
+          z.looseObject({
+            path: z.string(),
+            /** The path it had before; only for "renamed". */
+            from: z.string().optional(),
+            state: z.enum(["added", "changed", "deleted", "renamed"]),
+            added: CountSchema.nullable(),
+            removed: CountSchema.nullable(),
+            committed: z.boolean(),
+            uncommitted: z.boolean(),
+          }),
+        ),
+        files_more: CountSchema,
+      }),
+    },
     /** Sets the board's budget in micro-dollars, or takes it away (null). A board held at its budget goes on when it is raised. */
     "board.budget": {
       params: z.looseObject({ board: BoardIdSchema, usd_micros: z.number().int().positive().nullable() }),

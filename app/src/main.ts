@@ -5,11 +5,11 @@
  */
 import "./style.css";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Daemon, loadConnection, RpcError, type AttentionItem, type BoardGet, type BoardInfo, type BoardLedger, type BranchView, type Connection, type JobLog, type JobView, type LaterInfo, type LinkState, type LiveNote, type MemberInfo, type PostView, type SearchResult } from "./api.ts";
+import { Daemon, loadConnection, RpcError, type AttentionItem, type BoardGet, type BoardInfo, type BoardLedger, type BranchChanges, type BranchView, type Connection, type JobLog, type JobView, type LaterInfo, type LinkState, type LiveNote, type MemberInfo, type PostView, type SearchResult } from "./api.ts";
 import { $, h } from "./dom.ts";
 import { pickFolder } from "./folders.ts";
-import { branchesPanel, costPanel, jobsPanel, put, tabBar, type BranchesRead, type JobsRead, type LedgerRead, type OpenLog } from "./panels.ts";
-import { alreadyEnded, attentionByBoard, awaitsRemoval, BRANCH_SETTLE_MS, BRANCH_SETTLE_READS, attentionLine, attentionNote, baseName, clock, count, ledgerDue, logAfterRead, LOG_LINES, nowNote, postsWaiting, replyWake, runningJobs, runOpen, type NowNote, seenThrough, selectClick, type Tab, tokensOf, costOf, defaultWake, modelLabel, money, traceLines, windowTitle } from "./view.ts";
+import { branchesPanel, costPanel, jobsPanel, put, tabBar, type BranchesRead, type JobsRead, type LedgerRead, type OpenChanges, type OpenLog } from "./panels.ts";
+import { alreadyEnded, attentionByBoard, awaitsRemoval, BRANCH_SETTLE_MS, BRANCH_SETTLE_READS, changesStay, attentionLine, attentionNote, baseName, clock, count, ledgerDue, logAfterRead, LOG_LINES, nowNote, postsWaiting, replyWake, runningJobs, runOpen, type NowNote, seenThrough, selectClick, type Tab, tokensOf, costOf, defaultWake, modelLabel, money, traceLines, windowTitle } from "./view.ts";
 import { ctrlKSearches, FOUND_MARK_MS, foundNote, foundWhere, highlight, moveChoice, SEARCH_SHOWN, SEARCH_WAIT_MS, searchText, slashSearches } from "./view.ts";
 import { dossierOf, feedStart, pinAction, pinChanges, pinnedLabel, postMarks, threadPosts, whereIs } from "./pins.ts";
 import { checkLater, laterRow, laterSetText, stripLabel, wakesText } from "./later.ts";
@@ -174,6 +174,7 @@ function layout(): void {
 
 function showLink(s: LinkState): void {
   state.link = s;
+  if (s === "open") canListChanges = true; // it may be another daemon than before
   const el = document.getElementById("link");
   if (el === null) return;
   el.className = `link ${s}`;
@@ -1191,16 +1192,22 @@ interface Tabs {
   branchesOwed: boolean;
   /** How many more reads follow a retire, while a retired member's clean branch is still listed. */
   branchesSettle: number;
+  /** The list of changes open in a branch's card. */
+  changes: OpenChanges | null;
+  /** Counts its reads, and its opening and closing: an answer to an earlier read is dropped. */
+  changesRead: number;
 }
 
-const noTabs = (): Tabs => ({ open: "members", running: 0, ledger: null, reading: false, worked: false, jobs: null, jobsRead: 0, log: null, sure: null, stopping: new Set(), branches: null, branchesReading: false, branchesOwed: false, branchesSettle: 0 });
+const noTabs = (): Tabs => ({ open: "members", running: 0, ledger: null, reading: false, worked: false, jobs: null, jobsRead: 0, log: null, sure: null, stopping: new Set(), branches: null, branchesReading: false, branchesOwed: false, branchesSettle: 0, changes: null, changesRead: 0 });
 let tabs = noTabs();
+/** False once the daemon has answered that it does not know `board.changes`: an older one. */
+let canListChanges = true;
 let costTimer: number | undefined;
 let branchTimer: number | undefined;
 let sureTimer: number | undefined;
 const costActions = { refresh: (): void => void readCost(true) };
 const jobActions = { log: toggleLog, stop: stopJob, refreshLog: (job: number): void => void readLog(job) };
-const branchActions = { refresh: (): void => void readBranches(true), copy: (command: string): void => void copyCommand(command) };
+const branchActions = { changes: toggleChanges, refresh: (): void => void readBranches(true), copy: (command: string): void => void copyCommand(command) };
 
 /** A newly opened board starts on Members, with nothing of the board before it. */
 function closeTabs(): void {
@@ -1224,7 +1231,12 @@ function openTab(tab: Tab): void {
     }, 10_000);
   }
   if (tab === "jobs") void readJobs();
-  if (tab === "branches") void readBranches(true);
+  if (tab === "branches") {
+    // A member may have been retired just before, from the Members tab, and its clean worktree
+    // not be removed yet: the reads go on as after a retire seen here, while one awaits removal.
+    tabs.branchesSettle = BRANCH_SETTLE_READS;
+    void readBranches(true);
+  }
   renderTabs();
 }
 
@@ -1245,7 +1257,7 @@ function renderTabs(): void {
       : tabs.open === "jobs"
         ? jobsPanel(tabs.jobs, tabs.log, tabs, jobActions)
         : tabs.open === "branches"
-          ? branchesPanel(tabs.branches, tabs.branchesReading, branchActions)
+          ? branchesPanel(tabs.branches, tabs.branchesReading, tabs.changes, canListChanges, branchActions)
           : [],
   );
 }
@@ -1276,6 +1288,11 @@ async function readBranches(asked: boolean): Promise<void> {
   mine.branchesReading = false;
   if (mine !== tabs) return; // another tab or board was opened meanwhile
   if (r !== undefined) mine.branches = { data: r.branches };
+  // An open list is read again with the branches, or closed when its card has no changes any more.
+  if (mine.changes !== null) {
+    if (r !== undefined && !changesStay(mine.changes.handle, r.branches)) toggleChanges(mine.changes.handle);
+    else void readChanges(mine.changes.handle);
+  }
   renderTabs();
   clearTimeout(branchTimer);
   if (mine.branchesOwed) return void readBranches(false);
@@ -1285,6 +1302,35 @@ async function readBranches(asked: boolean): Promise<void> {
   } else {
     mine.branchesSettle = 0;
   }
+}
+
+/** The Changes button of a branch's card: opens its list, in place of another card's, or closes it. */
+function toggleChanges(handle: string): void {
+  tabs.changesRead++; // an answer still on its way is for a list that is closed now
+  if (tabs.changes?.handle === handle) tabs.changes = null;
+  else {
+    tabs.changes = { handle, data: null, error: null };
+    void readChanges(handle);
+  }
+  renderTabs();
+}
+
+/** Reads what a member's branch changed, for the list open in its card. What was read before stays until the answer. */
+async function readChanges(handle: string): Promise<void> {
+  const mine = tabs;
+  const read = ++mine.changesRead;
+  let shown: OpenChanges | null;
+  try {
+    shown = { handle, data: await daemon.call<BranchChanges>("board.changes", { board: state.boardId, handle }), error: null };
+  } catch (err) {
+    if (err instanceof RpcError && err.code === METHOD_NOT_FOUND) {
+      canListChanges = false;
+      shown = null;
+    } else shown = { handle, data: null, error: err instanceof Error ? err.message : String(err) };
+  }
+  if (mine !== tabs || read !== mine.changesRead) return; // closed, or read again, meanwhile
+  mine.changes = shown;
+  renderTabs();
 }
 
 /** Puts a branch's merge command on the clipboard, for the human to run in a shell. */

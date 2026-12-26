@@ -383,6 +383,10 @@ When the board's directory is a git repository, a worker can get its own checkou
 - `--repo <dir>` (tool: `repo`) picks a repository inside the board's directory.
 - `daemon board branches <board>` lists each worktree and branch that is left: what is not merged or
   not committed, its size on disk, and the command that merges it.
+- `daemon board changes <board> <handle>` lists what one of them holds: the commits not merged yet, and
+  each file with its state (A, M, D or R), its lines added and removed, and `(uncommitted)` when the
+  worktree has changes to it that are not committed. It changes nothing. When the member switched its
+  worktree to another branch, it lists what the worktree holds and says so.
 - A new worktree holds only what git tracks, so each one would install its own packages. A project can
   name a command that is run in each new worktree, before its worker starts, for example to share them:
 
@@ -758,7 +762,8 @@ counts the running ones (`Jobs 2`). Click a job to read the end of its log (`dae
 stop a running one with **Stop**, then **Sure?** (`daemon job stop`). **Branches** shows what
 `daemon board branches` does: each member's worktree and branch that is still there, the ones with
 commits to merge or files to commit first, its size, and the merge command with a **Copy** button.
-It is read when the tab opens, by **Refresh**, and when a member is added or retired (after a
+**Changes** on such a card opens its commits and files (`daemon board changes`), and closes them.
+The tab is read when it opens, by **Refresh**, and when a member is added or retired (after a
 retire a few times more, until the daemon has removed a clean worktree).
 
 ## Local install

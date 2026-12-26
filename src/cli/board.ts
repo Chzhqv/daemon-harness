@@ -6,7 +6,7 @@ import { closeSync, fchmodSync, fstatSync, openSync, writeFileSync } from "node:
 import type { StatePaths } from "../paths.js";
 import { BoardEventSchema, formatBoardId, type BoardEnvelope, type BoardId, type BoardLedger, type Recap, type UsageReport } from "../proto/board.js";
 import { nativeParts } from "../proto/events.js";
-import { SEARCH_LIMIT_MAX, notify } from "../proto/rpc.js";
+import { SEARCH_LIMIT_MAX, notify, type Result } from "../proto/rpc.js";
 import { NO_DAEMON_MESSAGE, NoDaemon, connectDaemon } from "./connect.js";
 import { describeError, withDaemon, type Output } from "./commands.js";
 import { renderBoardExport } from "./export.js";
@@ -577,6 +577,46 @@ export async function boardBranches(paths: StatePaths, opts: { board: BoardId; j
       if (b.merge !== null) output.out(`    ${b.merge}`);
       if (b.retired && b.ahead === 0 && b.uncommitted === 0) output.out("    merged and clean: the next retire or daemon start removes it");
     }
+    return 0;
+  });
+}
+
+const STATE_LETTERS = { added: "A", changed: "M", deleted: "D", renamed: "R" } as const;
+
+/** A path on one line: one that holds a newline or another control character is quoted. */
+const pathText = (path: string): string => (/[\x00-\x1f\x7f]/.test(path) ? JSON.stringify(path) : path);
+
+/** `daemon board changes`, as lines: the branch, its commits, its files and the totals. */
+export function renderChanges(c: Result<"board.changes">): string[] {
+  const head = `@${c.handle}  ${c.branch}`;
+  // The member switched its worktree away from its branch: what follows is the worktree's.
+  const elsewhere = c.elsewhere === null ? [] : [`the worktree is on ${oneLine(c.elsewhere)}, not on ${c.branch}: this is what the worktree holds, and merging ${c.branch} does not bring it`];
+  if (c.commits.length === 0 && c.files.length === 0) return [`${head}  nothing differs from ${c.target}`, ...elsewhere];
+  const out = [`${head}  into ${c.target}`, ...elsewhere];
+  if (c.commits.length > 0) out.push("commits:");
+  for (const k of c.commits) out.push(`  ${k.sha.slice(0, 7)}  ${new Date(k.at_ms).toISOString().slice(0, 10)}  ${oneLine(k.subject)}`);
+  if (c.commits_more > 0) out.push(`  and ${c.commits_more} more commit(s)`);
+  if (c.files.length > 0) out.push("files:");
+  for (const f of c.files) {
+    // A file with no count of its own lines, but with one of those removed, is too large to count.
+    const lines = f.added !== null ? `+${f.added} -${f.removed ?? 0}` : f.removed === null ? "binary" : "not counted";
+    out.push(`  ${STATE_LETTERS[f.state]}  ${lines}  ${f.from !== undefined ? `${pathText(f.from)} -> ` : ""}${pathText(f.path)}${f.uncommitted ? "  (uncommitted)" : ""}`);
+  }
+  if (c.files_more > 0) out.push(`  and ${c.files_more} more file(s)`);
+  const sum = (key: "added" | "removed"): number => c.files.reduce((n, f) => n + (f[key] ?? 0), 0);
+  const uncommitted = c.files.filter((f) => f.uncommitted).length;
+  // The lines and the marks are known only of the files that are listed.
+  const files = `${c.files.length + c.files_more} file(s)${c.files_more > 0 ? `; of the ${c.files.length} listed` : ""}`;
+  out.push(`${c.commits.length + c.commits_more} commit(s), ${files}: +${sum("added")} -${sum("removed")}, ${uncommitted} with uncommitted changes`);
+  return out;
+}
+
+/** `daemon board changes`: the commits and files of one member's branch and worktree that its target does not have. */
+export async function boardChanges(paths: StatePaths, opts: { board: BoardId; handle: string; json: boolean }, output: Output): Promise<number> {
+  return withDaemon(paths, output, 2, async ({ client }) => {
+    const changes = await client.call("board.changes", { board: opts.board, handle: opts.handle });
+    if (opts.json) output.out(JSON.stringify(changes));
+    else for (const line of renderChanges(changes)) output.out(line);
     return 0;
   });
 }

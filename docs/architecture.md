@@ -65,6 +65,7 @@ Rules everything else follows:
 |             | `usage.ts`                                                       | **Usage**: tokens, cost and prompt-cache use over every board, by driver, model, board and day |
 |             | `attention.ts`                                                   | **What waits for the human** on a board: unanswered posts that woke them, members on hold    |
 |             | `recap.ts`                                                       | **The recap**: what a board did in a window of time and its state now, read from its log and the window's trace rows |
+|             | `changes.ts` | What a member's branch and worktree changed: commits and files, read from git for `board.changes` |
 | | `sql.ts` | **board_sql**: read-only SQL over one board, in a worker thread with a time limit |
 | | `search.ts` | **Search**: a searched text as the pattern SQLite is given, and the one-line snippet of a post around the match |
 |             | `subscription.ts`                                                | **LogPump**: gapless live streaming of events to clients                                      |
@@ -88,10 +89,10 @@ methods as the CLI, over the network door.
 | `app/src-tauri/src/main.rs` | Tauri 2 shell: opens the window; `connection` (reads `[server] http` and the token file), `list_dirs` (folders for the picker) and `e2e_report` (self-test only) |
 | `app/src/api.ts` | `Daemon`: calls over `POST /rpc`; live views over one WebSocket, each resuming from its last seq after a reconnect |
 | `app/src/main.ts`, `style.css` | The screens: what waits for the human ("Waiting for you", with its count in the window's title), boards, threads, feed, composer with wake chips, later posts (dialog and strip), members (add, retire), a member's live diary; the right column's open tab, and the calls and timers that read the Cost, Jobs and Branches tabs; the search field and its results |
-| `app/src/panels.ts` | The right column's tab bar and its Cost, Jobs and Branches tabs, built from what `board.cost`, `job.list`, `job.read` and `board.branches` returned; `put` brings the column up to date in place, changing only what differs (unit-tested against a stand-in for the DOM) |
+| `app/src/panels.ts` | The right column's tab bar and its Cost, Jobs and Branches tabs, built from what `board.cost`, `job.list`, `job.read`, `board.branches` and `board.changes` returned; `put` brings the column up to date in place, changing only what differs (unit-tested against a stand-in for the DOM) |
 | `app/src/folders.ts` | The folder picker: walk folders, filter, choose |
 | `app/src/dom.ts` | The tiny `h()` element helper the screens share |
-| `app/src/view.ts` | Pure helpers: trace events as plain lines, cost, model labels, default wake, breadcrumbs, list multi-select; for what waits for the human: an item's line, "ago", the count per board, the `through` per board of "Seen all", who an answer to a waiting post wakes, the window title; a board's ledger and jobs as the Cost and Jobs tabs word them: durations, shares, the order, the cut at 50, a job's state, a log's end; a member's branch as the Branches tab words it; the search's marks in a snippet and its arrow keys (unit-tested) |
+| `app/src/view.ts` | Pure helpers: trace events as plain lines, cost, model labels, default wake, breadcrumbs, list multi-select; for what waits for the human: an item's line, "ago", the count per board, the `through` per board of "Seen all", who an answer to a waiting post wakes, the window title; a board's ledger and jobs as the Cost and Jobs tabs word them: durations, shares, the order, the cut at 50, a job's state, a log's end; a member's branch, and what it changed, as the Branches tab words them; the search's marks in a snippet and its arrow keys (unit-tested) |
 | `app/src/pins.ts` | Pure helpers for a post's marks and the dossier: what a `posted` or `pin_changed` event changes in the loaded posts (the fold's rules; its test holds them to `BoardFold` over one history), which posts are the dossier, where a thread's feed starts, where a post can be shown (unit-tested) |
 | `app/src/later.ts` | Pure helpers for later posts: durations and local times by the CLI's rules, the check of the dialog's fields, the strip's label and rows (unit-tested) |
 | `app/scripts/start.sh` | `npm start`: starts the daemon if needed, then the window |
@@ -1437,8 +1438,26 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   and discards the worktree and its branch, in which nobody has worked. A worktree that a crash left
   before its member was added is removed by the next spawn of that handle when it is clean and merged.
 - **Branches.** `board.branches` reads git and `du` for each member with a recorded worktree and changes
-  nothing. `ahead` counts the commits the main worktree's branch does not have. The CLI prints it
-  (`daemon board branches`) and the app's Branches tab shows it.
+  nothing. `ahead` counts the commits the main worktree's branch does not have; `uncommitted` counts
+  files, each file of a new folder (`--untracked-files=all`), as `board.changes` lists them. The CLI
+  prints it (`daemon board branches`) and the app's Branches tab shows it.
+- **Changes** (`changes.ts`). `board.changes {board, handle}` says what one member's branch and worktree
+  hold, the member retired or not: the commits the main checkout's HEAD does not have (newest first, at
+  most 50) and every file that differs between the merge base with that HEAD and what the worktree
+  holds now (in path order, at most 200), each list with the count of what was cut. A file is added,
+  changed, deleted or renamed, with its line counts, and says whether a commit on the branch touches it
+  and whether the worktree has it uncommitted. An untracked file is read to count its lines, up to
+  1 MB (a larger one, a repository inside the worktree and a file that cannot be read are "not
+  counted", not "binary"); an ignored one is not listed. While the folder is there, the commits and
+  the files are those of what it has checked out: when the member switched it to another branch or
+  a detached commit, `elsewhere` names that, since merging the member's branch does not bring them.
+  The Branches card still counts the member's own branch, so it may show no **Changes** button then. A file that was committed and then changed back in the worktree
+  does not differ, so it is not listed, though a merge would bring the committed version. With the
+  folder gone, the branch alone answers. Nothing is written: the comparison is `git diff-index`, which
+  does not refresh the index, and `git status` runs with `--no-optional-locks`. Names are read with
+  `-z`. An unknown member is `ENOTFOUND`; one with no worktree, one whose worktree and branch are both
+  gone, and a git that fails are `EINVALID`. The CLI prints it (`daemon board changes`), and the app's
+  Branches tab opens it in a card.
 
 ### Budget and run cap (`board.ts`, `slots.ts`)
 
@@ -1801,6 +1820,7 @@ and runs the real `cat`. The setting is off by default, so no other test's daemo
 | Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.budget`, `board.branches`, `board.search` |
 | Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.recap`, `board.budget`, `board.branches` |
 | Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.later`, `board.laters`, `board.later_cancel`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.budget`, `board.branches` |
+| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.budget`, `board.branches`, `board.changes` |
 | Members | `member.add`, `member.retire`, `member.tool` (member token only)                                                          |
 | Jobs    | `job.list`, `job.read`, `job.stop` (the human's job control, section 7)                                                   |
 | Traces  | `trace.events`, `trace.subscribe`                                                                                         |
@@ -1893,6 +1913,7 @@ check, timed on the monotonic clock):
 daemon daemon run | status [--json] | stop [--force] | restart [--force] | upgrade [--now] [--wait <s>] [--always]
 daemon board new [--cwd <dir>] [--model <id>] [--driver daemon|claude] [--title <t>] [--no-lead] [--] ["<first message>"]
 daemon board list | show <board> | watch <board> | wait <board> | cost <board> | branches <board> [--json]
+daemon board changes <board> <handle> [--json]
 daemon board budget <board> [<usd>|none]
 daemon board usage [--days <n>] [--json]     # tokens and cost over every board: by driver, model, board, day and what started the run
 daemon notify test     # runs `[notify] command` once with a made-up notice, in front of the human
@@ -2635,3 +2656,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-25 | The desktop app sets, lists and cancels later posts: "Later…" beside Send opens a dialog that sets one with what the composer holds (`board.later`), and a strip above the composer lists the open board's (`board.laters`) and cancels them (`board.later_cancel`). It reads the list again at each later post event and when its connection is back. No change in the daemon, the RPC or the CLI |
 | 2026-12-25 | The desktop app's right column has a fourth tab, `Branches`: what `board.branches` returns, the members' worktrees and branches that are still there, those with commits to merge or files to commit first, with the merge command to copy. Read when the tab opens, on Refresh and when a member is added or retired. No daemon change |
 | 2026-12-25 | A retire tries again to remove the worktree of every retired member of the board, not only of the members it retired: one that was merged since an earlier retire goes at the next retire, as the `[worktree]` post says. Before, only a daemon start tried again |
+| 2026-12-25 | `daemon board changes <board> <handle>` (RPC `board.changes`) lists what a member's branch and worktree changed: the commits not in the main checkout's branch and each file with its state, its lines added and removed and whether it is uncommitted. It reads git and writes nothing. In the desktop app's Branches tab, a card with work has a **Changes** button that opens the same list in the card. The parsing is in the new `src/board/changes.ts` |
