@@ -2,9 +2,9 @@
  * The right column's tab bar and its Cost, Jobs and Branches tabs. Each function takes what the daemon
  * returned, and callbacks, and returns elements. Every word and number comes from `view.ts`.
  */
-import type { BoardInfo, BoardLedger, BranchChanges, BranchView, JobLog, JobView } from "./api.ts";
+import type { BoardInfo, BoardLedger, BranchChanges, BranchView, FileDiff, JobLog, JobView } from "./api.ts";
 import { h, type Child } from "./dom.ts";
-import { branchesTotal, branchRows, budgetLine, changesView, costRows, costTotal, earlier, jobRows, logView, runRows, tabLabel, TABS, UNCOMMITTED_MARK, type BranchRow, type CostRow, type FileRow, type JobRow, type RunRow, type Tab, type Tone } from "./view.ts";
+import { branchesTotal, branchRows, budgetLine, changesView, costRows, costTotal, diffView, earlier, jobRows, logView, runRows, tabLabel, TABS, UNCOMMITTED_MARK, type BranchRow, type CostRow, type FileRow, type JobRow, type RunRow, type Tab, type Tone } from "./view.ts";
 
 /** What `board.cost` returned, and when. */
 export interface LedgerRead {
@@ -166,11 +166,30 @@ export interface OpenChanges {
   data: BranchChanges | null;
   /** Why the last read failed. */
   error: string | null;
+  /** The file of the list whose diff is open under its row. */
+  diff: OpenDiff | null;
+}
+
+/** `data` and `error` are null until `board.diff` has answered. */
+export interface OpenDiff {
+  path: string;
+  data: FileDiff | null;
+  error: string | null;
+}
+
+/** What the daemon answers: false for `board.changes` or `board.diff` once it said that it does not know the method. */
+export interface Lists {
+  changes: boolean;
+  diff: boolean;
 }
 
 export interface BranchActions {
   /** A click on Changes: opens the member's list, or closes it. */
   changes: (handle: string) => void;
+  /** A click on a file of the open list: opens its diff, or closes it. */
+  diff: (path: string) => void;
+  /** Starts a question to the member about a file in the composer. */
+  ask: (handle: string, path: string) => void;
   refresh: () => void;
   /** Puts a merge command on the clipboard. */
   copy: (command: string) => void;
@@ -179,17 +198,18 @@ export interface BranchActions {
 /**
  * The Branches tab: the members' worktrees and branches that are still there, those with work to
  * merge or commit first. `read` is null before the first answer. `reading`: a read is on its way.
- * `open`: the card whose changes are listed. `canList`: false for a daemon without `board.changes`.
+ * `open`: the card whose changes are listed. `can`: what an older daemon does not know is not offered.
  */
-export function branchesPanel(read: BranchesRead | null, reading: boolean, open: OpenChanges | null, canList: boolean, on: BranchActions): HTMLElement[] {
+export function branchesPanel(read: BranchesRead | null, reading: boolean, open: OpenChanges | null, can: Lists, on: BranchActions): HTMLElement[] {
   const refresh = h("button", { class: "small", disabled: reading, dataset: { e2e: "branches-refresh" }, onclick: on.refresh }, reading ? "Reading…" : "Refresh");
   const head = (say: string): HTMLElement => h("div", { class: "member branches-total", dataset: { e2e: "branches-total" } }, h("div", { class: "cost-head" }, h("span", { class: "muted small" }, say), refresh));
   if (read === null) return [head(reading ? "Reading the members' branches…" : "The branches were not read.")];
   if (read.data.length === 0) return [head("No member's worktree or branch is left.")];
-  return [head(branchesTotal(read.data)), ...branchRows(read.data).map((b) => branchCard(b, open?.handle === b.handle ? open : null, canList && b.changes, on))];
+  return [head(branchesTotal(read.data)), ...branchRows(read.data).map((b) => branchCard(b, open?.handle === b.handle ? open : null, can, on))];
 }
 
-function branchCard(b: BranchRow, open: OpenChanges | null, canList: boolean, on: BranchActions): HTMLElement {
+function branchCard(b: BranchRow, open: OpenChanges | null, can: Lists, on: BranchActions): HTMLElement {
+  const canList = can.changes && b.changes;
   const work = h("div", { class: `small tone-${b.tone}` }, b.uncommitted !== null ? `${b.commits} · ${b.uncommitted}` : b.commits);
   return h(
     "div",
@@ -204,7 +224,7 @@ function branchCard(b: BranchRow, open: OpenChanges | null, canList: boolean, on
           h("button", { class: "small", title: open !== null ? "Closes the list" : "Lists the commits and files", "aria-expanded": String(open !== null), dataset: { changes: b.handle }, onclick: (e: Event) => on.changes((e.currentTarget as HTMLElement).dataset["changes"] ?? "") }, "Changes"),
         )
       : work,
-    canList && open !== null ? changesBlock(open) : null,
+    canList && open !== null ? changesBlock(open, b.retired, can.diff, on) : null,
     // Cut at its start when it is too long (the style sheet): the end of a path says which worktree it is.
     b.path !== null ? h("div", { class: "muted branch-path", title: b.path }, h("bdi", {}, b.path)) : null,
     // The command is in the button's HTML: a button that a refresh keeps then copies what it shows.
@@ -221,7 +241,7 @@ function branchCard(b: BranchRow, open: OpenChanges | null, canList: boolean, on
 }
 
 /** What a branch changed, inside its card: the commits, then the files, in a block that scrolls. */
-function changesBlock(open: OpenChanges): HTMLElement {
+function changesBlock(open: OpenChanges, retired: boolean, canDiff: boolean, on: BranchActions): HTMLElement {
   const box = (...inside: Child[]): HTMLElement => h("div", { class: "branch-changes small", dataset: { e2e: "branch-changes" } }, ...inside);
   if (open.error !== null) return box(h("div", { class: "tone-bad change-error" }, open.error));
   if (open.data === null) return box(h("div", { class: "muted" }, "Reading its changes…"));
@@ -236,21 +256,53 @@ function changesBlock(open: OpenChanges): HTMLElement {
           { class: "change-list", dataset: { keep: `changes-${open.handle}` } },
           ...v.commits.map((c) => h("div", { class: "change", dataset: { commit: c.sha } }, h("span", { class: "change-subject", title: c.subject }, c.subject), h("code", { class: "muted" }, c.sha))),
           more(v.moreCommits),
-          ...v.files.map(fileLine),
+          ...v.files.map((f) => (canDiff ? fileButton(f, open.diff?.path === f.file ? open.diff : null, retired ? null : open.handle, on) : h("div", { class: "change", title: f.hover, dataset: { file: f.file } }, ...fileLine(f)))),
           more(v.moreFiles),
         )
       : null,
   );
 }
 
-function fileLine(f: FileRow): HTMLElement {
-  return h(
-    "div",
-    { class: "change", title: f.hover, dataset: { file: f.path } },
+/** What a changed file's row shows. */
+function fileLine(f: FileRow): Child[] {
+  return [
     h("code", { class: `tone-${f.tone}` }, f.letter),
-    h("div", { class: "branch-path" }, h("bdi", {}, f.path)),
+    h("span", { class: "branch-path" }, h("bdi", {}, f.path)),
     h("span", { class: "num muted" }, f.lines),
     f.uncommitted ? h("span", { class: "tone-warn" }, UNCOMMITTED_MARK) : null,
+  ];
+}
+
+/**
+ * A changed file's row as a button, with its diff under it when that is open. The two are in one
+ * element, so an open diff does not move the rows after it to other places (`put`). `ask`: the
+ * member who can be asked about the file; null for a retired one.
+ */
+function fileButton(f: FileRow, open: OpenDiff | null, ask: string | null, on: BranchActions): HTMLElement {
+  return h(
+    "div",
+    {},
+    h("button", { class: "change", title: f.hover, "aria-expanded": String(open !== null), dataset: { file: f.file }, onclick: (e: Event) => on.diff((e.currentTarget as HTMLElement).dataset["file"] ?? "") }, ...fileLine(f)),
+    open !== null ? diffBlock(open, ask, on) : null,
+  );
+}
+
+/** One file's diff: its hunks in a box that scrolls both ways, and the button that asks the member about it. */
+function diffBlock(open: OpenDiff, ask: string | null, on: BranchActions): HTMLElement {
+  const v = open.data === null ? null : diffView(open.data);
+  const note = v !== null ? v.note : open.error === null ? "Reading its diff…" : null;
+  return h(
+    "div",
+    { class: "change-diff", dataset: { e2e: "change-diff" } },
+    open.error !== null ? h("div", { class: "tone-bad change-error" }, open.error) : null,
+    v !== null && v.rows.length > 0 ? h("div", { class: "diff-text", dataset: { keep: `diff-${open.path}` } }, h("div", { class: "diff-rows" }, ...v.rows.map((r) => h("div", { class: `diff-row diff-${r.kind}` }, r.text)))) : null,
+    note !== null ? h("div", { class: "muted" }, note) : null,
+    ask !== null
+      ? h("button", { class: "small", title: "Starts a question about this file in the composer. It sends nothing.", dataset: { ask, about: open.path }, onclick: (e: Event) => {
+          const { ask: handle, about } = (e.currentTarget as HTMLElement).dataset;
+          on.ask(handle ?? "", about ?? "");
+        } }, `Ask @${ask}`)
+      : null,
   );
 }
 
@@ -283,7 +335,12 @@ function morph(box: Element, next: readonly Element[]): void {
     if (was === undefined) box.append(el);
     else if (was.outerHTML === el.outerHTML) return;
     else if (shell(was) === shell(el) && onlyElements(was) && onlyElements(el)) morph(was, [...el.children]);
-    else was.replaceWith(el);
+    else {
+      // A button that a key press changed (it says that it is open now) keeps the keyboard's focus.
+      const focused = was === document.activeElement;
+      was.replaceWith(el);
+      if (focused) (el as HTMLElement).focus({ preventScroll: true });
+    }
   });
   for (const gone of old.slice(next.length)) gone.remove();
 }

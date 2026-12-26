@@ -3,8 +3,8 @@
  * what `h` and `put` use. It proves which elements are built, kept and replaced, not how they look.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import type { BoardLedger, BranchChanges, BranchView, JobView } from "./api.ts";
-import { branchesPanel, costPanel, jobsPanel, put, tabBar, type BranchActions, type BranchesRead, type JobActions, type OpenChanges, type OpenLog, type Stops } from "./panels.ts";
+import type { BoardLedger, BranchChanges, BranchView, FileDiff, JobView } from "./api.ts";
+import { branchesPanel, costPanel, jobsPanel, put, tabBar, type BranchActions, type BranchesRead, type JobActions, type Lists, type OpenChanges, type OpenDiff, type OpenLog, type Stops } from "./panels.ts";
 import { clock } from "./view.ts";
 
 type Listener = (e: { stopPropagation(): void; currentTarget: unknown }) => void;
@@ -56,6 +56,9 @@ class FakeElement {
   }
   addEventListener(_type: string, fn: Listener): void {
     this.listeners.push(fn);
+  }
+  focus(): void {
+    page.activeElement = this;
   }
   /** A click here, then on each element above it, unless a listener stops it. */
   click(): void {
@@ -112,8 +115,9 @@ class FakeElement {
   }
 }
 
+const page: { createElement: (tag: string) => FakeElement; activeElement: FakeElement | null } = { createElement: (tag) => new FakeElement(tag), activeElement: null };
 beforeAll(() => {
-  vi.stubGlobal("document", { createElement: (tag: string) => new FakeElement(tag) });
+  vi.stubGlobal("document", page);
 });
 afterAll(() => {
   vi.unstubAllGlobals();
@@ -350,9 +354,11 @@ describe("the Branches tab's elements", () => {
   const branch = (over: Partial<BranchView> = {}): BranchView => ({ handle: "w1", retired: false, repo: "/home/u/shop", branch: "daemon/b1-w1", target: "main", path: "/home/u/.daemon/worktrees/b1/w1", ahead: 0, uncommitted: 0, bytes: 12_000_000, merge: null, ...over });
   const actions = (): { on: BranchActions; done: string[] } => {
     const done: string[] = [];
-    return { done, on: { changes: (handle) => done.push(`changes ${handle}`), refresh: () => done.push("refresh"), copy: (command) => done.push(`copy ${command}`) } };
+    return { done, on: { changes: (handle) => done.push(`changes ${handle}`), diff: (path) => done.push(`diff ${path}`), ask: (handle, path) => done.push(`ask ${handle} ${path}`), refresh: () => done.push("refresh"), copy: (command) => done.push(`copy ${command}`) } };
   };
-  const panel = (read: BranchesRead | null, reading: boolean, on: BranchActions, open: OpenChanges | null = null, canList = true): HTMLElement[] => branchesPanel(read, reading, open, canList, on);
+  const both: Lists = { changes: true, diff: true };
+  const panel = (read: BranchesRead | null, reading: boolean, on: BranchActions, open: (Omit<OpenChanges, "diff"> & { diff?: OpenDiff | null }) | null = null, can = both): HTMLElement[] =>
+    branchesPanel(read, reading, open === null ? null : { diff: null, ...open }, can, on);
 
   it("says that it is reading, that it was not read, and that no branch is left, each with Refresh", () => {
     const { on, done } = actions();
@@ -412,6 +418,7 @@ describe("the Branches tab's elements", () => {
     files_more: 12,
   };
   const work = { data: [branch({ ahead: 1 }), branch({ handle: "w2", uncommitted: 1 }), branch({ handle: "w3" })] };
+  const files = (el: FakeElement): FakeElement[] => el.querySelectorAll("[data-file]");
   const buttons = (box: FakeElement): (string | undefined)[][] => box.querySelectorAll("[data-changes]").map((b) => [b.dataset["changes"], b.attrs.get("aria-expanded")]);
 
   it("has a Changes button on the cards with work, and none for a daemon that cannot list them", () => {
@@ -421,7 +428,7 @@ describe("the Branches tab's elements", () => {
     expect(buttons(box)).toEqual([["w1", "false"], ["w2", "false"]]);
     box.querySelectorAll("[data-changes]")[1]!.click();
     expect(done).toEqual(["changes w2"]);
-    show(box, panel(work, false, on, { handle: "w1", data: changes, error: null }, false));
+    show(box, panel(work, false, on, { handle: "w1", data: changes, error: null }, { changes: false, diff: true }));
     expect([buttons(box), marked(box, "branch-changes")]).toEqual([[], undefined]);
     expect(texts(box.children[1]!)[2]).toBe("1 commit not in main");
   });
@@ -437,10 +444,11 @@ describe("the Branches tab's elements", () => {
     expect(box.querySelectorAll("[data-e2e]").filter((e) => e.dataset["e2e"] === "branch-changes")).toEqual([block]);
     expect(block.children[0]!.textContent).toBe("1 commit · 14 files · ● 1 of those listed not committed");
     const list = one(block, "data-keep");
-    expect(list.children.map(texts)).toEqual([["Add a cart", "0123456"], ["M", "src/a.ts", "+3 −1"], ["R", "src/old.ts → src/new.ts", "+3 −1", "●"], []]);
-    expect(list.children[3]!.textContent).toBe("and 12 more files");
+    expect(list.children.map((c) => c.textContent)).toEqual(["Add a cart0123456", "Msrc/a.ts+3 −1", "Rsrc/old.ts → src/new.ts+3 −1●", "and 12 more files"]);
+    const rows = files(list);
+    expect(rows.map((r) => [r.tagName, r.dataset["file"], texts(r)])).toEqual([["BUTTON", "src/a.ts", ["M", "src/a.ts", "+3 −1"]], ["BUTTON", "src/new.ts", ["R", "src/old.ts → src/new.ts", "+3 −1", "●"]]]);
     // The path is in the element that the style sheet cuts at its start; the hover has it whole.
-    expect([list.children[1]!.children[1]!.className, list.children[1]!.attrs.get("title")]).toEqual(["branch-path", "changed, committed: src/a.ts"]);
+    expect([rows[0]!.children[1]!.className, rows[0]!.attrs.get("title")]).toEqual(["branch-path", "changed, committed: src/a.ts"]);
     // The same button closes it.
     one(box, "data-changes").click();
     expect(done).toEqual(["changes w1"]);
@@ -469,6 +477,100 @@ describe("the Branches tab's elements", () => {
     show(box, panel({ data: [...work.data] }, false, on, { ...open, data: structuredClone(changes) }));
     expect([marked(box, "branch-changes") === block, one(box, "data-keep") === list, list.scrollTop]).toEqual([true, true, 80]);
     show(box, panel(work, false, on, { ...open, data: { ...changes, commits: [] } }));
-    expect([one(box, "data-keep").children[0]!.dataset["file"], one(box, "data-keep").scrollTop]).toEqual(["src/a.ts", 80]);
+    expect([files(one(box, "data-keep")).length, one(box, "data-keep").children[0]!.textContent, one(box, "data-keep").scrollTop]).toEqual([2, "Msrc/a.ts+3 −1", 80]);
+  });
+
+  const fileDiff: FileDiff = {
+    handle: "w1",
+    branch: "daemon/b1-w1",
+    elsewhere: null,
+    target: "main",
+    path: "src/a.ts",
+    state: "changed",
+    binary: false,
+    hunks: [{ header: "@@ -1,2 +1,2 @@", lines: [{ kind: "context", text: "a" }, { kind: "removed", text: "b" }, { kind: "added", text: "c" }, { kind: "note", text: "No newline at end of file" }] }],
+    cut: false,
+  };
+  const list = (diff: OpenDiff | null, data = changes) => ({ handle: "w1", data, error: null, diff });
+  const opened: OpenDiff = { path: "src/a.ts", data: fileDiff, error: null };
+
+  it("opens a file's diff under its row, and a click on the row calls back with the file", () => {
+    const { on, done } = actions();
+    const box = new FakeElement("div");
+    show(box, panel(work, false, on, list(null)));
+    expect([files(box).map((r) => r.attrs.get("aria-expanded")), marked(box, "change-diff")]).toEqual([["false", "false"], undefined]);
+    for (const row of files(box)) row.click();
+    expect(done).toEqual(["diff src/a.ts", "diff src/new.ts"]); // the renamed file by the name it has now
+
+    show(box, panel(work, false, on, list({ path: "src/a.ts", data: null, error: null })));
+    expect(texts(marked(box, "change-diff"))).toEqual(["Reading its diff…", "Ask @w1"]);
+    show(box, panel(work, false, on, list(opened)));
+    expect(files(box).map((r) => r.attrs.get("aria-expanded"))).toEqual(["true", "false"]);
+    const block = marked(box, "change-diff");
+    expect([block.parent === files(box)[0]!.parent, box.querySelectorAll("[data-e2e]").filter((e) => e.dataset["e2e"] === "change-diff").length]).toEqual([true, 1]);
+    expect(one(block, "data-keep").children[0]!.children.map((r) => [r.className, r.textContent])).toEqual([
+      ["diff-row diff-header", "@@ -1,2 +1,2 @@"],
+      ["diff-row diff-context", " a"],
+      ["diff-row diff-removed", "-b"],
+      ["diff-row diff-added", "+c"],
+      ["diff-row diff-note", "\\ No newline at end of file"],
+    ]);
+    // The list closes, and the diff with it.
+    show(box, panel(work, false, on));
+    expect(marked(box, "change-diff")).toBeUndefined();
+  });
+
+  it("says that a file is binary, that its diff is longer, and why it was not read", () => {
+    const { on } = actions();
+    const box = new FakeElement("div");
+    const shown = (diff: OpenDiff): (string | string[])[][] => {
+      show(box, panel(work, false, on, list(diff)));
+      return marked(box, "change-diff").children.slice(0, -1).map((c) => [c.className, c.textContent]);
+    };
+    expect(shown({ ...opened, data: { ...fileDiff, binary: true, hunks: [] } })).toEqual([["muted", "binary file"]]);
+    expect(shown({ ...opened, data: { ...fileDiff, cut: true } })).toEqual([["diff-text", "@@ -1,2 +1,2 @@ a-b+c\\ No newline at end of file"], ["muted", "the diff is longer than is shown"]]);
+    expect(shown({ path: "src/a.ts", data: null, error: "EINVALID: @w1: git diff failed" })).toEqual([["tone-bad change-error", "EINVALID: @w1: git diff failed"]]);
+  });
+
+  it("asks the member about the open file, but not a retired one", () => {
+    const { on, done } = actions();
+    const box = new FakeElement("div");
+    show(box, panel(work, false, on, list(opened)));
+    one(box, "data-ask").click();
+    expect(done).toEqual(["ask w1 src/a.ts"]);
+    show(box, panel({ data: [branch({ ahead: 1, retired: true })] }, false, on, list(opened)));
+    expect([marked(box, "change-diff") === undefined, box.querySelectorAll("[data-ask]")]).toEqual([false, []]);
+  });
+
+  it("has rows that are no buttons for a daemon that has no diffs", () => {
+    const { on, done } = actions();
+    const box = new FakeElement("div");
+    show(box, panel(work, false, on, list(opened), { changes: true, diff: false }));
+    expect([files(box).map((r) => [r.tagName, r.className, r.textContent]), marked(box, "change-diff")]).toEqual([[["DIV", "change", "Msrc/a.ts+3 −1"], ["DIV", "change", "Rsrc/old.ts → src/new.ts+3 −1●"]], undefined]);
+    files(box)[0]!.click();
+    expect(done).toEqual([]);
+  });
+
+  it("keeps an open diff, its scroll position and the pressed row's focus through a refresh", () => {
+    const { on } = actions();
+    const box = new FakeElement("div");
+    show(box, panel(work, false, on, list(null)));
+    const [first, second] = files(box);
+    first!.focus();
+    show(box, panel(work, false, on, list(opened)));
+    // The row says now that it is open, so it was built again: the focus went with it. The row after it stayed.
+    expect([files(box)[0] === first, page.activeElement === files(box)[0], files(box)[1] === second]).toEqual([false, true, true]);
+    page.activeElement = null;
+
+    const block = marked(box, "change-diff");
+    const text = one(block, "data-keep");
+    text.scrollTop = 120;
+    show(box, panel(work, true, on, list(opened)));
+    show(box, panel({ data: [...work.data] }, false, on, list(structuredClone(opened), structuredClone(changes))));
+    expect([marked(box, "change-diff") === block, one(block, "data-keep") === text, text.scrollTop]).toEqual([true, true, 120]);
+    // One more commit moves every file down, so the block is built again, scrolled to where it was.
+    show(box, panel(work, false, on, list(opened, { ...changes, commits: [{ sha: "f".repeat(40), subject: "More", at_ms: 1 }, ...changes.commits] })));
+    const moved = one(marked(box, "change-diff"), "data-keep");
+    expect([moved === text, moved.scrollTop]).toEqual([false, 120]);
   });
 });

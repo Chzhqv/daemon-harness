@@ -184,6 +184,22 @@ export interface ChangedFile {
   uncommitted: boolean;
 }
 
+/** `board.diff`: one of those files, from where the branch parted from `target` to what the worktree holds. */
+export interface FileDiff {
+  handle: string;
+  branch: string;
+  elsewhere: string | null;
+  target: string;
+  path: string;
+  from?: string;
+  state: ChangedFile["state"];
+  /** `hunks` is then empty. */
+  binary: boolean;
+  hunks: { header: string; lines: { kind: "context" | "added" | "removed" | "note"; text: string }[] }[];
+  /** The diff goes on after `hunks`; with none, the file is too large to show any of it. */
+  cut: boolean;
+}
+
 /** A `board.event` or `trace.event` notification. */
 export interface LiveNote {
   subscription: number;

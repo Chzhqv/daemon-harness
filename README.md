@@ -323,6 +323,8 @@ When the board's directory is a git repository, a worker can get its own checkou
   each file with its state (A, M, D or R), its lines added and removed, and `(uncommitted)` when the
   worktree has changes to it that are not committed. It changes nothing. When the member switched its
   worktree to another branch, it lists what the worktree holds and says so.
+- `daemon board diff <board> <handle> <path>` shows what changed in one of those files, committed or
+  not, as a unified diff (at most 2000 lines). It changes nothing either.
 - A new worktree holds only what git tracks, so each one would install its own packages. A project can
   name a command that is run in each new worktree, before its worker starts, for example to share them:
 
@@ -449,6 +451,8 @@ stop a running one with **Stop**, then **Sure?** (`daemon job stop`). **Branches
 `daemon board branches` does: each member's worktree and branch that is still there, the ones with
 commits to merge or files to commit first, its size, and the merge command with a **Copy** button.
 **Changes** on such a card opens its commits and files (`daemon board changes`), and closes them.
+Click a file there to see its diff under it (`daemon board diff`); **Ask @w1** under the diff starts a
+message to that member about the file in the composer, for you to finish and send.
 The tab is read when it opens, by **Refresh**, and when a member is added or retired (after a
 retire a few times more, until the daemon has removed a clean worktree).
 

@@ -73,7 +73,7 @@ import type { RunSlots } from "./slots.js";
 import { BOARD_KINDS, boardSections, boardToolSchemas, CLAUDE_SHELL_TOOLS, DOSSIER_KIND, fitWakePosts, JOB_END_KIND, memberIdentity, memberPrompt, memberTools, renderJobEnd, WAKE_BUDGET, WAKE_POSTS_FLOOR, wakeTier, type SpawnOffer, type WakeTier } from "./member.js";
 import { claudeBriefing, ENV_MEMBER_SOCKET, ENV_MEMBER_TOKEN, ENV_STRICT_TOOLS, memberBaseEnv, writeMemberPlugin } from "./drivers/claude-plugin.js";
 import { boardSql, type SqlOutcome } from "./sql.js";
-import { branchChanges, type BranchChanges } from "./changes.js";
+import { branchChanges, branchDiff, type BranchChanges, type FileDiff } from "./changes.js";
 import { branchState, cleanupWorktree, createWorktree, discardWorktree, untidy, worktreeOf, WorktreeError, type BranchState, type WorktreeInfo } from "./worktree.js";
 import type { BoardStore } from "./store.js";
 import type { SweptJob } from "../daemon/orphans.js";
@@ -1104,12 +1104,22 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
   }
 
   /** The commits and files of one member's branch and worktree, the member retired or not. Changes nothing. */
-  async changes(handle: Handle): Promise<BranchChanges & { handle: Handle }> {
+  changes(handle: Handle): Promise<BranchChanges & { handle: Handle }> {
+    return this.#ofBranch(handle, branchChanges);
+  }
+
+  /** The diff of one of the files that `changes` finds. Changes nothing. */
+  diff(handle: Handle, path: string): Promise<FileDiff & { handle: Handle }> {
+    return this.#ofBranch(handle, (w) => branchDiff(w, path));
+  }
+
+  /** What `read` says of a member's worktree, with its handle; refused for a member that has none. */
+  async #ofBranch<T>(handle: Handle, read: (w: WorktreeInfo) => Promise<T>): Promise<T & { handle: Handle }> {
     if (!this.fold.members.has(handle)) throw new BoardError("ENOTFOUND", `no member @${handle} on ${formatBoardId(this.id)}`);
     const w = this.worktreeOf(handle);
     if (w === null) throw new BoardError("EINVALID", `@${handle} has no worktree of its own`);
     try {
-      return { handle, ...(await branchChanges(w)) };
+      return { handle, ...(await read(w)) };
     } catch (err) {
       if (err instanceof WorktreeError) throw new BoardError("EINVALID", `@${handle}: ${err.message}`);
       throw err;

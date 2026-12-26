@@ -1,19 +1,27 @@
 /**
  * What a member's branch and worktree hold that the main checkout does not: the commits, and each
- * file with its line counts, as `daemon board changes` shows them. It reads git and writes nothing.
+ * file with its line counts, as `daemon board changes` shows them, and one file's diff, as `daemon
+ * board diff` does. It reads git and writes nothing.
  *
- * Git's output is read with `-z`, where a name stands as it is, never quoted. The functions that
- * parse it are pure.
+ * Git's lists are read with `-z`, where a name stands as it is, never quoted. The functions that
+ * parse its output are pure.
  */
-import { existsSync } from "node:fs";
+import { constants, existsSync } from "node:fs";
 import { lstat, open, readlink } from "node:fs/promises";
 import { join } from "node:path";
-import { git, WorktreeError, type WorktreeInfo } from "./worktree.js";
+import { git, gitStart, WorktreeError, type WorktreeInfo } from "./worktree.js";
 
 /** At most this many commits and files are listed; the rest is counted. */
 export const MOST_COMMITS = 50;
 export const MOST_FILES = 200;
-/** A larger untracked file is listed without its line count. */
+/** At most this much of one file's diff is returned: lines (hunk headers among them) and bytes of their text. */
+export const DIFF_MAX_LINES = 2000;
+export const DIFF_MAX_BYTES = 256 * 1024;
+/** A longer line of a diff is cut to this many characters, the last one an ellipsis. */
+export const DIFF_LINE_CHARS = 2000;
+/** What is read of git's patch. More than is returned, since long lines are cut only after they are read. */
+const PATCH_READ_BYTES = 4 * 1024 * 1024;
+/** A larger untracked file is listed without its line count, and its diff has no lines. */
 const COUNT_MAX_BYTES = 1024 * 1024;
 /** Git takes a file with a NUL in its first bytes for a binary one. */
 const BINARY_PROBE_BYTES = 8000;
@@ -56,6 +64,37 @@ export interface BranchChanges {
   commits_more: number;
   files: ChangedFile[];
   files_more: number;
+}
+
+export interface DiffLine {
+  /** note: what git says of the line above it, "No newline at end of file". */
+  kind: "context" | "added" | "removed" | "note";
+  /** The line without its first character (` `, `+`, `-` or `\ `). */
+  text: string;
+}
+
+export interface DiffHunk {
+  /** The whole `@@ … @@` line. */
+  header: string;
+  lines: DiffLine[];
+}
+
+/** One file's diff, between the merge base and what the worktree holds (or the branch, with the folder gone). */
+export interface FileDiff extends Pick<BranchChanges, "branch" | "elsewhere" | "target"> {
+  path: string;
+  /** The path it had before; only for "renamed". */
+  from?: string;
+  state: ChangedFile["state"];
+  /** Git takes it for a binary file: `hunks` is then empty and `cut` false. */
+  binary: boolean;
+  /**
+   * Empty for a file that is not binary: with `cut` false there is no line to show (an empty file,
+   * only a new name or mode, a repository inside the worktree); with `cut` true it is an untracked
+   * text file over 1 MB, of which nothing is shown.
+   */
+  hunks: DiffHunk[];
+  /** The diff is longer than the limits, and `hunks` is only its start. */
+  cut: boolean;
 }
 
 /** One file of `git diff-index` or `git diff-tree` with `-z --raw --numstat`. */
@@ -143,17 +182,72 @@ export function parseStatus(out: string): { changed: string[]; untracked: string
   return { changed, untracked };
 }
 
+/**
+ * Reads the patch of one file into hunks, up to `most`. A hunk's header says how many lines it has,
+ * so a line in it that reads `--- a` or `+++ b` is never taken for the header of a file. A file that
+ * became a link has two parts in git's patch, whose hunks follow each other here.
+ */
+export function parsePatch(patch: string, most: { lines: number; bytes: number } = { lines: DIFF_MAX_LINES, bytes: DIFF_MAX_BYTES }): Pick<FileDiff, "binary" | "hunks" | "cut"> {
+  const hunks: DiffHunk[] = [];
+  // The lines that the open hunk still has to come, of the old side and of the new one.
+  let before = 0;
+  let after = 0;
+  let count = 0;
+  let bytes = 0;
+  for (const line of patch.split("\n")) {
+    const hunk = hunks.at(-1);
+    const inside = before > 0 || after > 0;
+    const header = inside ? null : /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
+    const note = line.startsWith("\\ ");
+    if (line === "") continue; // after the last newline: an empty line of the file has its first character
+    if (!inside && header === null && !(note && hunk !== undefined)) {
+      if (/^Binary files .* differ$/.test(line)) return { binary: true, hunks: [], cut: false };
+      continue; // what git says of the file before its hunks
+    }
+    const whole = header !== null ? line : line.slice(note ? 2 : 1);
+    const text = whole.length > DIFF_LINE_CHARS ? `${whole.slice(0, DIFF_LINE_CHARS - 1)}…` : whole;
+    count += 1;
+    bytes += Buffer.byteLength(text) + 1;
+    if (count > most.lines || bytes > most.bytes) {
+      if (hunk?.lines.length === 0) hunks.pop();
+      return { binary: false, hunks, cut: true };
+    }
+    if (header !== null) {
+      before = Number(header[1] ?? 1);
+      after = Number(header[2] ?? 1);
+      hunks.push({ header: text, lines: [] });
+      continue;
+    }
+    const kind = note ? "note" : line.startsWith("+") ? "added" : line.startsWith("-") ? "removed" : "context";
+    if (kind === "removed" || kind === "context") before--;
+    if (kind === "added" || kind === "context") after--;
+    hunk!.lines.push({ kind, text });
+  }
+  return { binary: false, hunks, cut: false };
+}
+
 async function must(cwd: string, args: string[]): Promise<string> {
   const r = await git(cwd, args);
   if (!r.ok) throw new WorktreeError(`git ${args.find((a) => !a.startsWith("-")) ?? ""} failed: ${r.err}`);
   return r.out;
 }
 
-/**
- * What `w` holds that the main checkout's HEAD does not. Throws a WorktreeError when its folder and
- * its branch are both gone, or git fails.
- */
-export async function branchChanges(w: WorktreeInfo): Promise<BranchChanges> {
+/** Where a member's worktree stands against the main checkout. */
+interface Place {
+  /** The worktree's folder; null when it is gone, and the branch alone answers. */
+  path: string | null;
+  /** The main checkout's commit, and the branch it has checked out. */
+  head: string;
+  target: string;
+  /** The commit compared with it, and what has it checked out. */
+  tip: string;
+  on: string;
+  /** Where the two parted: files are compared with this commit. */
+  base: string;
+}
+
+/** Throws a WorktreeError when the folder and the branch are both gone, or git fails. */
+async function locate(w: WorktreeInfo): Promise<Place> {
   const path = existsSync(w.path) ? w.path : null;
   const [head, target, branch] = await Promise.all([
     must(w.repo, ["rev-parse", "--verify", "HEAD"]),
@@ -169,17 +263,16 @@ export async function branchChanges(w: WorktreeInfo): Promise<BranchChanges> {
   const on = here === null ? w.branch : here[1].ok ? here[1].out : `a detached commit (${here[0].slice(0, 7)})`;
   // No common commit: from the one the branch was made at.
   const base = (await git(w.repo, ["merge-base", head, tip])).out || w.base;
-  const range = `${head}..${tip}`;
-  const [log, count, touched, between, diff, status] = await Promise.all([
-    must(w.repo, ["log", "-z", "--no-show-signature", "--encoding=UTF-8", `--max-count=${MOST_COMMITS}`, "--format=%H%x00%ct%x00%s", range, "--"]),
-    must(w.repo, ["rev-list", "--count", range, "--"]),
-    // `-c`: of a merge, only the files it changed itself, not those that came with the other side.
-    must(w.repo, ["log", "-z", "--no-show-signature", "-c", "--no-renames", "--name-status", "--format=", range, "--"]),
-    must(w.repo, ["diff-tree", "-r", "-z", "--no-renames", "--name-status", base, tip, "--"]),
+  return { path, head, target, tip, on, base };
+}
+
+/** What `changedFiles` needs of git, but for which files a commit touches. */
+async function differences(repo: string, { path, base, tip }: Place): Promise<{ entries: DiffEntry[]; same: Set<string>; work: { changed: string[]; untracked: string[] } }> {
+  const [diff, status] = await Promise.all([
     // Plumbing: `diff-index` compares with the files in the worktree and, unlike `git diff`, never
     // refreshes the index. So it also names a file that was only touched, which `differing` drops.
     path === null
-      ? must(w.repo, ["diff-tree", "-r", "-z", "-M", "--raw", "--numstat", base, tip, "--"])
+      ? must(repo, ["diff-tree", "-r", "-z", "-M", "--raw", "--numstat", base, tip, "--"])
       : must(path, ["diff-index", "-z", "-M", "--raw", "--numstat", base, "--"]),
     // `status` refreshes the index in memory; without optional locks it does not write it back.
     path === null ? "" : must(path, ["--no-optional-locks", "status", "--porcelain=v2", "-z", "--no-renames", "--untracked-files=all"]),
@@ -188,7 +281,26 @@ export async function branchChanges(w: WorktreeInfo): Promise<BranchChanges> {
   const work = parseStatus(status);
   const untracked = new Set(work.untracked);
   const doubtful = entries.filter((e) => (e.unread && e.added === null) || (e.state === "deleted" && untracked.has(e.path)));
-  const same = path === null ? new Set<string>() : await sameAsBlob(path, doubtful);
+  return { entries, same: path === null ? new Set() : await sameAsBlob(path, doubtful), work };
+}
+
+/**
+ * What `w` holds that the main checkout's HEAD does not. Throws a WorktreeError when its folder and
+ * its branch are both gone, or git fails.
+ */
+export async function branchChanges(w: WorktreeInfo): Promise<BranchChanges> {
+  const at = await locate(w);
+  const { path, target, on } = at;
+  const range = `${at.head}..${at.tip}`;
+  const [log, count, touched, between, { entries, same, work }] = await Promise.all([
+    must(w.repo, ["log", "-z", "--no-show-signature", "--encoding=UTF-8", `--max-count=${MOST_COMMITS}`, "--format=%H%x00%ct%x00%s", range, "--"]),
+    must(w.repo, ["rev-list", "--count", range, "--"]),
+    // `-c`: of a merge, only the files it changed itself, not those that came with the other side.
+    must(w.repo, ["log", "-z", "--no-show-signature", "-c", "--no-renames", "--name-status", "--format=", range, "--"]),
+    must(w.repo, ["diff-tree", "-r", "-z", "--no-renames", "--name-status", at.base, at.tip, "--"]),
+    differences(w.repo, at),
+  ]);
+  const untracked = new Set(work.untracked);
   const files = changedFiles(entries, same, new Set([...parseNames(touched), ...parseNames(between)]), work);
   const listed = files.slice(0, MOST_FILES);
   // Only what is listed is read. The diff did not count these: git does not track them.
@@ -201,6 +313,71 @@ export async function branchChanges(w: WorktreeInfo): Promise<BranchChanges> {
   );
   const commits = parseCommits(log);
   return { branch: w.branch, elsewhere: on === w.branch ? null : on, target, commits, commits_more: Math.max(0, Number(count) - commits.length), files: listed, files_more: files.length - listed.length };
+}
+
+/** A patch as it is, whatever the user's git config says, with three lines of context. */
+const PATCH = ["-p", "-U3", "--inter-hunk-context=0", "--no-color", "--no-ext-diff", "--no-textconv"];
+
+/**
+ * The diff of one file that `branchChanges` finds, one after its first 200 too. Throws a
+ * WorktreeError as that does, for a path that is none of those files, and for a file that cannot
+ * be read. Since the path must be one that git named inside the worktree, no other file is read:
+ * not by `..`, by an absolute path, or through a link, which git names and shows as the link.
+ */
+export async function branchDiff(w: WorktreeInfo, name: string): Promise<FileDiff> {
+  const at = await locate(w);
+  const { entries, same, work } = await differences(w.repo, at);
+  const file = changedFiles(entries, same, new Set(), work).find((f) => f.path === name);
+  if (file === undefined) throw new WorktreeError(`${JSON.stringify(name)} does not differ on ${at.on}`);
+  const loose = at.path !== null && work.untracked.includes(name) ? at.path : null;
+  const diff =
+    loose === null
+      ? await patch(at.path ?? w.repo, [...(at.path === null ? ["diff-tree", "-r", "-M", ...PATCH, at.base, at.tip] : ["diff-index", "-M", ...PATCH, at.base]), "--", ...pathspecs(file, entries)])
+      : file.state === "added"
+        ? await untrackedDiff(join(loose, name))
+        : // Taken out of the index and still in the folder: compared with the blob it was, as in `linesSince`.
+          await patch(loose, ["--literal-pathspecs", "-c", "diff.autoRefreshIndex=false", "diff", ...PATCH, entries.find((e) => e.path === name)!.oid, "--", name]);
+  return { branch: w.branch, elsewhere: at.on === w.branch ? null : at.on, target: at.target, path: name, ...(file.from !== undefined ? { from: file.from } : {}), state: file.state, ...diff };
+}
+
+/**
+ * Names `file` and nothing else to git; a renamed file by both its names, or git sees no rename.
+ * `:(literal)`: a name is no pattern, whatever is in it. It still stands for what is under a folder
+ * of that name, so where a file took a folder's place, or a folder a file's, the other files are
+ * excluded by name (`--literal-pathspecs` would not allow that).
+ */
+function pathspecs(file: Pick<ChangedFile, "path" | "from">, entries: readonly DiffEntry[]): string[] {
+  const own = [file.path, ...(file.from !== undefined ? [file.from] : [])];
+  const others = entries.flatMap((e) => [e.path, ...(e.from !== undefined ? [e.from] : [])]).filter((p) => !own.includes(p) && own.some((o) => p.startsWith(`${o}/`)));
+  return [...own.map((p) => `:(literal)${p}`), ...others.map((p) => `:(exclude,literal)${p}`)];
+}
+
+/** Runs git for one file's patch and reads as much of it as is returned. */
+async function patch(cwd: string, args: string[]): Promise<Pick<FileDiff, "binary" | "hunks" | "cut">> {
+  // With this setting on, an empty line of context would come without its first character.
+  const r = await gitStart(cwd, ["-c", "diff.suppressBlankEmpty=false", ...args], PATCH_READ_BYTES);
+  if (!r.ok) throw new WorktreeError(`git diff failed: ${r.err}`);
+  if (r.whole) return parsePatch(r.out);
+  // The last line that was read is a part of one. It is left out, unless it is so long that it is cut anyway.
+  const end = r.out.lastIndexOf("\n") + 1;
+  return { ...parsePatch(r.out.length - end > DIFF_LINE_CHARS + 1 ? r.out : r.out.slice(0, end)), cut: true };
+}
+
+/** An untracked file as all added, in the words git would have once it is added. */
+async function untrackedDiff(file: string): Promise<Pick<FileDiff, "binary" | "hunks" | "cut">> {
+  let held: Untracked;
+  try {
+    held = await readUntracked(file);
+  } catch (err) {
+    throw new WorktreeError(`the file cannot be read: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (held.kind !== "text") return { binary: held.kind === "binary", hunks: [], cut: held.kind === "large" };
+  const text = held.bytes.toString("utf8");
+  if (text === "") return { binary: false, hunks: [], cut: false };
+  const lines = text.split("\n");
+  const ended = lines.at(-1) === "";
+  if (ended) lines.pop();
+  return parsePatch([`@@ -0,0 +1${lines.length === 1 ? "" : `,${lines.length}`} @@`, ...lines.map((l) => `+${l}`), ...(ended ? [] : ["\\ No newline at end of file"]), ""].join("\n"));
 }
 
 /**
@@ -258,27 +435,36 @@ async function linesSince(cwd: string, before: DiffEntry): Promise<Pick<ChangedF
   return counts === null ? { added: null, removed: null } : { added: lines(counts[1]!), removed: lines(counts[2]!) };
 }
 
+/** What an untracked file holds. large: a text file over 1 MB. other: not a file, but a repository inside the worktree. */
+type Untracked = { kind: "text"; bytes: Buffer } | { kind: "binary" | "large" | "other" };
+
+/** Reads an untracked file, never through a link: git keeps a link as the path it points to. Throws when it cannot be read. */
+async function readUntracked(file: string): Promise<Untracked> {
+  const stat = await lstat(file);
+  if (stat.isSymbolicLink()) return { kind: "text", bytes: await readlink(file, { encoding: "buffer" }) };
+  if (!stat.isFile()) return { kind: "other" };
+  const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const buffer = Buffer.alloc(Math.min(stat.size, COUNT_MAX_BYTES));
+    let read = 0;
+    for (let n = -1; n !== 0 && read < buffer.length; read += n) n = (await handle.read(buffer, read, buffer.length - read, read)).bytesRead;
+    const bytes = buffer.subarray(0, read);
+    if (bytes.subarray(0, BINARY_PROBE_BYTES).includes(0)) return { kind: "binary" };
+    return stat.size > COUNT_MAX_BYTES ? { kind: "large" } : { kind: "text", bytes };
+  } finally {
+    await handle.close();
+  }
+}
+
 /** An untracked file's lines, as git would count them once it is added: a last line without a newline is one too. */
 async function untrackedLines(file: string): Promise<Pick<ChangedFile, "added" | "removed">> {
   try {
-    const stat = await lstat(file);
-    // Git keeps a link as the path it points to, which is one line.
-    if (stat.isSymbolicLink()) return { added: 1, removed: 0 };
-    if (!stat.isFile()) return { added: null, removed: 0 }; // a repository inside the worktree: not counted
-    const handle = await open(file, "r");
-    try {
-      const buffer = Buffer.alloc(Math.min(stat.size, COUNT_MAX_BYTES));
-      let read = 0;
-      for (let n = -1; n !== 0 && read < buffer.length; read += n) n = (await handle.read(buffer, read, buffer.length - read, read)).bytesRead;
-      const text = buffer.subarray(0, read);
-      if (text.subarray(0, BINARY_PROBE_BYTES).includes(0)) return { added: null, removed: null };
-      if (stat.size > COUNT_MAX_BYTES) return { added: null, removed: 0 };
-      let added = read > 0 && text[read - 1] !== 0x0a ? 1 : 0;
-      for (const byte of text) if (byte === 0x0a) added++;
-      return { added, removed: 0 };
-    } finally {
-      await handle.close();
-    }
+    const held = await readUntracked(file);
+    if (held.kind === "binary") return { added: null, removed: null };
+    if (held.kind !== "text") return { added: null, removed: 0 }; // not counted
+    let added = held.bytes.length > 0 && held.bytes.at(-1) !== 0x0a ? 1 : 0;
+    for (const byte of held.bytes) if (byte === 0x0a) added++;
+    return { added, removed: 0 };
   } catch {
     return { added: null, removed: 0 }; // it went meanwhile, or may not be read: not counted
   }

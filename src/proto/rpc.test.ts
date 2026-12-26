@@ -28,6 +28,7 @@ const specMethods = [
   "board.budget",
   "board.branches",
   "board.changes",
+  "board.diff",
   "board.restore",
   "board.get",
   "board.post",
