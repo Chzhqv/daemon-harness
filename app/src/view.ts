@@ -2,7 +2,7 @@
  * Pure helpers for what the app shows: no DOM, no Tauri, so they are tested on their own.
  */
 import type { AttentionItem } from "./api.ts";
-import type { BoardInfo, BoardLedger, BranchChanges, BranchView, ChangedFile, FileDiff, JobLog, JobView, LedgerRun } from "./api.ts";
+import type { BoardInfo, BoardLedger, BranchChanges, BranchView, ChangedFile, FileDiff, JobLog, JobView, LedgerRun, MergeCheck } from "./api.ts";
 
 export type TraceLineKind = "run" | "context" | "model" | "call" | "result" | "error" | "note";
 
@@ -693,10 +693,30 @@ export interface BranchRow {
   tone: Tone;
   path: string | null;
   merge: string | null;
+  /** What that merge would do. Null: nothing to merge, or the daemon does not say. */
+  check: CheckLine | null;
+  /** The files that would conflict, as far as the daemon names them, to mark them in the open list. */
+  conflicts: readonly string[];
   /** What happens to a retired member's branch that is merged and clean. Null for any other. */
   note: string | null;
   /** It holds commits to merge or files to commit, so there are changes to list. */
   changes: boolean;
+}
+
+/** What merging a branch would do, in a few words. `hover`: the files that would conflict, or why it was not checked. */
+export interface CheckLine {
+  text: string;
+  tone: Tone;
+  hover: string | null;
+}
+
+export function checkLine(c: MergeCheck | null | undefined): CheckLine | null {
+  if (c === null || c === undefined) return null;
+  if (c.state === "clean") return { text: "merges cleanly", tone: "live", hover: null };
+  if (c.state === "unknown") return { text: "merge not checked", tone: "plain", hover: c.reason };
+  // Some conflicts between renamed folders belong to no file.
+  if (c.files.length === 0) return { text: "would conflict", tone: "warn", hover: "git names no file" };
+  return { text: `would conflict in ${some(c.files.length + c.files_more, "file")}`, tone: "warn", hover: [...c.files, ...(c.files_more > 0 ? [`and ${count(c.files_more)} more`] : [])].join("\n") };
 }
 
 /** True when a branch holds work that is nowhere else: commits to merge, or files to commit. */
@@ -717,6 +737,8 @@ function branchRow(b: BranchView): BranchRow {
     tone: holdsWork(b) ? "warn" : "plain",
     path: b.path,
     merge: b.merge,
+    check: checkLine(b.merge_check),
+    conflicts: b.merge_check?.state === "conflicts" ? b.merge_check.files : [],
     note: awaitsRemoval(b) ? "Merged and clean: the daemon removes it when its member's retire is done, or at its next start." : null,
     changes: holdsWork(b),
   };
@@ -752,6 +774,8 @@ export interface FileRow {
   /** "+3 −1", "binary", or "not counted". */
   lines: string;
   uncommitted: boolean;
+  /** The hover text of its mark when merging the branch would conflict in it. Null: no mark. */
+  conflict: string | null;
   /** The hover text: the state in words, the whole path, and where the change is. */
   hover: string;
 }
@@ -773,6 +797,16 @@ export interface ChangesView {
 
 /** The mark of a file that has changes in the worktree that are not committed. */
 export const UNCOMMITTED_MARK = "●";
+/** The mark of a file in which merging the branch would conflict. */
+export const CONFLICT_MARK = "✕";
+
+/**
+ * Whether a listed file is one of those that would conflict (`conflicts`), by the name it has or
+ * the one it had. Not in a worktree that left the member's branch: its files are not what is merged.
+ */
+export function wouldConflict(f: Pick<ChangedFile, "path" | "from">, elsewhere: string | null, conflicts: readonly string[]): boolean {
+  return elsewhere === null && (conflicts.includes(f.path) || (f.from !== undefined && conflicts.includes(f.from)));
+}
 
 const FILE_STATES = {
   added: { letter: "A", tone: "live" },
@@ -781,7 +815,7 @@ const FILE_STATES = {
   renamed: { letter: "R", tone: "plain" },
 } as const;
 
-function fileRow(f: ChangedFile): FileRow {
+function fileRow(f: ChangedFile, conflict: string | null): FileRow {
   const path = f.from !== undefined ? `${f.from} → ${f.path}` : f.path;
   const where = f.uncommitted ? (f.committed ? "committed, with more changes not committed" : "not committed") : "committed";
   return {
@@ -790,11 +824,13 @@ function fileRow(f: ChangedFile): FileRow {
     path,
     lines: f.added !== null ? `+${f.added} −${f.removed ?? 0}` : f.removed === null ? "binary" : "not counted",
     uncommitted: f.uncommitted,
+    conflict,
     hover: `${f.state}, ${where}: ${path}`,
   };
 }
 
-export function changesView(c: BranchChanges): ChangesView {
+/** `conflicts`: the files that merging the branch would conflict in, from the branch's row. */
+export function changesView(c: BranchChanges, conflicts: readonly string[] = []): ChangesView {
   const more = (n: number, what: string): string | null => (n > 0 ? `and ${count(n)} more ${what}${n === 1 ? "" : "s"}` : null);
   const loose = c.files.filter((f) => f.uncommitted).length;
   return {
@@ -804,7 +840,7 @@ export function changesView(c: BranchChanges): ChangesView {
     elsewhere: c.elsewhere === null ? null : `The worktree is on ${c.elsewhere}, not on ${c.branch}: this is what the worktree holds, and merging ${c.branch} does not bring it.`,
     commits: c.commits.map((k) => ({ sha: k.sha.slice(0, 7), subject: k.subject })),
     moreCommits: more(c.commits_more, "commit"),
-    files: c.files.map(fileRow),
+    files: c.files.map((f) => fileRow(f, wouldConflict(f, c.elsewhere, conflicts) ? `would conflict when merged into ${c.target}` : null)),
     moreFiles: more(c.files_more, "file"),
   };
 }

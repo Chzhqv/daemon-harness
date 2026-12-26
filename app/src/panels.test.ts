@@ -388,6 +388,22 @@ describe("the Branches tab's elements", () => {
     expect(done).toEqual([`copy ${merge}`]);
   });
 
+  it("says under the counts what the merge would do, in its tone, and nothing for a daemon that does not say", () => {
+    const { on } = actions();
+    const box = new FakeElement("div");
+    const check = (merge_check?: BranchView["merge_check"]): (string | undefined)[] | null => {
+      show(box, panel({ data: [branch({ ahead: 1, ...(merge_check !== undefined ? { merge_check } : {}) })] }, false, on));
+      const line = marked(box, "branch-check");
+      if (line === undefined) return null;
+      expect(box.children[1]!.children[3] === line).toBe(true); // right after the line of counts
+      return [line.className, line.textContent, line.attrs.get("title")];
+    };
+    expect(check({ state: "clean" })).toEqual(["small tone-live", "merges cleanly", undefined]);
+    expect(check({ state: "conflicts", files: ["a.ts", "b.ts"], files_more: 1 })).toEqual(["small tone-warn", "would conflict in 3 files", "a.ts\nb.ts\nand 1 more"]);
+    expect(check({ state: "unknown", reason: "no luck" })).toEqual(["small tone-plain", "merge not checked", "no luck"]);
+    expect([check(null), check()]).toEqual([null, null]);
+  });
+
   it("keeps a card that reads the same through a refresh, and Copy always copies the command that is shown now", () => {
     const { on, done } = actions();
     const box = new FakeElement("div");
@@ -455,6 +471,18 @@ describe("the Branches tab's elements", () => {
     expect(done).toEqual(["changes w1"]);
     show(box, panel(work, false, on));
     expect(marked(box, "branch-changes")).toBeUndefined();
+  });
+
+  it("marks the files of the open list that would conflict, with a hover text of the mark's own", () => {
+    const { on } = actions();
+    const box = new FakeElement("div");
+    const conflicting = { data: [branch({ ahead: 1, merge_check: { state: "conflicts", files: ["src/new.ts"], files_more: 0 } })] };
+    for (const diff of [true, false]) {
+      show(box, panel(conflicting, false, on, { handle: "w1", data: changes, error: null }, { changes: true, diff }));
+      expect(files(box).map(texts)).toEqual([["M", "src/a.ts", "+3 −1"], ["R", "src/old.ts → src/new.ts", "+3 −1", "✕", "●"]]);
+      const mark = files(box)[1]!.children[3]!;
+      expect([mark.className, mark.attrs.get("title")]).toEqual(["tone-warn", "would conflict when merged into main"]);
+    }
   });
 
   it("says why a read failed, and that nothing differs", () => {

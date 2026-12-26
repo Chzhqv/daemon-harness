@@ -66,6 +66,7 @@ Rules everything else follows:
 |             | `attention.ts`                                                   | **What waits for the human** on a board: unanswered posts that woke them, members on hold    |
 |             | `recap.ts`                                                       | **The recap**: what a board did in a window of time and its state now, read from its log and the window's trace rows |
 |             | `changes.ts` | What a member's branch and worktree changed: commits and files, read from git for `board.changes` |
+|             | `worktree.ts` | Members' git worktrees: made, tidied, and what is left of each for `board.branches`, with whether its branch would merge (`mergeCheck`) |
 |             | `changes.ts` | What a member's branch and worktree changed: commits and files, read from git for `board.changes`, and one file's diff for `board.diff` |
 | | `sql.ts` | **board_sql**: read-only SQL over one board, in a worker thread with a time limit |
 | | `search.ts` | **Search**: a searched text as the pattern SQLite is given, and the one-line snippet of a post around the match |
@@ -93,7 +94,7 @@ methods as the CLI, over the network door.
 | `app/src/panels.ts` | The right column's tab bar and its Cost, Jobs and Branches tabs, built from what `board.cost`, `job.list`, `job.read`, `board.branches`, `board.changes` and `board.diff` returned; `put` brings the column up to date in place, changing only what differs (unit-tested against a stand-in for the DOM) |
 | `app/src/folders.ts` | The folder picker: walk folders, filter, choose |
 | `app/src/dom.ts` | The tiny `h()` element helper the screens share |
-| `app/src/view.ts` | Pure helpers: trace events as plain lines, cost, model labels, default wake, breadcrumbs, list multi-select; for what waits for the human: an item's line, "ago", the count per board, the `through` per board of "Seen all", who an answer to a waiting post wakes, the window title; a board's ledger and jobs as the Cost and Jobs tabs word them: durations, shares, the order, the cut at 50, a job's state, a log's end; a member's branch, what it changed and one file's diff, as the Branches tab words them, and the question about a file that goes into the composer; the search's marks in a snippet and its arrow keys (unit-tested) |
+| `app/src/view.ts` | Pure helpers: trace events as plain lines, cost, model labels, default wake, breadcrumbs, list multi-select; for what waits for the human: an item's line, "ago", the count per board, the `through` per board of "Seen all", who an answer to a waiting post wakes, the window title; a board's ledger and jobs as the Cost and Jobs tabs word them: durations, shares, the order, the cut at 50, a job's state, a log's end; a member's branch, whether it would merge, what it changed and one file's diff, as the Branches tab words them, and the question about a file that goes into the composer; the search's marks in a snippet and its arrow keys (unit-tested) |
 | `app/src/pins.ts` | Pure helpers for a post's marks and the dossier: what a `posted` or `pin_changed` event changes in the loaded posts (the fold's rules; its test holds them to `BoardFold` over one history), which posts are the dossier, where a thread's feed starts, where a post can be shown (unit-tested) |
 | `app/src/later.ts` | Pure helpers for later posts: durations and local times by the CLI's rules, the check of the dialog's fields, the strip's label and rows (unit-tested) |
 | `app/scripts/start.sh` | `npm start`: starts the daemon if needed, then the window |
@@ -1440,8 +1441,25 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   before its member was added is removed by the next spawn of that handle when it is clean and merged.
 - **Branches.** `board.branches` reads git and `du` for each member with a recorded worktree and changes
   nothing. `ahead` counts the commits the main worktree's branch does not have; `uncommitted` counts
-  files, each file of a new folder (`--untracked-files=all`), as `board.changes` lists them. The CLI
+  files, each file of a new folder (`--untracked-files=all`), as `board.changes` lists them; that
+  `git status` runs with `--no-optional-locks`, so it neither takes the index's lock, on which a
+  member's own `git commit` at that moment would fail, nor writes the index. The CLI
   prints it (`daemon board branches`) and the app's Branches tab shows it.
+- **Would it merge?** `merge_check` in each of those branches says what its merge command would do:
+  `clean`, `conflicts` with the paths (in path order, at most 20, and `files_more`), or `unknown` with a
+  `reason`; null when `ahead` is 0. `git merge-tree --write-tree` (git 2.38 or later) merges the branch
+  into the main checkout's HEAD in memory. Only commits are looked at. Uncommitted changes in the main
+  checkout are not, though git refuses a merge that would overwrite them, so "clean" is no promise
+  that the command runs. Git stores the merged tree and files as objects: `GIT_OBJECT_DIRECTORY` sends
+  them to a new folder `merge-…` beside the members' temp folders, removed afterwards, and the
+  repository's own objects are only read (`GIT_ALTERNATE_OBJECT_DIRECTORIES`). A daemon killed during
+  a check leaves that folder to the system's temp cleaning. The paths are git's: where a file and a
+  folder want one path, the file is named as the merge would rename it (`cart~HEAD`). `files` is empty
+  when git finds a conflict that belongs to no file. The merge is `unknown` when the two have no common
+  commit, when git fails or passes the time limit (60 s), when the branch went between the count and
+  the check (git then ends as for a conflict but prints nothing), and when git does not know the option; that
+  last answer is kept until the daemon stops, and git is not asked again. The branches are checked at
+  the same time, and an `unknown` one does not fail the call. The answer comes with the slowest check.
 - **Changes** (`changes.ts`). `board.changes {board, handle}` says what one member's branch and worktree
   hold, the member retired or not: the commits the main checkout's HEAD does not have (newest first, at
   most 50) and every file that differs between the merge base with that HEAD and what the worktree
@@ -2676,3 +2694,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-25 | A retire tries again to remove the worktree of every retired member of the board, not only of the members it retired: one that was merged since an earlier retire goes at the next retire, as the `[worktree]` post says. Before, only a daemon start tried again |
 | 2026-12-25 | `daemon board changes <board> <handle>` (RPC `board.changes`) lists what a member's branch and worktree changed: the commits not in the main checkout's branch and each file with its state, its lines added and removed and whether it is uncommitted. It reads git and writes nothing. In the desktop app's Branches tab, a card with work has a **Changes** button that opens the same list in the card. The parsing is in the new `src/board/changes.ts` |
 | 2026-12-25 | `daemon board diff <board> <handle> <path>` (RPC `board.diff`) shows the diff of one file that `daemon board changes` lists, from the merge base to what the worktree holds, at most 2000 lines and 256 KiB. The path must be a file that differs, so nothing outside the worktree is read. It writes nothing. In the desktop app's **Changes** list a click on a file opens its diff under the row, and **Ask @member** there starts a question about it in the composer |
+| 2026-12-25 | `daemon board branches` and the app's Branches tab say whether each branch with commits would merge into the main checkout's HEAD: cleanly, with conflicts in the files named, or not checked and why (`merge_check` in `board.branches`). `git merge-tree --write-tree` does the merge in memory; what it stores goes into a temporary folder, so nothing is written into the repository. In the app's **Changes** list the files that would conflict have a mark |

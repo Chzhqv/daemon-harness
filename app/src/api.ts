@@ -214,7 +214,12 @@ export interface BranchView {
   bytes: number | null;
   /** The shell command that merges the branch; null when there is nothing to merge. */
   merge: string | null;
+  /** What that merge would do; null when there is nothing to merge. A daemon older than the field does not give it. */
+  merge_check?: MergeCheck | null;
 }
+
+/** `files` are the paths that would conflict, at most 20; `files_more` counts the rest. */
+export type MergeCheck = { state: "clean" } | { state: "conflicts"; files: string[]; files_more: number } | { state: "unknown"; reason: string };
 
 /** `board.changes`: what one member's branch and worktree hold that `target` does not. */
 export interface BranchChanges {

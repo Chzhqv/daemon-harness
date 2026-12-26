@@ -7,7 +7,7 @@
  */
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, rmdir } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, rmdir } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 /** What `member_added.options.worktree` records. */
@@ -25,11 +25,15 @@ export class WorktreeError extends Error {}
 
 const GIT_TIMEOUT_MS = 60_000;
 
-/** Runs git in `cwd`. `out` is trimmed at both ends, so output whose first field may start with a blank does not go through it. */
-export function git(cwd: string, args: string[]): Promise<{ ok: boolean; out: string; err: string }> {
+/**
+ * Runs git in `cwd`. `out` is trimmed at both ends, so output whose first field may start with a blank does not go through it.
+ * `code` is null when git did not exit by itself. `late`: it was stopped at the time limit.
+ */
+export function git(cwd: string, args: string[], o: { env?: Record<string, string>; timeoutMs?: number } = {}): Promise<{ ok: boolean; out: string; err: string; code: number | null; late: boolean }> {
   return new Promise((done) => {
-    execFile("git", ["-C", cwd, ...args], { timeout: GIT_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) => {
-      done({ ok: error === null, out: String(stdout).trim(), err: String(stderr).trim() || (error?.message ?? "") });
+    execFile("git", ["-C", cwd, ...args], { timeout: o.timeoutMs ?? GIT_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024, env: { ...process.env, ...o.env } }, (error, stdout, stderr) => {
+      const code = error === null ? 0 : typeof error.code === "number" ? error.code : null;
+      done({ ok: error === null, out: String(stdout).trim(), err: String(stderr).trim() || (error?.message ?? ""), code, late: error?.killed === true });
     });
   });
 }
@@ -133,6 +137,76 @@ export async function cleanupWorktree(w: WorktreeInfo): Promise<CleanupResult> {
   return { removed: true };
 }
 
+/** At most this many files that would conflict are named; the rest is counted. */
+export const MOST_CONFLICTS = 20;
+/** A longer reason why a merge was not checked is cut to this many characters, the last one an ellipsis. */
+const REASON_CHARS = 200;
+
+/** What merging a branch into the main checkout's HEAD would do. */
+export type MergeCheck =
+  | { state: "clean" }
+  /** `files` in path order. It is empty when git names none: some conflicts between renamed folders belong to no file. */
+  | { state: "conflicts"; files: string[]; files_more: number }
+  | { state: "unknown"; reason: string };
+
+/** The paths that `git merge-tree --write-tree -z --name-only --no-messages` names after the tree: each once, in path order. */
+export function parseConflicts(out: string): string[] {
+  const names = out.split("\0").slice(1).filter((name) => name !== "");
+  return [...new Set(names)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+/** One entry of GIT_ALTERNATE_OBJECT_DIRECTORIES, a list with `:` between its entries: quoted when it would not be read as one. */
+export const alternateEntry = (dir: string): string => (/^"|:/.test(dir) ? `"${dir.replace(/["\\]/g, "\\$&")}"` : dir);
+
+/** Git's own answer that it cannot do such a merge. It holds until the daemon starts again. */
+let gitTooOld = false;
+
+/**
+ * Merges `branch` into the HEAD of `repo` in memory, as `git merge` there would, and says how that
+ * went. Uncommitted files on either side are not looked at. Never throws.
+ *
+ * `merge-tree --write-tree` stores the merged tree and files as objects. They go into a folder of
+ * their own under `scratch`, removed afterwards, and the repository's objects are only read.
+ *
+ * The exit codes (0 clean, 1 conflicts, or with no output a commit it could not read, 128 a failure, 129 an option it does not know) and the
+ * output (the tree, then the paths, each ended by a NUL) are those of git 2.47.3.
+ */
+export async function mergeCheck(repo: string, branch: string, scratch: string, timeoutMs = GIT_TIMEOUT_MS): Promise<MergeCheck> {
+  const unknown = (reason: string): MergeCheck => ({ state: "unknown", reason: reason.length > REASON_CHARS ? `${reason.slice(0, REASON_CHARS - 1)}…` : reason });
+  const failed = (r: { err: string; late: boolean }): MergeCheck => unknown(r.late ? `git gave no answer within ${timeoutMs / 1000} s` : `git failed: ${r.err.split("\n")[0]}`);
+  const tooOld = "this git cannot try a merge; git 2.38 or later can";
+  if (gitTooOld) return unknown(tooOld);
+  const objects = await git(repo, ["rev-parse", "--git-path", "objects"], { timeoutMs });
+  if (!objects.ok) return failed(objects);
+  let dir: string | null = null;
+  try {
+    await mkdir(scratch, { recursive: true, mode: 0o700 });
+    dir = await mkdtemp(join(scratch, "merge-"));
+    const env = { GIT_OBJECT_DIRECTORY: dir, GIT_ALTERNATE_OBJECT_DIRECTORIES: alternateEntry(resolve(repo, objects.out)) };
+    // By its short name, as the merge command has it: where a file and a folder want one path, git
+    // puts that name into the path it gives the file (`cart~daemon_b1_w1`).
+    const merge = await git(repo, ["merge-tree", "--write-tree", "-z", "--name-only", "--no-messages", "HEAD", branch], { env, timeoutMs });
+    if (merge.code === 0) return { state: "clean" };
+    // A merge that conflicts prints the tree first. With 1 and nothing printed, git could not read
+    // one of the two commits (the branch went meanwhile): a failure, not a conflict.
+    if (merge.code === 1 && merge.out !== "") {
+      const files = parseConflicts(merge.out);
+      return { state: "conflicts", files: files.slice(0, MOST_CONFLICTS), files_more: Math.max(0, files.length - MOST_CONFLICTS) };
+    }
+    if (merge.code === 129) {
+      gitTooOld = true;
+      return unknown(tooOld);
+    }
+    // Asked for by its exit code: git's message for it comes in the user's language.
+    const base = merge.late ? null : await git(repo, ["merge-base", "HEAD", branch], { timeoutMs });
+    return base?.code === 1 ? unknown("the two have no common commit") : failed(merge);
+  } catch (err) {
+    return unknown(`no temporary folder: ${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    if (dir !== null) await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 /** One member's worktree or branch that is still there, as `daemon board branches` lists it. */
 export interface BranchState {
   repo: string;
@@ -149,23 +223,31 @@ export interface BranchState {
   bytes: number | null;
   /** Merges the branch, as a shell command; null when there is nothing to merge. */
   merge: string | null;
+  /** What that merge would do; null when there is nothing to merge. */
+  merge_check: MergeCheck | null;
 }
 
 const shellWord = (s: string): string => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replaceAll("'", "'\\''")}'`);
 
-/** What is left of `w`; null when both its folder and its branch are gone. Changes nothing. */
-export async function branchState(w: WorktreeInfo): Promise<BranchState | null> {
+/**
+ * What is left of `w`; null when both its folder and its branch are gone. Changes nothing.
+ * `scratch`: where the check of the merge makes its temporary folder.
+ */
+export async function branchState(w: WorktreeInfo, scratch: string): Promise<BranchState | null> {
   const path = existsSync(w.path) ? w.path : null;
-  const [exists, main, count, status, bytes] = await Promise.all([
+  const counted = git(w.repo, ["rev-list", "--count", `HEAD..refs/heads/${w.branch}`]).then((r) => (r.ok ? Number(r.out) : 0));
+  const [exists, main, ahead, check, status, bytes] = await Promise.all([
     git(w.repo, ["rev-parse", "--verify", "--quiet", `refs/heads/${w.branch}`]),
     git(w.repo, ["rev-parse", "--abbrev-ref", "HEAD"]),
-    git(w.repo, ["rev-list", "--count", `HEAD..refs/heads/${w.branch}`]),
+    counted,
+    counted.then((n) => (n > 0 ? mergeCheck(w.repo, w.branch, scratch) : null)),
     // Every untracked file, not a new folder as one line: the count is of files, as `board.changes` lists them.
-    path === null ? null : git(path, ["status", "--porcelain", "--untracked-files=all"]),
+    // Without optional locks: a plain `status` takes the index's lock and may write the index, and
+    // the member's own `git add` or `git commit` at that moment would fail on the lock.
+    path === null ? null : git(path, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=all"]),
     path === null ? null : diskBytes(path),
   ]);
   if (path === null && !exists.ok) return null;
-  const ahead = count.ok ? Number(count.out) : 0;
   return {
     repo: w.repo,
     branch: w.branch,
@@ -175,6 +257,7 @@ export async function branchState(w: WorktreeInfo): Promise<BranchState | null> 
     uncommitted: status === null || status.out === "" ? 0 : status.out.split("\n").length,
     bytes,
     merge: ahead > 0 ? `git -C ${shellWord(w.repo)} merge ${shellWord(w.branch)}` : null,
+    merge_check: check,
   };
 }
 

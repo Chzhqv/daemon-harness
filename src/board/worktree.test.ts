@@ -221,6 +221,7 @@ describe("what is left of a board's worktrees", () => {
     expect(before[0]).toMatchObject({ retired: false, branch: "daemon/b1/w1", target: "main", path: w1.cwd, ahead: 1, uncommitted: 1, merge: `git -C ${repo} merge daemon/b1/w1` });
     expect(before[0]!.bytes).toBeGreaterThan(0);
     expect(before[1]).toMatchObject({ ahead: 0, uncommitted: 0, path: w2.cwd, merge: null });
+    expect(before.map((s) => s.merge_check)).toEqual([{ state: "clean" }, null]);
 
     execFileSync("sh", ["-c", before[0]!.merge!], { stdio: "pipe" });
     expect(await readFile(join(repo, "a.txt"), "utf8")).toBe("two\n");

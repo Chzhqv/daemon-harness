@@ -319,7 +319,7 @@ describe("a member's branch in a real repository", () => {
   it("counts the files not committed as the branch's card does: each file of a new folder", async () => {
     await mkdir(inTree("cart"));
     for (const name of ["a", "b", "c"]) await writeFile(inTree(`cart/${name}`), "x\n");
-    expect((await branchState(w))?.uncommitted).toBe(3);
+    expect((await branchState(w, join(root, "tmp")))?.uncommitted).toBe(3);
     expect((await branchChanges(w)).files.filter((f) => f.uncommitted)).toHaveLength(3);
   });
 

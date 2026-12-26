@@ -290,6 +290,15 @@ function boardMethods() {
             uncommitted: CountSchema,
             bytes: CountSchema.nullable(),
             merge: z.string().nullable(),
+            /** What that merge would do; null with nothing to merge. Absent from a daemon older than the field, which the CLI may still talk to. */
+            merge_check: z
+              .discriminatedUnion("state", [
+                z.looseObject({ state: z.literal("clean") }),
+                z.looseObject({ state: z.literal("conflicts"), files: z.array(z.string()), files_more: CountSchema }),
+                z.looseObject({ state: z.literal("unknown"), reason: z.string() }),
+              ])
+              .nullable()
+              .optional(),
           }),
         ),
       }),
