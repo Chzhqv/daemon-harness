@@ -78,6 +78,9 @@ export async function runSelfTest(ctx: Ctx): Promise<void> {
     } catch (err) {
       ok = false;
       lines.push(`  ✗ ${name}: ${err instanceof Error ? err.message : String(err)}`);
+      // A step that failed half way may have left its dialog open, and an open dialog stops what
+      // the steps after it do (Escape, clicks behind it): they would fail for this step's reason.
+      for (const d of document.querySelectorAll<HTMLDialogElement>("dialog[open]")) d.close();
       return false;
     }
   };

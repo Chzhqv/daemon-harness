@@ -25,6 +25,22 @@ git -C "$WORK/repo" -c user.name=e2e -c user.email=e2e@e2e commit -q --allow-emp
 GDK_BACKEND=x11 DAEMON_APP_E2E=1 DAEMON_APP_E2E_CWD="$WORK/proj" "$APP" > "$OUT" 2> "$WORK/app.err" &
 PID=$!
 
+# DAEMON_APP_E2E_AT="x,y" puts the window there once it is up, on another screen say, so that the
+# test does not cover what you are working in. It needs xdotool; without it the window stays.
+if [ -n "${DAEMON_APP_E2E_AT:-}" ] && command -v xdotool >/dev/null 2>&1; then
+  (
+    for _ in $(seq 1 40); do
+      for w in $(xdotool search --pid "$PID" 2>/dev/null || true); do
+        # The app's own window, not the 10x10 helper windows the toolkit makes.
+        if xdotool getwindowgeometry "$w" 2>/dev/null | grep -Eq 'Geometry: [0-9]{3,}x[0-9]{3,}'; then
+          xdotool windowmove "$w" "${DAEMON_APP_E2E_AT%,*}" "${DAEMON_APP_E2E_AT#*,}" && exit 0
+        fi
+      done
+      sleep 0.25
+    done
+  ) &
+fi
+
 BOARD=""
 for _ in $(seq 1 120); do
   BOARD=$($CLI board list --json | node -e '
