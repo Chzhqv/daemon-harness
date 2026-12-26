@@ -1551,6 +1551,8 @@ and a board has none unless the human sets it (`daemon board new --recipe candid
   the board's job book with a time limit (10 minutes unless given, 60 at most). A branch **passed**
   when the command ran to its end and exited 0. A worker cannot start one, and one runs at a time
   (`EBUSY`). The human may start one on any board, with or without the recipe.
+- While a check runs the board is not done, though no member may be in a run: it counts as one in
+  `due` (`board.get`), so `daemon board wait` goes on waiting and the done notice is not sent.
 - It answers at once with the members it covers: a Claude Code member's tool call is answered
   within 35 s or not at all, and a test run takes longer. `branches_check_started` is written at
   the start. At the end `branches_checked` is written with, for each branch, its head commit, how

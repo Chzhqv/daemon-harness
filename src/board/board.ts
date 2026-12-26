@@ -803,12 +803,16 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
   /**
    * How many members are in no run but have not stopped, as a wait counts it (`#stopped`): something
    * for them is after their cursor. That is a wake that the delay for agent posts still holds back,
-   * or posts their own wait holds until the members it waits for have stopped. An archived board
-   * runs nothing, nor does one that has spent its budget.
+   * or posts their own wait holds until the members it waits for have stopped. A check of the
+   * branches that runs counts as one more. An archived board runs nothing, nor does one that has
+   * spent its budget.
    */
   #due(): number {
     if (this.fold.archived || this.#budget()?.held === true) return 0;
-    return this.fold.activeMembers().filter((m) => !this.#working.has(m.handle) && !this.#stopped(m.handle)).length;
+    // A check of the branches that runs ends with a post that wakes whoever asked: the board is
+    // not done while it runs, though no member is in a run (`daemon board wait`, the done notice).
+    const check = this.fold.openCheck !== null ? 1 : 0;
+    return check + this.fold.activeMembers().filter((m) => !this.#working.has(m.handle) && !this.#stopped(m.handle)).length;
   }
 
   memberStatus(m: FoldMember): MemberState {

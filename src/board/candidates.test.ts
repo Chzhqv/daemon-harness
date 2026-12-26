@@ -268,7 +268,10 @@ describe("a check of the branches", () => {
 
     const first = b.startBranchCheck("human", "sleep 0.3");
     expect(await refused(() => b.startBranchCheck("human", "true"))).toBe("EBUSY");
+    // No member is in a run, yet the board is not done: `daemon board wait` goes on waiting.
+    expect([b.info().working, b.info().due]).toEqual([0, 1]);
     await first.done;
+    expect(b.info().due).toBe(0);
     // The human asked: the post is for the human.
     expect(b.posts().at(-1)!.wake).toEqual(["human"]);
     await b.startBranchCheck("human", "true").done; // and the next one runs
