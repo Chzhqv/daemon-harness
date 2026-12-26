@@ -1277,9 +1277,11 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   and shown as all added. At most 2000 lines (hunk headers among them) and 256 KiB come back, and
   `cut` says that there is more; a line over 2000 characters ends in an ellipsis. A binary file has
   `binary` and no hunks; an untracked text file over 1 MB has no hunks and `cut`. An empty file, a new
-  name or mode alone and a repository inside the worktree have no hunks and neither mark. It writes
-  nothing, no index either. The CLI prints it as a unified diff (`daemon board diff`), and the app
-  opens it under the file's row.
+  name or mode alone and a repository inside the worktree have no hunks and neither mark. A file
+  whose name is not UTF-8 is listed with U+FFFD in its name and its diff is refused (`EINVALID`):
+  git could not be asked for it by that name. It writes nothing, no index either. The CLI prints it
+  as a unified diff (`daemon board diff`), with the file's line counts in its first line unless the
+  diff was cut ("not counted"), and the app opens it under the file's row.
 
 ### Budget and run cap (`board.ts`, `slots.ts`)
 

@@ -426,6 +426,14 @@ describe("a member's branch in a real repository", () => {
     for (const pattern of ["a?", "*b", ":(glob)*", "."]) await expect(branchDiff(w, pattern)).rejects.toThrow(`${JSON.stringify(pattern)} does not differ on daemon/b1/w1`);
   });
 
+  it("refuses the diff of a file whose name is not UTF-8, which it could only ask git for by another name", async () => {
+    // The name as bytes: Latin-1 "café.txt". Read as UTF-8 it has U+FFFD where the é was.
+    execFileSync("sh", ["-c", `printf 'x\\n' > "$(printf 'caf\\351.txt')"`], { cwd: w.path });
+    const listed = (await branchChanges(w)).files.map((f) => f.path);
+    expect(listed).toEqual(["caf\uFFFD.txt"]);
+    await expect(branchDiff(w, listed[0]!)).rejects.toThrow(/is not UTF-8/);
+  });
+
   it("keeps a file apart from the files of a folder that took its place, or whose place it took", async () => {
     await mkdir(join(repo, "dir"));
     await writeFile(join(repo, "dir/x"), "dir x\n");

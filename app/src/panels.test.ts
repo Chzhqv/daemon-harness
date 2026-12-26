@@ -29,6 +29,7 @@ class FakeElement {
   readonly dataset: Record<string, string | undefined>;
   readonly style: Record<string, string>;
   scrollTop = 0;
+  scrollLeft = 0;
 
   constructor(tag: string) {
     this.tagName = tag.toUpperCase();
@@ -565,12 +566,13 @@ describe("the Branches tab's elements", () => {
     const block = marked(box, "change-diff");
     const text = one(block, "data-keep");
     text.scrollTop = 120;
+    text.scrollLeft = 40;
     show(box, panel(work, true, on, list(opened)));
     show(box, panel({ data: [...work.data] }, false, on, list(structuredClone(opened), structuredClone(changes))));
     expect([marked(box, "change-diff") === block, one(block, "data-keep") === text, text.scrollTop]).toEqual([true, true, 120]);
     // One more commit moves every file down, so the block is built again, scrolled to where it was.
     show(box, panel(work, false, on, list(opened, { ...changes, commits: [{ sha: "f".repeat(40), subject: "More", at_ms: 1 }, ...changes.commits] })));
     const moved = one(marked(box, "change-diff"), "data-keep");
-    expect([moved === text, moved.scrollTop]).toEqual([false, 120]);
+    expect([moved === text, moved.scrollTop, moved.scrollLeft]).toEqual([false, 120, 40]);
   });
 });

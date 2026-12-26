@@ -319,12 +319,15 @@ function diffBlock(open: OpenDiff, ask: string | null, on: BranchActions): HTMLE
  * moved, is put back where it was scrolled to.
  */
 export function put(box: HTMLElement, next: readonly HTMLElement[]): void {
-  const kept = new Map<string, number>();
-  for (const el of box.querySelectorAll<HTMLElement>("[data-keep]")) kept.set(el.dataset["keep"] ?? "", el.scrollTop);
+  // Down and sideways: a diff scrolls both ways.
+  const kept = new Map<string, { top: number; left: number }>();
+  for (const el of box.querySelectorAll<HTMLElement>("[data-keep]")) kept.set(el.dataset["keep"] ?? "", { top: el.scrollTop, left: el.scrollLeft });
   morph(box, next);
   for (const el of box.querySelectorAll<HTMLElement>("[data-keep]")) {
-    const top = kept.get(el.dataset["keep"] ?? "");
-    if (top !== undefined && el.scrollTop !== top) el.scrollTop = top;
+    const was = kept.get(el.dataset["keep"] ?? "");
+    if (was === undefined) continue;
+    if (el.scrollTop !== was.top) el.scrollTop = was.top;
+    if (el.scrollLeft !== was.left) el.scrollLeft = was.left;
   }
 }
 

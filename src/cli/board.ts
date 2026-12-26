@@ -371,8 +371,9 @@ const DIFF_SIGNS = { context: " ", added: "+", removed: "-", note: "\\ " } as co
 /** `daemon board diff`, as lines: the file, then its hunks as a unified diff. */
 export function renderDiff(d: Result<"board.diff">): string[] {
   const count = (kind: "added" | "removed"): number => d.hunks.reduce((n, k) => n + k.lines.filter((l) => l.kind === kind).length, 0);
-  // Cut with nothing shown: a file too large to read, so its lines are not known.
-  const counts = d.binary ? { added: null, removed: null } : d.cut && d.hunks.length === 0 ? { added: null, removed: 0 } : { added: count("added"), removed: count("removed") };
+  // Of a diff that was cut the lines shown are not all the file's, so they are not counted: the
+  // sum would read as the file's, beside the one `daemon board changes` prints.
+  const counts = d.binary ? { added: null, removed: null } : d.cut ? { added: null, removed: 0 } : { added: count("added"), removed: count("removed") };
   return [
     changedFile({ path: d.path, from: d.from, state: d.state, ...counts }),
     ...elsewhereLines(d),

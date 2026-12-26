@@ -329,6 +329,9 @@ export async function branchDiff(w: WorktreeInfo, name: string): Promise<FileDif
   const { entries, same, work } = await differences(w.repo, at);
   const file = changedFiles(entries, same, new Set(), work).find((f) => f.path === name);
   if (file === undefined) throw new WorktreeError(`${JSON.stringify(name)} does not differ on ${at.on}`);
+  // Git's output is read as UTF-8, so a name in another encoding has come here with U+FFFD in
+  // place of its bytes: given back to git it names no file, and the answer would be an empty diff.
+  if ([file.path, file.from ?? ""].some((p) => p.includes("\uFFFD"))) throw new WorktreeError(`the name of ${JSON.stringify(name)} is not UTF-8: its diff cannot be asked for by name`);
   const loose = at.path !== null && work.untracked.includes(name) ? at.path : null;
   const diff =
     loose === null

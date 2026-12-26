@@ -187,7 +187,7 @@ it("says that a diff was cut, that a file was too large to show, and where a wor
   expect(renderDiff(d)).toEqual(["A  +0 -0  f"]);
   expect(renderDiff({ ...d, cut: true })).toEqual(["A  not counted  f", "(cut: the diff is longer)"]);
   expect(renderDiff({ ...d, elsewhere: "feature", hunks: [{ header: "@@ -0,0 +1,9 @@", lines: [{ kind: "added", text: "a" }] }], cut: true })).toEqual([
-    "A  +1 -0  f",
+    "A  not counted  f",
     "the worktree is on feature, not on x: this is what the worktree holds, and merging x does not bring it",
     "@@ -0,0 +1,9 @@",
     "+a",
