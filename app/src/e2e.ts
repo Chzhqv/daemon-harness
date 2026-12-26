@@ -157,8 +157,8 @@ export async function runSelfTest(ctx: Ctx): Promise<void> {
   await step("the members panel adds a worker", async () => {
     el<HTMLDetailsElement>("[data-e2e=add-fold]")!.open = true;
     fill("[data-e2e=add-member] [name=handle]", "w1");
-    // Pinned to the daemon driver: one small OpenRouter call, whatever the default driver is.
-    fill("[data-e2e=add-member] [name=driver]", "daemon");
+    // The daemon's default driver ("Default driver" in the form), so the test needs no provider
+    // of its own: with `default_driver = "claude"` the run below is one small Claude Code run.
     click("[data-e2e=add-member] [type=submit]");
     await waitFor("@w1 in the members panel", () => el('[data-member="w1"]'));
   });
@@ -182,8 +182,8 @@ export async function runSelfTest(ctx: Ctx): Promise<void> {
 
   await step("a post that wakes you is listed under Waiting for you, with a count on the board, and Seen takes it out", async () => {
     const mine = (): HTMLElement | null => el(`[data-e2e=attention-item][data-attention^="b${String(ctx.state().boardId)}:#"]`);
-    // Only an orchestrator may wake the human. On the daemon driver, like @w1: one more small call.
-    await ctx.daemon.call("member.add", { board: ctx.state().boardId, handle: "asker", permission: "orchestrator", driver: "daemon" });
+    // Only an orchestrator may wake the human. On the default driver, like @w1: one more small run.
+    await ctx.daemon.call("member.add", { board: ctx.state().boardId, handle: "asker", permission: "orchestrator" });
     await waitFor("@asker's wake chip", () => el('[data-wake="asker"]'), 10_000);
     fill("#compose-text", "@asker Post the single word ready in #general with board_post, waking human. Nothing else.");
     if (el('[data-wake="asker"].on') === null) click('[data-wake="asker"]');
@@ -245,7 +245,7 @@ export async function runSelfTest(ctx: Ctx): Promise<void> {
 
   await step("the members list scrolls on its own and keeps its place (and what you typed) through refreshes", async () => {
     const board = ctx.state().boardId;
-    for (let i = 1; i <= 10; i++) await ctx.daemon.call("member.add", { board, handle: `idle-${i}`, driver: "daemon" });
+    for (let i = 1; i <= 10; i++) await ctx.daemon.call("member.add", { board, handle: `idle-${i}` });
     const list = () => el("[data-e2e=members]")!;
     await waitFor("ten more cards", () => el('[data-member="idle-10"]'), 10_000);
     await waitFor("the members list to overflow", () => list().scrollHeight > list().clientHeight + 50, 5_000);
