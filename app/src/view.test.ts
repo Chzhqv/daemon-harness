@@ -285,6 +285,9 @@ describe("cost tab", () => {
     expect(costTotal(ledger({ total: sum({ runs: 1, calls: 1, cost_usd_micros: 5200, duration_ms: 4200 }) }))).toEqual({ cost: "$0.0052", line: "1 run · 1 model call · 4.2s in runs", odd: null });
     expect(costTotal(ledger({ total: sum({ runs: 5, errors: 2, interrupted: 1, held: 1 }) }))).toEqual({ cost: "$0", line: "5 runs · 0 model calls · 0.0s in runs", odd: "2 failed · 1 interrupted · 1 held" });
     expect(costTotal(ledger({ total: sum({ runs: 3, interrupted: 3 }) })).odd).toBe("3 interrupted");
+    // Runs whose cost Claude Code never said: named, since the total leaves them out.
+    expect(costTotal(ledger({ total: { ...sum({ runs: 3, interrupted: 2 }), cost_unreported: 2 } })).odd).toBe("2 interrupted · 2 with cost not reported");
+    expect(costTotal(ledger({ total: { ...sum({ runs: 3 }), cost_unreported: 0 } })).odd).toBeNull();
   });
 
   it("words a budget: its share for the bar, what is spent, and that no new run starts when it is spent", () => {

@@ -1231,6 +1231,13 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     tokens, cost, duration, and how it ended (`done`, `error`, `interrupted`, `held` at a usage
     limit, `running`), plus whether it redid an interrupted run (`resumed`), switched to its
     fallback model, or compacted. Then each member's sum and the board's.
+  - A Claude Code run that was stopped before Claude Code's result (interrupted, timed out, the
+    daemon killed) has its tokens, read from the stream, and a cost of 0, because the result is
+    the only place Claude Code says what a turn cost. Such a run has `cost_unreported: true` and
+    `cost not reported` on its line, and the board's total counts them (`total.cost_unreported`,
+    `N with cost not reported`): the total's cost leaves theirs out. The daemon does not estimate
+    it. If the member runs again in the same session, that run's cost is Claude Code's new total
+    less the last total it reported, so what the cut run cost may be counted there.
   - How full a member's context was: `prompt_last` and `prompt_max` of a run are what its last
     call, and its largest, gave the model to read (that one call's input, cache-read and
     cache-write tokens together). A member's `prompt_last` is that of its last run that says one,
@@ -2749,3 +2756,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-26 | A board can have a recipe, `candidates` (`daemon board new --recipe candidates`, `daemon board recipe`, the app's New board form): its steps are pinned into the dossier and its lead is offered `branches_check`, which runs one command in every member's worktree, two at a time, and posts in #main which branches passed (exit 0). The human starts the same check with `daemon board check` or **Check** on the app's Branches tab, on any board. The start and the end are in the log (`recipe_set`, `branches_check_started`, `branches_checked`); a check the daemon's end cut is written as interrupted at the next start and whoever asked is told. A board without the recipe offers nobody a tool more. Off by default: several candidates cost about as many times more, and no measurement here has shown what they gain |
 | 2026-12-25 | The app's self-test (`app/src/e2e.ts`) has six more steps, for what waits for the human, the dossier, the search, later posts, the Cost, Jobs and Branches tabs and the Usage dialog; it adds an orchestrator on the daemon driver for the first, so it makes two small model calls |
 | 2026-12-26 | `[drivers.claude] cache_ttl` (`"5m"` or `"1h"`) sets the prompt cache lifetime Claude Code asks for on a member's conversation: the driver adds `CLAUDE_CODE_PROMPT_CACHE_TTL` to the `--settings` env block that carries Code Mode (one block for both; none when neither is set). Unset, nothing is passed. On a subscription Claude Code asks for an hour, whose cache writes cost more than five minutes'; the option lets short runs take the cheaper rate. It is per role (`cache_ttl = "5m"` for both, or `[drivers.claude.cache_ttl]` with `lead` and `worker`), so a worker can take five minutes while a lead that waits for workers keeps the hour. The usage report's table of calls by the time since the member's call before has a `written` column (`idle.*.cache_write`), in the CLI and the app: a large one after a pause is a conversation written to the cache again |
+| 2026-12-26 | The ledger says when a run's cost was never reported: a Claude Code run stopped before its result has tokens and a cost of 0, and now `cost_unreported: true`, `cost not reported` on its line of `daemon board cost`, and a count in the board's total. Read from the trace as before; nothing is estimated |

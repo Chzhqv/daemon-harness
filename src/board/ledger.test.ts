@@ -184,6 +184,44 @@ describe("the board ledger", () => {
     expect(l.total).toMatchObject({ runs: 3, interrupted: 1, held: 1, running: 1, resumed: 1, duration_ms: 200 + 200 + 1000 });
   });
 
+  it("says that a Claude Code run stopped before its result has no reported cost, and nothing of the kind for any other run", () => {
+    // Claude Code says what a turn cost only in its result: a run cut before one has tokens and cost 0.
+    const cut = [
+      [1000, started(1)],
+      [1100, said(1, usage(2, 100, 1000, 5))],
+      [1200, { type: "run_settled", run: 1, reason: "interrupted" }],
+      [2000, started(2)],
+      [2100, said(2, usage(2, 10, 1100, 7, 400))],
+      [2200, { type: "run_settled", run: 2, reason: "done", cursor: 1 }],
+      [3000, started(3)],
+      [3100, { type: "run_settled", run: 3, reason: "interrupted" }], // cut before any reply: nothing was spent that the trace knows of
+      [4000, started(4)],
+      [4100, said(4, usage(3, 0, 1200, 1))], // going: its result has not come yet
+    ] satisfies [number, TraceEvent][];
+    const l = boardLedger(1, [
+      { handle: "lead", driver: "claude", trace: trace("lead", cut) },
+      { handle: "w1", driver: "daemon", trace: trace("w1", cut) }, // a daemon member's cost is its provider's, on each reply: 0 is what was said
+    ], 5000);
+    expect(l.runs.filter((r) => r.handle === "lead").map((r) => [r.run, r.outcome, r.cost_usd_micros, r.cost_unreported])).toEqual([
+      [1, "interrupted", 0, true],
+      [2, "done", 400, false],
+      [3, "interrupted", 0, false],
+      [4, "running", 0, false],
+    ]);
+    expect(l.runs.filter((r) => r.handle === "w1").map((r) => r.cost_unreported)).toEqual([false, false, false, false]);
+    expect(l.total).toMatchObject({ runs: 8, cost_unreported: 1, cost_usd_micros: 800 });
+    const table = renderLedger(l);
+    expect(table.find((line) => /^@lead +1 /.test(line))).toMatch(/interrupted, cost not reported$/);
+    expect(table.filter((line) => line.includes("cost not reported"))).toHaveLength(2); // the run's line and the board's
+    expect(table.find((line) => line.startsWith("b1 "))).toMatch(/1 with cost not reported$/);
+    // A ledger from a daemon that does not say it yet reads as "reported".
+    const old = JSON.parse(JSON.stringify(l)) as { runs: Record<string, unknown>[]; total: Record<string, unknown> };
+    for (const r of old.runs) delete r["cost_unreported"];
+    delete old.total["cost_unreported"];
+    const read = BoardLedgerSchema.parse(old);
+    expect([read.runs.some((r) => r.cost_unreported), read.total.cost_unreported]).toEqual([false, 0]);
+  });
+
   it("counts a compaction's call, and a row with only a cost as no call", () => {
     const t = trace("w1", [
       [1000, started(1)],

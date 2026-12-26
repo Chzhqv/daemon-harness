@@ -837,6 +837,12 @@ export const LedgerRunSchema = z.looseObject({
   cache_write: Count,
   output: Count,
   cost_usd_micros: Count,
+  /**
+   * The run used tokens and nobody said what they cost, so its `cost_usd_micros` of 0 is not its
+   * cost: a Claude Code run that was stopped before Claude Code's result, the only place it says
+   * what a turn cost. Absent in a ledger from a daemon that does not say it yet.
+   */
+  cost_unreported: z.boolean().default(false),
   ...PromptSizeShape,
   /** `held`: stopped at a usage limit, waiting for a new wake. `running`: not settled. */
   outcome: z.enum(["done", "aborted", "error", "interrupted", "held", "running"]),
@@ -854,7 +860,8 @@ export const BoardLedgerSchema = z.looseObject({
   runs: z.array(LedgerRunSchema),
   /** Each member that has run, with the sum of its runs. */
   members: z.array(z.looseObject({ handle: HandleSchema, driver: z.string().nullable(), model: z.string().nullable(), ...LedgerTotalsShape, ...PromptSizeShape })),
-  total: z.looseObject({ ...LedgerTotalsShape, errors: Count, interrupted: Count, held: Count, running: Count, resumed: Count }),
+  /** `cost_unreported`: how many runs have tokens and no cost (see the run's field); the total's cost leaves theirs out. */
+  total: z.looseObject({ ...LedgerTotalsShape, errors: Count, interrupted: Count, held: Count, running: Count, resumed: Count, cost_unreported: Count.default(0) }),
 });
 export type BoardLedger = z.infer<typeof BoardLedgerSchema>;
 

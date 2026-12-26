@@ -336,7 +336,13 @@ export function renderLedger(l: BoardLedger): string[] {
   ];
   const rows: string[][] = [head];
   for (const r of l.runs) {
-    const notes = [r.outcome, ...(r.resumed ? ["resumed"] : []), ...(r.model_switches > 0 ? ["fallback"] : []), ...(r.compactions > 0 ? ["compacted"] : [])];
+    const notes = [
+      r.outcome,
+      ...(r.resumed ? ["resumed"] : []),
+      ...(r.model_switches > 0 ? ["fallback"] : []),
+      ...(r.compactions > 0 ? ["compacted"] : []),
+      ...(r.cost_unreported ? ["cost not reported"] : []),
+    ];
     rows.push([`@${r.handle}`, String(r.run), r.model ?? "-", ...tokens(r, r.prompt_last), seconds(r.duration_ms), notes.join(", ")]);
   }
   if (l.members.length > 1) {
@@ -349,6 +355,7 @@ export function renderLedger(l: BoardLedger): string[] {
     ...(t.interrupted > 0 ? [`${t.interrupted} interrupted`] : []),
     ...(t.held > 0 ? [`${t.held} held`] : []),
     ...(t.resumed > 0 ? [`${t.resumed} resumed`] : []),
+    ...(t.cost_unreported > 0 ? [`${t.cost_unreported} with cost not reported`] : []),
   ];
   rows.push([formatBoardId(l.board), "all", "", ...tokens(t, null), seconds(t.duration_ms), [`${t.runs} run${t.runs === 1 ? "" : "s"}`, ...odd].join(", ")]);
   const numeric = new Set([1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);

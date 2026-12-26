@@ -271,6 +271,7 @@ function readMember(member: LedgerMember, now: number): { runs: LedgerRun[]; she
           cache_write: 0,
           output: 0,
           cost_usd_micros: 0,
+          cost_unreported: false,
           prompt_last: 0,
           prompt_max: 0,
           outcome: "running",
@@ -317,6 +318,13 @@ function readMember(member: LedgerMember, now: number): { runs: LedgerRun[]; she
         break;
     }
   }
+  // Claude Code says what a turn cost only in its result. A run that was stopped before one has
+  // its tokens, from the stream, and no cost: say so, or its 0 reads as "free".
+  if (member.driver === "claude") {
+    for (const r of runs.values()) {
+      r.cost_unreported = r.outcome !== "running" && r.cost_usd_micros === 0 && r.input + r.cache_read + r.cache_write + r.output > 0;
+    }
+  }
   return { runs: [...runs.values()], shell, calls: replies };
 }
 
@@ -325,7 +333,7 @@ export function boardLedger(board: BoardId, members: readonly LedgerMember[], no
   const read = members.map((m) => readMember(m, now));
   countRepeats(read.flatMap((m) => m.shell)); // over the whole board: one member repeating another's command counts
   const runs = read.flatMap((m) => m.runs).sort((a, b) => a.started_ms - b.started_ms || a.handle.localeCompare(b.handle) || a.run - b.run);
-  const total = { ...emptyTotals(), errors: 0, interrupted: 0, held: 0, running: 0, resumed: 0 };
+  const total = { ...emptyTotals(), errors: 0, interrupted: 0, held: 0, running: 0, resumed: 0, cost_unreported: 0 };
   const perMember = new Map<Handle, LedgerTotals & { handle: Handle; driver: string | null; model: string | null; prompt_last: number; prompt_max: number }>();
   for (const m of members) perMember.set(m.handle, { handle: m.handle, driver: m.driver, model: null, ...emptyTotals(), prompt_last: 0, prompt_max: 0 });
   for (const r of runs) {
@@ -341,6 +349,7 @@ export function boardLedger(board: BoardId, members: readonly LedgerMember[], no
     if (r.outcome === "held") total.held += 1;
     if (r.outcome === "running") total.running += 1;
     if (r.resumed) total.resumed += 1;
+    if (r.cost_unreported) total.cost_unreported += 1;
   }
   return { board, runs, members: [...perMember.values()].filter((m) => m.runs > 0), total };
 }
