@@ -591,7 +591,7 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     daemon driver's `shell` and `js` tools have no rule at all (only its file tools do). A member's
     own run token is in its environment by design. The lead has the same rules as a worker and the
     same ways around them. No part of the harness keeps a member out for real, and none is
-    planned: there is no sandbox inside the harness (`AGENTS.md` rule 9).
+    planned: there is no sandbox inside the harness (`AGENTS.md` rule 8).
 - **Jobs** (`jobs/jobs.ts`, `jobs/log.ts`): every command the daemon runs for a member is a job of
   one engine, shared by all boards and milestone-1 threads. The daemon driver's `shell` tool runs
   on it, and so does a Claude Code member's `Bash`, which the member plugin answers from the
@@ -1237,7 +1237,7 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     which for a daemon member is how large its history is now; a call that compacts counts, and
     the call after it is small again. The table's `prompt` column shows `prompt_last`; a line under
     it names each member whose largest prompt was more (`largest prompt: @lead 212,345`). It is the
-    measurement rule 9 asks for before the daemon gets a compaction pass of its own.
+    measurement rule 8 asks for before the daemon gets a compaction pass of its own.
   - Only a row that is one model call says a prompt's size. A Claude Code row without a message id
     is left out: it is the calls of a turn that had no line of their own, written as one row with
     their tokens together, or a row of a trace from before message ids were kept. So a run that
@@ -1363,7 +1363,7 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
 - **Recap** (`recap.ts`, RPC `board.recap`, CLI `daemon recap [--hours <n>] [--board <board>]
   [--json]`): what each board did in a window of time, and its state now. Like the ledger it is a
   pure reading of the logs: `boardRecap` takes a board's log, its members' traces, the window's
-  start and now. No model is called for it (rules 8 and 9), nothing is written and nothing is kept.
+  start and now. No model is called for it (rule 8), nothing is written and nothing is kept.
   - A board is in the window when an event of its log or a row of a member's trace has `at_ms` at or
     after the window's start (one a millisecond before is out). An archived board is treated like
     any other. The boards are listed the last active first, by the time of that last event or row.
