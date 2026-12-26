@@ -1439,7 +1439,7 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
         env,
         pluginDir,
         codeMode,
-        ...(cfg.cacheTtl !== undefined ? { cacheTtl: cfg.cacheTtl } : {}),
+        ...(cfg.cacheTtl?.[role] !== undefined ? { cacheTtl: cfg.cacheTtl[role] } : {}),
         leanSession: claudeRoleSwitch(cfg.leanSession, role),
         ...(alias !== "default" ? { model: alias } : {}),
         ...(typeof m.options["effort"] === "string" ? { effort: m.options["effort"] } : {}),

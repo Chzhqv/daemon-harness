@@ -817,8 +817,13 @@ const UsageTotalsShape = {
 export const UsageTotalsSchema = z.looseObject(UsageTotalsShape);
 export type UsageTotals = z.infer<typeof UsageTotalsSchema>;
 
-/** Some model calls: how many, their whole input (plain, read from the cache and written to it), and the part read from the cache. */
-const UsageIdleSchema = z.looseObject({ calls: Count, input_side: Count, cache_read: Count });
+/**
+ * Some model calls: how many, their whole input (plain, read from the cache and written to it), the
+ * part read from the cache and the part written to it. After a pause longer than the cache's
+ * lifetime the read part is small and the written part is the whole conversation. `cache_write` is
+ * absent from a daemon that does not say it yet.
+ */
+const UsageIdleSchema = z.looseObject({ calls: Count, input_side: Count, cache_read: Count, cache_write: Count.default(0) });
 
 /** Where the tokens and the money went over every board, read from the members' traces. */
 export const UsageReportSchema = z.looseObject({

@@ -437,8 +437,10 @@ export function renderUsage(u: UsageReport): string[] {
   out.push(
     "",
     ...columns([
-      ["time since the member's call before", "calls", "read", "from cache"],
-      ...idle.map(([label, i]) => [label, thousands(i.calls), thousands(i.input_side), share(i.cache_read, i.input_side)]),
+      // "written": what these calls put into the cache. Large after a pause: the cache had
+      // expired, and the whole conversation was written again.
+      ["time since the member's call before", "calls", "read", "written", "from cache"],
+      ...idle.map(([label, i]) => [label, thousands(i.calls), thousands(i.input_side), thousands(i.cache_write), share(i.cache_read, i.input_side)]),
     ]),
   );
   return out;

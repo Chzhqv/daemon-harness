@@ -1111,13 +1111,19 @@ describe("a Claude Code member's session", () => {
     await both(2);
     expect(await of("w1", 1)).toEqual({ strict: "1", lean: false, codeMode: false, plugin: true });
     expect(await of("lead", 1)).toEqual({ strict: "0", lean: true, codeMode: false, plugin: true });
-    // The cache's lifetime from [drivers.claude] reaches a lead's and a worker's Claude Code alike.
-    Object.assign(claudeConfig, { cacheTtl: "5m" });
+    // The cache's lifetime from [drivers.claude] is per role: each gets its own, and a role with none gets no setting.
+    const settingsOf = async (member: string, n: number): Promise<unknown> => {
+      const r = (await runs()).filter((x) => x.member === member)[n]!;
+      return r.args.includes("--settings") ? JSON.parse(r.args[r.args.indexOf("--settings") + 1]!) : null;
+    };
+    Object.assign(claudeConfig, { cacheTtl: { lead: "1h", worker: "5m" } });
     await both(3);
-    for (const member of ["w1", "lead"]) {
-      const r = (await runs()).filter((x) => x.member === member)[2]!;
-      expect(JSON.parse(r.args[r.args.indexOf("--settings") + 1]!)).toEqual({ env: { CLAUDE_CODE_PROMPT_CACHE_TTL: "5m" } });
-    }
+    expect(await settingsOf("w1", 2)).toEqual({ env: { CLAUDE_CODE_PROMPT_CACHE_TTL: "5m" } });
+    expect(await settingsOf("lead", 2)).toEqual({ env: { CLAUDE_CODE_PROMPT_CACHE_TTL: "1h" } });
+    Object.assign(claudeConfig, { cacheTtl: { worker: "5m" } });
+    await both(4);
+    expect(await settingsOf("w1", 3)).toEqual({ env: { CLAUDE_CODE_PROMPT_CACHE_TTL: "5m" } });
+    expect(await settingsOf("lead", 3)).toBeNull();
   });
 
   it("counts what a turn's unseen model calls read, from the result's exact usage", async () => {

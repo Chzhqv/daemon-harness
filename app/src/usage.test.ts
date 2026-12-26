@@ -160,7 +160,12 @@ describe("the report", () => {
     boards: 2,
     total: sums({ runs: 3, calls: 8, input: 2000, cache_read: 7000, cache_write: 1000, output: 1500, cost_usd_micros: 12_340_000 }),
     by_cause: (["human", "member", "system", "resumed"] as const).map((cause, i) => ({ cause, ...sums({ runs: i + 1, input: 0, cache_read: i * 10, cache_write: 0 }) })),
-    idle: { first: { calls: 1, input_side: 100, cache_read: 0 }, within_5m: { calls: 4, input_side: 1000, cache_read: 950 }, within_1h: { calls: 2, input_side: 300, cache_read: 100 }, over_1h: { calls: 0, input_side: 0, cache_read: 0 } },
+    idle: {
+      first: { calls: 1, input_side: 100, cache_read: 0, cache_write: 90 },
+      within_5m: { calls: 4, input_side: 1000, cache_read: 950, cache_write: 40 },
+      within_1h: { calls: 2, input_side: 300, cache_read: 100, cache_write: 1500 }, // a pause: written again
+      over_1h: { calls: 0, input_side: 0, cache_read: 0, cache_write: 0 },
+    },
   });
 
   it("sums it up in a line, and says what the numbers are of", () => {
@@ -178,11 +183,14 @@ describe("the report", () => {
       ["an interrupted run", "4", "2", "0", "0", "30", "50", "$1.00", "100.0%"],
     ]);
     expect(v.idle.rows).toEqual([
-      ["a member's first call", "1", "100", "0.0%"],
-      ["up to 5 minutes", "4", "1.0k", "95.0%"],
-      ["5 to 60 minutes", "2", "300", "33.3%"],
-      ["over 60 minutes", "0", "0", "-"],
+      ["a member's first call", "1", "100", "90", "0.0%"],
+      ["up to 5 minutes", "4", "1.0k", "40", "95.0%"],
+      ["5 to 60 minutes", "2", "300", "1.5k", "33.3%"],
+      ["over 60 minutes", "0", "0", "0", "-"],
     ]);
+    // A daemon that does not say what was written yet: a dash, not a zero.
+    const old = { ...full, idle: { ...full.idle, within_1h: { calls: 2, input_side: 300, cache_read: 100 } } };
+    expect(view(old).idle.rows[2]).toEqual(["5 to 60 minutes", "2", "300", "-", "33.3%"]);
     // The heads, the first columns and the shares are those the CLI prints for the same report.
     const printed = cli.renderUsage(full as Parameters<typeof cli.renderUsage>[0]).map((line) => line.split(/ {2,}/));
     for (const { head, rows } of [v.causes, v.idle]) {

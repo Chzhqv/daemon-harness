@@ -80,10 +80,10 @@ describe("the usage report", () => {
       member(1, "w1", "claude", [[at(24, 1), started(1)], asked(at(24, 1), 1, usage(50, 0, 0, 1))]), // another member's first
     ]);
     expect(u.idle).toEqual({
-      first: { calls: 2, input_side: 150, cache_read: 0 },
-      within_5m: { calls: 1, input_side: 100, cache_read: 90 },
-      within_1h: { calls: 2, input_side: 230, cache_read: 210 },
-      over_1h: { calls: 1, input_side: 120, cache_read: 0 },
+      first: { calls: 2, input_side: 150, cache_read: 0, cache_write: 90 },
+      within_5m: { calls: 1, input_side: 100, cache_read: 90, cache_write: 9 },
+      within_1h: { calls: 2, input_side: 230, cache_read: 210, cache_write: 15 },
+      over_1h: { calls: 1, input_side: 120, cache_read: 0, cache_write: 0 },
     });
   });
 
@@ -102,8 +102,8 @@ describe("the usage report", () => {
         [t + 15 * S + 12 * MIN, said(1, usage(100, 0, 0, 1))], // B's row: nothing in the cache any more
       ]),
     ]);
-    expect(u.idle.within_5m).toEqual({ calls: 1, input_side: 100, cache_read: 99 });
-    expect(u.idle.within_1h).toEqual({ calls: 1, input_side: 100, cache_read: 0 });
+    expect(u.idle.within_5m).toEqual({ calls: 1, input_side: 100, cache_read: 99, cache_write: 0 });
+    expect(u.idle.within_1h).toEqual({ calls: 1, input_side: 100, cache_read: 0, cache_write: 0 });
   });
 
   it("sorts the runs by what started them", () => {
@@ -156,7 +156,7 @@ describe("the usage report", () => {
     expect(u.total).toEqual({ runs: 1, calls: 1, input: 20, cache_write: 0, cache_read: 5, output: 2, cost_usd_micros: 200 });
     expect(u.by_day.map((r) => r.day)).toEqual(["2026-12-25"]);
     expect(u.idle.first.calls).toBe(0); // not the member's first call: one came a day before
-    expect(u.idle.over_1h).toEqual({ calls: 1, input_side: 25, cache_read: 5 });
+    expect(u.idle.over_1h).toEqual({ calls: 1, input_side: 25, cache_read: 5, cache_write: 0 });
     expect(usageReport([m], { since_ms: at(26) })).toMatchObject({ boards: 0, total: { runs: 0, calls: 0, cost_usd_micros: 0 }, by_board: [], by_day: [] });
   });
 
@@ -188,11 +188,11 @@ describe("the usage report as text", () => {
     expect(text.find((l) => l.startsWith("run started by"))).toMatch(/^run started by +runs +calls /);
     expect(text.find((l) => l.startsWith("a post of the human"))).toMatch(/^a post of the human +2 +3 +1,234 +100 +1,900 +19 +\$1\.2520 +58\.8%$/);
     expect(text.slice(-5)).toEqual([
-      "time since the member's call before  calls   read  from cache",
-      "a member's first call                    2  2,234       40.3%",
-      "up to 5 minutes                          1  1,000      100.0%",
-      "5 to 60 minutes                          0      0           -",
-      "over 60 minutes                          0      0           -",
+      "time since the member's call before  calls   read  written  from cache",
+      "a member's first call                    2  2,234      100       40.3%",
+      "up to 5 minutes                          1  1,000        0      100.0%",
+      "5 to 60 minutes                          0      0        0           -",
+      "over 60 minutes                          0      0        0           -",
     ]);
     expect(renderUsage(usageReport([], { since_ms: at(25) }))).toEqual(["usage since 2026-12-25: 0 boards, 0 runs, 0 model calls, $0.0000"]);
   });

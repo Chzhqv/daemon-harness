@@ -131,6 +131,8 @@ export interface UsageIdle {
   calls: number;
   input_side: number;
   cache_read: number;
+  /** What these calls wrote to the cache. Absent from a daemon that does not say it yet. */
+  cache_write?: number;
 }
 
 /** Where the tokens and the money went over every board (`board.usage`). */

@@ -78,7 +78,7 @@ it("adds up the runs of every board, an archived one too", async () => {
   expect(u.by_board.map((r) => [r.board, r.title, r.calls, r.cost_usd_micros])).toEqual([[b1.id, "Shop", 2, 750_000], [b2.id, null, 1, 125_000]]);
   expect(u.by_model.map((r) => [r.model, r.runs])).toEqual([["fake/fake-model", 2]]);
   expect(u.idle.first.calls).toBe(2);
-  expect(u.idle.within_5m).toEqual({ calls: 1, input_side: 200, cache_read: 190 });
+  expect(u.idle.within_5m).toEqual({ calls: 1, input_side: 200, cache_read: 190, cache_write: 0 });
   // The ledger of each board says the same.
   expect(b1.ledger().total.cost_usd_micros + b2.ledger().total.cost_usd_micros).toBe(u.total.cost_usd_micros);
 
