@@ -362,8 +362,14 @@ export function earlier(n: number, what: "run" | "job"): string | null {
   return n <= 0 ? null : `${count(n)} earlier ${what}${n === 1 ? "" : "s"}`;
 }
 
-const usd = (micros: number): string => money(micros / 1_000_000);
-const some = (n: number, what: string): string => `${count(n)} ${what}${n === 1 ? "" : "s"}`;
+export const usd = (micros: number): string => money(micros / 1_000_000);
+export const some = (n: number, what: string): string => `${count(n)} ${what}${n === 1 ? "" : "s"}`;
+
+/** The tokens the model read, exact and by kind: a hover text. */
+export function readParts(t: { input: number; cache_read: number; cache_write: number }): string {
+  const exact = (n: number): string => n.toLocaleString("en-US");
+  return `input ${exact(t.input)} · cache read ${exact(t.cache_read)} · cache write ${exact(t.cache_write)}`;
+}
 
 /** How a run or a job stands, for its colour: going, ended well, ended in a way to look at, failed. */
 export type Tone = "live" | "plain" | "warn" | "bad";
@@ -429,7 +435,6 @@ export interface CostRow {
 }
 
 export function costRows(l: BoardLedger): CostRow[] {
-  const exact = (n: number): string => n.toLocaleString("en-US");
   return l.members.map((m) => {
     const part = share(m.cost_usd_micros, l.total.cost_usd_micros);
     return {
@@ -438,7 +443,7 @@ export function costRows(l: BoardLedger): CostRow[] {
       runs: count(m.runs),
       calls: count(m.calls),
       read: count(m.input + m.cache_read + m.cache_write),
-      readParts: `input ${exact(m.input)} · cache read ${exact(m.cache_read)} · cache write ${exact(m.cache_write)}`,
+      readParts: readParts(m),
       written: count(m.output),
       cost: usd(m.cost_usd_micros),
       time: duration(m.duration_ms),

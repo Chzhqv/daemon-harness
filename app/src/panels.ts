@@ -1,9 +1,11 @@
 /**
- * The right column's tab bar and its Cost, Jobs and Branches tabs. Each function takes what the daemon
- * returned, and callbacks, and returns elements. Every word and number comes from `view.ts`.
+ * The right column's tab bar and its Cost, Jobs and Branches tabs, and the Usage dialog. Each function
+ * takes what the daemon returned, and callbacks, and returns elements. Every word and number comes from
+ * `view.ts`, and for the Usage dialog from `usage.ts`.
  */
-import type { BoardInfo, BoardLedger, BranchChanges, BranchView, FileDiff, JobLog, JobView } from "./api.ts";
+import type { BoardInfo, BoardLedger, BranchChanges, BranchView, FileDiff, JobLog, JobView, UsageReport } from "./api.ts";
 import { h, type Child } from "./dom.ts";
+import { OLDER_DAEMON, RANGES, usageView, type CellTable, type DaysView, type UsageRow, type UsageTable } from "./usage.ts";
 import { branchesTotal, branchRows, budgetLine, changesView, CONFLICT_MARK, costRows, costTotal, diffView, earlier, jobRows, logView, runRows, tabLabel, TABS, UNCOMMITTED_MARK, type BranchRow, type CostRow, type FileRow, type JobRow, type RunRow, type Tab, type Tone } from "./view.ts";
 
 /** What `board.cost` returned, and when. */
@@ -306,6 +308,123 @@ function diffBlock(open: OpenDiff, ask: string | null, on: BranchActions): HTMLE
         } }, `Ask @${ask}`)
       : null,
   );
+}
+
+// ------------------------------------------------------------ the Usage dialog
+
+/** What `board.usage` returned, and when. */
+export interface UsageRead {
+  data: UsageReport;
+  read_ms: number;
+}
+
+/** An open Usage dialog. */
+export interface UsageState {
+  /** The range picked, as `RANGES` has it. */
+  days: number | null;
+  /** The last answer; null before the first. It stays while another is read. */
+  read: UsageRead | null;
+  reading: boolean;
+  /** Why the last read failed, on one line. */
+  error: string | null;
+  /** The daemon does not know `board.usage`. */
+  older: boolean;
+}
+
+export interface UsageActions {
+  range: (days: number | null) => void;
+  refresh: () => void;
+  open: (board: number) => void;
+  close: () => void;
+}
+
+/**
+ * The Usage dialog: the ranges, then the report in a block that scrolls. `opens`: the boards the board
+ * list shows, whose rows open them. The four parts are always there, so that `put` keeps the block.
+ */
+export function usagePanel(s: UsageState, opens: ReadonlySet<number>, on: UsageActions): HTMLElement[] {
+  const v = s.older ? OLDER_DAEMON : s.read === null ? null : usageView(s.read.data, s.read.read_ms, opens);
+  return [
+    h(
+      "div",
+      { class: "usage-head" },
+      h("h2", {}, "Usage"),
+      h(
+        "div",
+        { class: "chips", role: "group", "aria-label": "Range" },
+        ...RANGES.map((r) =>
+          h("button", { type: "button", class: `chip ${r.days === s.days ? "on" : ""}`, "aria-pressed": String(r.days === s.days), dataset: { range: String(r.days) }, onclick: (e: Event) => {
+            const days = (e.currentTarget as HTMLElement).dataset["range"];
+            on.range(days === "null" ? null : Number(days));
+          } }, r.label),
+        ),
+      ),
+      h("span", { class: "muted small usage-reading", role: "status", dataset: { e2e: "usage-reading" } }, s.reading ? "Reading…" : ""),
+      // Not disabled during a read: a disabled button would lose the keyboard's focus.
+      h("button", { type: "button", class: "small", dataset: { e2e: "usage-refresh" }, onclick: on.refresh }, "Refresh"),
+    ),
+    h("div", { role: "alert", dataset: { e2e: "usage-error" } }, s.error !== null ? h("p", { class: "error" }, s.error) : null),
+    h(
+      "div",
+      { class: "usage-body", dataset: { e2e: "usage-body" } },
+      ...(v === null
+        ? []
+        : typeof v === "string"
+          ? [h("p", { class: "empty" }, v)]
+          : [
+              h("div", { dataset: { e2e: "usage-total" } }, h("div", { class: "muted small" }, v.span), h("div", {}, h("span", { class: "cost-sum" }, v.cost), h("span", { class: "muted" }, ` · ${v.line}`))),
+              daysBlock(v.days),
+              h("div", { class: "usage-tables" }, ...v.tables.map((t) => usageTable(t, on))),
+              cellTable(v.causes),
+              cellTable(v.idle),
+            ]),
+    ),
+    h("div", { class: "dialog-row" }, h("button", { type: "button", class: "primary", dataset: { e2e: "usage-close" }, onclick: on.close }, "Close")),
+  ];
+}
+
+/** One bar a day, oldest left. A day's slot is there when its bar is not. */
+function daysBlock(d: DaysView): HTMLElement {
+  return h(
+    "section",
+    {},
+    h("div", { class: "section-head" }, h("span", {}, d.heading)),
+    h(
+      "div",
+      { class: "usage-days" },
+      h(
+        "div",
+        { class: "days", dataset: { e2e: "usage-days" } },
+        ...d.bars.map((b) => {
+          const fill = h("div", { class: "day-bar" });
+          fill.style.height = `${b.height}%`;
+          return h("div", { class: `day ${b.most ? "most" : ""}`, role: "img", title: b.text, "aria-label": b.text, dataset: { day: b.day } }, fill);
+        }),
+      ),
+      h("div", { class: "days-axis muted small", dataset: { e2e: "usage-axis" } }, ...d.labels.map((l) => h("span", {}, l))),
+    ),
+    d.note !== null ? h("div", { class: "muted small" }, d.note) : null,
+  );
+}
+
+function usageTable(t: UsageTable, on: UsageActions): HTMLElement {
+  return h("section", {}, h("div", { class: "section-head" }, h("span", {}, t.heading)), ...t.rows.map((r) => usageRow(r, on)));
+}
+
+/** A row: a button when it opens a board, else plain. */
+function usageRow(r: UsageRow, on: UsageActions): HTMLElement {
+  const inside = [
+    h("div", { class: "cost-head" }, h("span", { class: "usage-name" }, r.name), h("span", { class: "cost-sum" }, r.cost)),
+    h("div", { class: "cost-head muted small" }, h("span", {}, r.line), h("span", { class: "num" }, r.shareText)),
+    bar(r.share, r.shareText),
+  ];
+  if (r.board === null) return h("div", { class: "usage-row", title: r.hover }, ...inside);
+  return h("button", { type: "button", class: "usage-row", title: r.hover, dataset: { open: String(r.board) }, onclick: (e: Event) => on.open(Number((e.currentTarget as HTMLElement).dataset["open"])) }, ...inside);
+}
+
+function cellTable(t: CellTable): HTMLElement {
+  const row = (tag: "th" | "td", cells: readonly string[]): HTMLElement => h("tr", {}, ...cells.map((c, i) => h(tag, i > 0 ? { class: "num" } : {}, c)));
+  return h("table", { class: "usage-cells small" }, h("thead", {}, row("th", t.head)), h("tbody", {}, ...t.rows.map((r) => row("td", r))));
 }
 
 // ------------------------------------------------------------ putting a tab into the column

@@ -5,14 +5,15 @@
  */
 import "./style.css";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Daemon, loadConnection, RpcError, type AttentionItem, type BoardGet, type BoardInfo, type BoardLedger, type BranchChanges, type BranchView, type Connection, type FileDiff, type JobLog, type JobView, type LaterInfo, type LinkState, type LiveNote, type MemberInfo, type PostView, type SearchResult } from "./api.ts";
+import { Daemon, loadConnection, RpcError, type AttentionItem, type BoardGet, type BoardInfo, type BoardLedger, type BranchChanges, type BranchView, type Connection, type FileDiff, type JobLog, type JobView, type LaterInfo, type LinkState, type LiveNote, type MemberInfo, type PostView, type SearchResult, type UsageReport } from "./api.ts";
 import { $, h } from "./dom.ts";
 import { pickFolder } from "./folders.ts";
-import { branchesPanel, costPanel, jobsPanel, put, tabBar, type BranchesRead, type JobsRead, type LedgerRead, type Lists, type OpenChanges, type OpenDiff, type OpenLog } from "./panels.ts";
-import { alreadyEnded, askAbout, attentionByBoard, awaitsRemoval, BRANCH_SETTLE_MS, BRANCH_SETTLE_READS, changesStay, diffStays, attentionLine, attentionNote, baseName, clock, count, ledgerDue, logAfterRead, LOG_LINES, nowNote, postsWaiting, replyWake, runningJobs, runOpen, type NowNote, seenThrough, selectClick, type Tab, tokensOf, costOf, defaultWake, modelLabel, money, traceLines, windowTitle } from "./view.ts";
+import { branchesPanel, costPanel, jobsPanel, put, tabBar, usagePanel, type BranchesRead, type JobsRead, type LedgerRead, type Lists, type OpenChanges, type OpenDiff, type OpenLog, type UsageState } from "./panels.ts";
+import { alreadyEnded, askAbout, attentionByBoard, awaitsRemoval, BRANCH_SETTLE_MS, BRANCH_SETTLE_READS, changesStay, diffStays, attentionLine, attentionNote, baseName, clock, count, ledgerDue, logAfterRead, LOG_LINES, nowNote, postsWaiting, replyWake, runningJobs, runOpen, type NowNote, seenThrough, selectClick, type Tab, tokensOf, costOf, defaultWake, modelLabel, money, oneLine, traceLines, windowTitle } from "./view.ts";
 import { ctrlKSearches, FOUND_MARK_MS, foundNote, foundWhere, highlight, moveChoice, SEARCH_SHOWN, SEARCH_WAIT_MS, searchText, slashSearches } from "./view.ts";
 import { dossierOf, feedStart, pinAction, pinChanges, pinnedLabel, postMarks, threadPosts, whereIs } from "./pins.ts";
 import { checkLater, laterRow, laterSetText, stripLabel, wakesText } from "./later.ts";
+import { RANGE_DAYS, usageParams } from "./usage.ts";
 
 // ------------------------------------------------------------ state
 
@@ -118,6 +119,7 @@ function layout(): void {
           // A press on a result must not take the focus from the field before the click lands.
           h("div", { id: "search-results", class: "search-results", hidden: true, dataset: { e2e: "search-results" }, onmousedown: (e: Event) => e.preventDefault() }),
         ),
+        h("button", { id: "usage-open", class: "small", title: "Tokens and cost over every board", dataset: { e2e: "usage-open" }, onclick: openUsage }, "Usage"),
         h("span", { id: "board-actions", class: "board-actions" }),
       ),
       h(
@@ -169,6 +171,7 @@ function layout(): void {
     h("dialog", { id: "folder-picker" }),
     h("dialog", { id: "found-post" }),
     h("dialog", { id: "later-dialog", dataset: { e2e: "later-dialog" } }),
+    h("dialog", { id: "usage-dialog", "aria-label": "Usage", dataset: { e2e: "usage-dialog" }, onclose: usageClosed }, h("div", { id: "usage", class: "dialog usage" })),
   );
 }
 
@@ -177,6 +180,7 @@ function showLink(s: LinkState): void {
   if (s === "open") can = { changes: true, diff: true }; // it may be another daemon than before
   const el = document.getElementById("link");
   if (el === null) return;
+  if (s === "open") $("#usage-open").hidden = false;
   el.className = `link ${s}`;
   el.title = s === "open" ? "live" : s === "connecting" ? "connecting…" : "disconnected: reconnecting";
 }
@@ -1631,6 +1635,71 @@ function openNewBoard(): void {
   );
   dlg.showModal();
   cwd.focus();
+}
+
+// ------------------------------------------------------------ usage
+
+/** The open Usage dialog; null while it is closed. Each opening starts from nothing. */
+let usage: UsageState | null = null;
+const usageActions = { range: pickRange, refresh: (): void => void readUsage(), open: openUsageBoard, close: (): void => $<HTMLDialogElement>("#usage-dialog").close() };
+
+function openUsage(): void {
+  usage = { days: RANGE_DAYS, read: null, reading: false, error: null, older: false };
+  void readUsage();
+  $<HTMLDialogElement>("#usage-dialog").showModal();
+}
+
+/** However it was closed: an answer still on its way is dropped, and the keyboard is back on the button. */
+function usageClosed(): void {
+  usage = null;
+  $("#usage").replaceChildren();
+  $("#usage-open").focus();
+}
+
+function renderUsage(): void {
+  if (usage !== null) put($("#usage"), usagePanel(usage, new Set(shownBoards().map((b) => b.id)), usageActions));
+}
+
+function pickRange(days: number | null): void {
+  if (usage === null || usage.days === days) return;
+  usage.days = days;
+  renderUsage();
+  void readUsage();
+}
+
+/**
+ * Reads the report for the range picked, one read at a time and never on a timer: the daemon reads
+ * every member's trace for it. A range picked during a read is read after it, and the answer for the
+ * range before is dropped.
+ */
+async function readUsage(): Promise<void> {
+  const mine = usage;
+  if (mine === null || mine.reading) return;
+  mine.reading = true;
+  renderUsage();
+  let days: number | null;
+  do {
+    days = mine.days;
+    try {
+      const { usage: data } = await daemon.call<{ usage: UsageReport }>("board.usage", usageParams(days, Date.now()));
+      mine.older = false;
+      mine.error = null;
+      if (mine.days === days) mine.read = { data, read_ms: Date.now() };
+    } catch (err) {
+      mine.older = err instanceof RpcError && err.code === METHOD_NOT_FOUND;
+      mine.error = mine.older ? null : `Reading the usage: ${oneLine(err instanceof Error ? err.message : String(err))}`;
+    }
+    $("#usage-open").hidden = mine.older;
+    if (mine !== usage) return; // closed meanwhile
+  } while (mine.days !== days);
+  mine.reading = false;
+  renderUsage();
+}
+
+/** A click on a board's row: that board, in place of the dialog. */
+function openUsageBoard(board: number): void {
+  usageActions.close();
+  void openBoard(board);
 }
 
 // ------------------------------------------------------------ search

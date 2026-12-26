@@ -193,7 +193,7 @@ button.danger { color: var(--bad); border-color: var(--bad); }
   :root { --mark: #6b5a12; }
 }
 .search { margin-left: auto; position: relative; flex: 0 1 260px; min-width: 140px; }
-.search + .board-actions { margin-left: 0; }
+.search ~ .board-actions { margin-left: 0; }
 .search input { padding: 4px 12px; border-radius: 14px; }
 .search-results {
   position: absolute; top: calc(100% + 8px); right: 0; width: min(560px, 80vw); max-height: 70vh; overflow-y: auto; z-index: 5;
@@ -380,3 +380,33 @@ button.change:focus-visible { outline-offset: -2px; }
 .branch-merge { display: flex; align-items: center; gap: 6px; margin-top: 6px; padding: 4px 4px 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
 .branch-merge code { flex: 1 1 auto; min-width: 0; font-family: var(--mono); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; user-select: all; }
 .branch-merge button { flex: 0 0 auto; }
+
+/* Usage dialog: its head and foot stay, and the report scrolls between them. */
+#usage-open { flex: none; }
+#usage-dialog { width: min(940px, 94vw); }
+.usage { max-height: 86vh; }
+.usage > * { flex: 0 0 auto; }
+.usage > .usage-body { flex: 0 1 auto; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 14px; }
+.usage-body > * { flex: 0 0 auto; }
+.usage-body .section-head { margin: 0 0 6px; }
+.usage-head { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.usage-head h2 { margin: 0; }
+.usage-reading { margin-left: auto; }
+/* As wide as its bars, so that the axis ends where they do. */
+.usage-days { width: fit-content; max-width: 100%; }
+.days { display: flex; gap: 2px; height: 110px; }
+.day { flex: 0 1 auto; width: 64px; min-width: 0; display: flex; align-items: flex-end; background: var(--bg); border-bottom: 1px solid var(--line); }
+.day-bar { width: 100%; background: var(--accent); opacity: 0.6; }
+.day:hover .day-bar, .day.most .day-bar { opacity: 1; }
+.days-axis { display: flex; justify-content: space-between; gap: 12px; margin-top: 4px; white-space: nowrap; }
+.usage-tables { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+@media (max-width: 860px) { .usage-tables { grid-template-columns: minmax(0, 1fr); } }
+.usage-row { display: block; width: 100%; padding: 5px 6px; border: 0; border-radius: 6px; background: none; text-align: left; }
+button.usage-row:hover { background: var(--accent-soft); }
+button.usage-row:focus-visible { outline-offset: -2px; }
+.usage-row .bar { margin-top: 3px; }
+.usage-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.usage-cells { border-collapse: collapse; }
+.usage-cells th { color: var(--muted); font-weight: normal; }
+.usage-cells th, .usage-cells td { padding: 3px 6px; border-bottom: 1px solid var(--line); }
+.usage-cells th:first-child { text-align: left; }

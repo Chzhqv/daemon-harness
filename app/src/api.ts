@@ -123,6 +123,35 @@ export interface LedgerTotals {
   duration_ms: number;
 }
 
+/** One row's part of the usage report (`board.usage`): the ledger's sums without the time. Its runs are those with a model reply. */
+export type UsageTotals = Omit<LedgerTotals, "duration_ms">;
+
+/** Some model calls: their whole input (plain, read from the cache and written to it), and the part read from the cache. */
+export interface UsageIdle {
+  calls: number;
+  input_side: number;
+  cache_read: number;
+}
+
+/** Where the tokens and the money went over every board (`board.usage`). */
+export interface UsageReport {
+  /** Only model replies recorded at or after this time are counted; null: all of them. */
+  since_ms: number | null;
+  /** Boards with a model reply in the report. */
+  boards: number;
+  total: UsageTotals;
+  /** Costliest first, like `by_model`, `by_board` and `by_cause`. */
+  by_driver: ({ driver: string } & UsageTotals)[];
+  by_model: ({ model: string } & UsageTotals)[];
+  by_board: ({ board: number; title: string | null } & UsageTotals)[];
+  /** The daemon's local days (`YYYY-MM-DD`) that have a reply, oldest first. */
+  by_day: ({ day: string } & UsageTotals)[];
+  /** By what started the run. */
+  by_cause: ({ cause: string } & UsageTotals)[];
+  /** The model calls by the time since the same member's call before. */
+  idle: { first: UsageIdle; within_5m: UsageIdle; within_1h: UsageIdle; over_1h: UsageIdle };
+}
+
 export interface LedgerRun {
   handle: string;
   run: number;

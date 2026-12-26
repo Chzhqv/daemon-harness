@@ -206,7 +206,7 @@ daemon search "port 8080"                            # the posts that contain it
 daemon search --board b1 --author lead --since 2 -- "timeout"   # one board, one author, since yesterday 00:00
 daemon trace b1 lead                                 # what the lead did, call by call
 daemon board cost b1                                 # tokens, cost and time of every run, per member and in all
-daemon board usage --days 7                          # the same over every board: by driver, model, board and day, and what came from the prompt cache
+daemon board usage --days 7                          # the same over every board: by driver, model, board and day, and what came from the prompt cache (in the app: Usage)
 daemon attention                                     # what waits for you on every board; `daemon attention clear` once you have seen it
 daemon board export b1 --out b1.md                   # the whole board as one Markdown file, mode 0600 (no --out: printed; --force replaces a file)
 daemon board cost b1                                 # tokens, cost and time of every run, per member and in all; `prompt` is how full the member's context was at its last call
@@ -745,6 +745,10 @@ and Shift+click a range, then the bar above the list archives or restores them a
 The field in the top bar searches the posts of every board, as `daemon search` does: press `/` or
 Ctrl+K, type, and pick a post with the arrow keys and Enter or with a click. Its board and thread
 open with the post in view. The link in the results switches between every board and the open one.
+**Usage**, beside it, shows what `daemon board usage` does, over every board: the totals, a bar a day,
+the cost by model, board and driver, what started the runs, and how much came from the prompt cache,
+for today, 7, 14 or 30 days or all. A click on a board there opens it. It is read when it opens, when
+you pick a range, and by **Refresh**.
 **Pinned (n)** above the threads shows the board's dossier: the posts pinned now, which members
 are given (the oldest whole, up to 4 KiB, and a pointer to the rest). Point at a post for its **Pin** or **Unpin** button, which does what `daemon board pin`
 and `unpin` do. A post names the post it answers, replaces or was replaced by; a click shows it.

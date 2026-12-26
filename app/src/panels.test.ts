@@ -1,10 +1,10 @@
 /**
- * The right column's tabs as elements, and `put`, against a small stand-in for the DOM: it has only
+ * The right column's tabs and the Usage dialog as elements, and `put`, against a small stand-in for the DOM: it has only
  * what `h` and `put` use. It proves which elements are built, kept and replaced, not how they look.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import type { BoardLedger, BranchChanges, BranchView, FileDiff, JobView } from "./api.ts";
-import { branchesPanel, costPanel, jobsPanel, put, tabBar, type BranchActions, type BranchesRead, type JobActions, type Lists, type OpenChanges, type OpenDiff, type OpenLog, type Stops } from "./panels.ts";
+import type { BoardLedger, BranchChanges, BranchView, FileDiff, JobView, UsageReport } from "./api.ts";
+import { branchesPanel, costPanel, jobsPanel, put, tabBar, usagePanel, type BranchActions, type BranchesRead, type JobActions, type Lists, type OpenChanges, type OpenDiff, type OpenLog, type Stops, type UsageActions, type UsageState } from "./panels.ts";
 import { clock } from "./view.ts";
 
 type Listener = (e: { stopPropagation(): void; currentTarget: unknown }) => void;
@@ -326,6 +326,91 @@ describe("the Cost tab's elements", () => {
     show(box, costPanel({ data: { ...ledger, runs: many }, read_ms: 10_000 }, { id: 3 }, false, on));
     expect(box.children).toHaveLength(5);
     expect([box.children[3]!.children.length, box.children[3]!.children[0]!.dataset["run"], box.children[4]!.textContent]).toEqual([50, "lead:53", "3 earlier runs"]);
+  });
+});
+
+describe("the Usage dialog's elements", () => {
+  const sums = { runs: 1, calls: 2, input: 10, cache_read: 900, cache_write: 90, output: 50, cost_usd_micros: 1_000_000 };
+  const idle = { calls: 1, input_side: 100, cache_read: 50 };
+  const data: UsageReport = {
+    since_ms: new Date(2026, 11, 24).getTime(),
+    boards: 2,
+    total: { ...sums, cost_usd_micros: 2_000_000 },
+    by_driver: [{ driver: "claude", ...sums }],
+    by_model: [{ model: "claude/opus", ...sums }],
+    by_board: [{ board: 3, title: "Shop", ...sums }, { board: 4, title: "Old", ...sums }],
+    by_day: [{ day: "2026-12-25", ...sums }],
+    by_cause: [{ cause: "human", ...sums }],
+    idle: { first: idle, within_5m: idle, within_1h: idle, over_1h: idle },
+  };
+  const state = (s: Partial<UsageState> = {}): UsageState => ({ days: 14, read: { data, read_ms: new Date(2026, 11, 25, 12).getTime() }, reading: false, error: null, older: false, ...s });
+  const done: string[] = [];
+  const on: UsageActions = { range: (d) => done.push(`range ${d}`), refresh: () => done.push("refresh"), open: (b) => done.push(`open ${b}`), close: () => done.push("close") };
+  const panel = (s: Partial<UsageState> = {}, opens: number[] = [3]): HTMLElement[] => usagePanel(state(s), new Set(opens), on);
+
+  it("shows the totals, a bar a day, the tables and the cache figures", () => {
+    const box = new FakeElement("div");
+    show(box, panel());
+    const [total, days, tables, causes, times] = marked(box, "usage-body").children;
+    expect(texts(total!)).toEqual(["Usage since 2026-12-24", "$2.00 · 2 boards · 1 run · 2 model calls · 1.0k tokens in · 50 out · 90.0% from cache"]);
+    expect(days!.children[0]!.textContent).toBe("By day");
+    const said = (d: string, rest: string): string => `${d}: ${rest}`;
+    const full = said("2026-12-25", "$1.00 · 1 run · 2 model calls · 1.0k tokens in · 50 out · 90.0% from cache");
+    const empty = said("2026-12-24", "$0 · 0 model calls · 0 tokens in · 0 out");
+    expect(marked(box, "usage-days").children.map((d) => [d.className, d.attrs.get("title"), d.attrs.get("aria-label"), d.children[0]!.attrs.get("style")])).toEqual([
+      ["day ", empty, empty, "height: 0%;"],
+      ["day most", full, full, "height: 100%;"],
+    ]);
+    expect(texts(marked(box, "usage-axis"))).toEqual(["2026-12-24", "2026-12-25: $1.00, the most"]);
+    expect(tables!.children.map(texts)).toEqual([
+      ["By model", "Claude Code · opus$1.002 calls · 1.0k tokens in · 50 out100%"],
+      ["By board", "Shop$1.002 calls · 1.0k tokens in · 50 out50%", "Old$1.002 calls · 1.0k tokens in · 50 out50%"],
+      ["By driver", "Claude Code$1.002 calls · 1.0k tokens in · 50 out100%"],
+    ]);
+    expect(tables!.children[1]!.children[1]!.children[2]!.children[0]!.attrs.get("style")).toBe("width: 50%;");
+    expect(causes!.children.map((part) => part.children.map(texts))).toEqual([
+      [["run started by", "runs", "calls", "input", "cache write", "cache read", "output", "cost", "from cache"]],
+      [["a post of the human", "1", "2", "10", "90", "900", "50", "$1.00", "90.0%"]],
+    ]);
+    expect(times!.children[1]!.children.map(texts)[0]).toEqual(["a member's first call", "1", "100", "50.0%"]);
+  });
+
+  it("calls back with the range and the board clicked; a board that is not listed is a plain row", () => {
+    const box = new FakeElement("div");
+    show(box, panel());
+    expect(box.querySelectorAll("[data-range]").map((b) => [b.textContent, b.attrs.get("aria-pressed")])).toEqual([["Today", "false"], ["7 days", "false"], ["14 days", "true"], ["30 days", "false"], ["All", "false"]]);
+    done.length = 0;
+    for (const b of box.querySelectorAll("[data-range]")) b.click();
+    marked(box, "usage-refresh").click();
+    expect(box.querySelectorAll("[data-open]").map((r) => [r.tagName, r.dataset["open"]])).toEqual([["BUTTON", "3"]]);
+    one(box, "data-open").click();
+    marked(box, "usage-close").click();
+    expect(done).toEqual(["range 1", "range 7", "range 14", "range 30", "range null", "refresh", "open 3", "close"]);
+  });
+
+  it("keeps the old numbers, the scrolled block and the focus while it reads, and after a read that failed", () => {
+    const box = new FakeElement("div");
+    show(box, panel());
+    const body = marked(box, "usage-body");
+    const inside = [...body.children];
+    const refresh = marked(box, "usage-refresh");
+    const range = box.querySelectorAll("[data-range]")[1]!;
+    range.focus();
+    show(box, panel({ days: 7, reading: true }));
+    expect(marked(box, "usage-reading").textContent).toBe("Reading…");
+    expect(page.activeElement === box.querySelectorAll("[data-range]")[1]).toBe(true);
+    page.activeElement = null;
+    show(box, panel({ days: 7, error: "Reading the usage: the disk is full" }));
+    expect([marked(box, "usage-reading").textContent, texts(marked(box, "usage-error"))]).toEqual(["", ["Reading the usage: the disk is full"]]);
+    expect([marked(box, "usage-body") === body, body.children.every((c, i) => c === inside[i]), marked(box, "usage-refresh") === refresh]).toEqual([true, true, true]);
+  });
+
+  it("is empty before the first answer, and one line for an empty report and for an older daemon", () => {
+    const box = new FakeElement("div");
+    const body = (s: Partial<UsageState>): string[] => (show(box, panel(s)), texts(marked(box, "usage-body")));
+    expect(body({ read: null, reading: true })).toEqual([]);
+    expect(body({ read: { data: { ...data, since_ms: null, total: { ...sums, runs: 0 } }, read_ms: 0 } })).toEqual(["No model reply yet."]);
+    expect(body({ read: null, older: true })).toEqual(["This daemon is older than the usage report. Upgrade it to see the report here."]);
   });
 });
 
