@@ -763,11 +763,13 @@ describe("a Claude Code member", () => {
 
     it("waits the margin after the reset", async () => {
       claudeConfig.resumeMarginMs = 60_000;
-      await script({ w1: [limited({ resetsAt: Math.ceil(Date.now() / 1000) })] });
-      const resets = Date.now();
+      // The margin counts from the reset the limit names, in whole seconds, not from a second
+      // look at the clock: writing the script takes a few ms, and the reset may fall inside them.
+      const resetsAt = Math.ceil(Date.now() / 1000);
+      await script({ w1: [limited({ resetsAt })] });
       go();
       await until(() => settled("w1").length === 1, "the limited run");
-      expect(settled("w1")[0]!["held_until"]).toBeGreaterThanOrEqual(resets + 60_000);
+      expect(settled("w1")[0]!["held_until"]).toBeGreaterThanOrEqual(resetsAt * 1000 + 60_000);
       await quiet();
       expect(settled("w1")).toHaveLength(1);
     });

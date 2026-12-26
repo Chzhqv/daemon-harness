@@ -114,6 +114,8 @@ export function renderBoardEvent(raw: Raw, slugs: Map<number, string>): string {
       return `${at} @${String(e["by"])} ${e["usd_micros"] === null ? "removed the board's budget" : `set the board's budget to ${dollars(Number(e["usd_micros"]))}`}`;
     case "recipe_set":
       return `${at} @${String(e["by"])} ${e["recipe"] === null ? "took the board's recipe away" : `set the board's recipe to ${String(e["recipe"])}`}`;
+    case "branch_merged":
+      return `${at} @${String(e["by"])} merged ${String(e["branch"])} (@${String(e["handle"])}) into ${String(e["target"])}`;
     case "branches_check_started":
       return `${at} @${String(e["by"])} started a check of the branches: ${String(e["command"])}`;
     case "branches_checked": {
@@ -336,7 +338,13 @@ export function renderLedger(l: BoardLedger): string[] {
   ];
   const rows: string[][] = [head];
   for (const r of l.runs) {
-    const notes = [r.outcome, ...(r.resumed ? ["resumed"] : []), ...(r.model_switches > 0 ? ["fallback"] : []), ...(r.compactions > 0 ? ["compacted"] : [])];
+    const notes = [
+      r.outcome,
+      ...(r.resumed ? ["resumed"] : []),
+      ...(r.model_switches > 0 ? ["fallback"] : []),
+      ...(r.compactions > 0 ? ["compacted"] : []),
+      ...(r.cost_unreported ? ["cost not reported"] : []),
+    ];
     rows.push([`@${r.handle}`, String(r.run), r.model ?? "-", ...tokens(r, r.prompt_last), seconds(r.duration_ms), notes.join(", ")]);
   }
   if (l.members.length > 1) {
@@ -349,6 +357,7 @@ export function renderLedger(l: BoardLedger): string[] {
     ...(t.interrupted > 0 ? [`${t.interrupted} interrupted`] : []),
     ...(t.held > 0 ? [`${t.held} held`] : []),
     ...(t.resumed > 0 ? [`${t.resumed} resumed`] : []),
+    ...(t.cost_unreported > 0 ? [`${t.cost_unreported} with cost not reported`] : []),
   ];
   rows.push([formatBoardId(l.board), "all", "", ...tokens(t, null), seconds(t.duration_ms), [`${t.runs} run${t.runs === 1 ? "" : "s"}`, ...odd].join(", ")]);
   const numeric = new Set([1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
@@ -614,6 +623,15 @@ export function checkLine(c: BranchCheck): string {
     ...(c.stale ? ["the branch has changed since: check again"] : []),
   ];
   return `check ${how} in ${seconds(c.ms)}: ${c.command}${notes.length > 0 ? ` (${notes.join("; ")})` : ""}`;
+}
+
+/** `daemon board merge`: has the daemon merge a member's branch into the branch the main checkout is on. */
+export async function boardMerge(paths: StatePaths, opts: { board: BoardId; handle: string }, output: Output): Promise<number> {
+  return withDaemon(paths, output, 2, async ({ client }) => {
+    const r = await client.call("board.merge", { board: opts.board, handle: opts.handle });
+    output.out(`merged ${r.branch} into ${r.target}${r.head !== "" ? `, now at ${r.head.slice(0, 7)}` : ""}`);
+    return 0;
+  });
 }
 
 /** `daemon board recipe`: shows a board's recipe, sets it or takes it away (null). */

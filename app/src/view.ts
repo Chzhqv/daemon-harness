@@ -385,7 +385,14 @@ export interface CostTotal {
 
 export function costTotal(l: BoardLedger): CostTotal {
   const t = l.total;
-  const odd = [...(t.errors > 0 ? [`${count(t.errors)} failed`] : []), ...(t.interrupted > 0 ? [`${count(t.interrupted)} interrupted`] : []), ...(t.held > 0 ? [`${count(t.held)} held`] : [])];
+  const unreported = t.cost_unreported ?? 0;
+  const odd = [
+    ...(t.errors > 0 ? [`${count(t.errors)} failed`] : []),
+    ...(t.interrupted > 0 ? [`${count(t.interrupted)} interrupted`] : []),
+    ...(t.held > 0 ? [`${count(t.held)} held`] : []),
+    // Their cost is not in the total above: Claude Code was stopped before it said it.
+    ...(unreported > 0 ? [`${count(unreported)} with cost not reported`] : []),
+  ];
   return {
     cost: usd(t.cost_usd_micros),
     line: `${some(t.runs, "run")} · ${some(t.calls, "model call")} · ${duration(t.duration_ms)} in runs`,
@@ -704,6 +711,10 @@ export interface BranchRow {
   conflicts: readonly string[];
   /** What the board's last check of the branches said of it. Null: it was not in one, or the daemon does not say. */
   tested: CheckLine | null;
+  /** The branch it would be merged into. */
+  target: string;
+  /** It has commits to merge and the daemon found that the merge is clean: the daemon may be asked to do it. */
+  mergesCleanly: boolean;
   /** What happens to a retired member's branch that is merged and clean. Null for any other. */
   note: string | null;
   /** It holds commits to merge or files to commit, so there are changes to list. */
@@ -761,6 +772,8 @@ function branchRow(b: BranchView): BranchRow {
     check: checkLine(b.merge_check),
     conflicts: b.merge_check?.state === "conflicts" ? b.merge_check.files : [],
     tested: testedLine(b.check),
+    target: b.target,
+    mergesCleanly: b.merge !== null && b.merge_check?.state === "clean",
     note: awaitsRemoval(b) ? "Merged and clean: the daemon removes it when its member's retire is done, or at its next start." : null,
     changes: holdsWork(b),
   };

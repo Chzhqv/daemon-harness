@@ -40,6 +40,8 @@ export interface IdleFacts {
   openAlert: boolean;
   /** A client follows its trace. */
   followed: boolean;
+  /** An open later post names it in `wake`: retired, it would cancel that post at its time. */
+  later: boolean;
 }
 
 /** Whether a worker with these facts has been idle for `windowMs` and is to be retired. */
@@ -49,7 +51,7 @@ export function isIdle(f: IdleFacts, windowMs = IDLE_RETIRE_MS): boolean {
     !f.busy &&
     f.quietMs >= windowMs &&
     (f.topicMs === null || f.topicMs >= windowMs) &&
-    !(f.pending || f.wait || f.liveChild || f.job || f.awaitsReply || f.openAlert || f.followed)
+    !(f.pending || f.wait || f.liveChild || f.job || f.awaitsReply || f.openAlert || f.followed || f.later)
   );
 }
 

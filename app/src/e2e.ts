@@ -333,6 +333,43 @@ export async function runSelfTest(ctx: Ctx): Promise<void> {
     await waitFor("the keyboard on the Usage button", () => document.activeElement === el("[data-e2e=usage-open]"), 3_000);
   });
 
+  await step("a board made with Candidates has the recipe; Check runs a command in a worker's worktree, and Merge (two clicks) merges its branch", async () => {
+    const main = ctx.state().boardId!;
+    // A real repository beside the picker's folders (`scripts/e2e.sh` makes it, with one commit).
+    const repo = (ctx.conn.e2e_cwd ?? "").replace(/\/[^/]+$/, "/repo");
+    click("[data-e2e=new-board]");
+    await waitFor("the dialog", () => el<HTMLDialogElement>("#new-board")?.open);
+    fill("#new-board [name=cwd]", repo);
+    fill("#new-board [name=title]", `${tag}-cand`);
+    fill("#new-board [name=lead]", "none");
+    fill("#new-board [name=recipe]", "candidates");
+    click("[data-e2e=create-board]");
+    await waitFor("the candidates board to open", () => el("#board-title")?.textContent === `${tag}-cand`);
+    const id = ctx.state().boardId!;
+    try {
+      const got = await ctx.daemon.call<{ board: { recipe?: string | null } }>("board.get", { board: id, posts: 0 });
+      if (got.board.recipe !== "candidates") throw new Error(`the board's recipe is ${String(got.board.recipe)}`);
+      // A worker in a worktree of its own; it is never woken, so no model is called.
+      await ctx.daemon.call("member.add", { board: id, handle: "cand", workspace: "worktree" });
+      click('[data-tab="branches"]');
+      await waitFor("the check bar", () => el("[data-e2e=branch-test-command]"), 10_000);
+      // The command makes the commit the branch is then merged for: the app writes no file itself.
+      fill("[data-e2e=branch-test-command]", "git -c user.name=e2e -c user.email=e2e@e2e commit -q --allow-empty -m e2e");
+      click("[data-e2e=branch-test-run]");
+      await waitFor("the branch to pass the check", () => /check passed/.test(el("[data-e2e=branch-tested]")?.textContent ?? ""), 30_000);
+      await waitFor("Merge on the card", () => el("[data-e2e=branch-merge]"), 10_000);
+      click("[data-e2e=branch-merge]");
+      await waitFor("the are-you-sure step", () => /^Merge into .+\?$/.test(el("[data-e2e=branch-merge]")?.textContent ?? ""));
+      click("[data-e2e=branch-merge]");
+      await waitFor("the branch to be merged", () => el("[data-e2e=branch-merge]") === null && /nothing to merge into/.test(el('[data-branch="cand"]')?.textContent ?? ""), 20_000);
+    } finally {
+      // Back to the test's own board, and this one put away.
+      await ctx.daemon.call("board.archive", { board: id }).catch(() => undefined);
+      click(`#boards [data-board="${String(main)}"]`);
+      await waitFor("the test's board again", () => el("#board-title")?.textContent === tag && ctx.state().boardId === main, 10_000);
+    }
+  });
+
   await step("Archive (two clicks) hides the board and stops the composer; Restore brings it back", async () => {
     const id = ctx.state().boardId;
     const item = (): HTMLElement | null => el(`#boards [data-board="${String(id)}"]`);

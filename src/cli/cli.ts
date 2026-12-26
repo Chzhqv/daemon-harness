@@ -12,7 +12,7 @@ import { CLI_MAIN, createThread, daemonRestart, daemonStatus, daemonStop, daemon
 import { monitor } from "./monitor.js";
 import { parseBoardId, RECIPES, type BoardId, type Recipe } from "../proto/board.js";
 import { SEARCH_LIMIT_MAX, SEARCH_TEXT_MAX } from "../proto/rpc.js";
-import { boardArchive, boardBranches, boardBudget, boardCheck, boardRecipe, boardChanges, boardCost, boardDiff, boardExport, boardList, boardNew, boardPin, boardPost, boardSearch, boardShow, boardsRecap, boardThread, boardUsage, boardWait, followLog, laterCancel, laterList, memberAdd, memberRetire, memberTool, parseDuration, parseLocalTime, postLater, type ThreadCommand } from "./board.js";
+import { boardArchive, boardBranches, boardBudget, boardCheck, boardMerge, boardRecipe, boardChanges, boardCost, boardDiff, boardExport, boardList, boardNew, boardPin, boardPost, boardSearch, boardShow, boardsRecap, boardThread, boardUsage, boardWait, followLog, laterCancel, laterList, memberAdd, memberRetire, memberTool, parseDuration, parseLocalTime, postLater, type ThreadCommand } from "./board.js";
 import { claudeSetup, claudeStatusLine, installClaude, removeClaude, SETUP_TARGET, SetupError } from "./setup.js";
 import { installService, removeService, serviceStatusLine } from "./service.js";
 import { connectDaemon } from "./connect.js";
@@ -48,6 +48,7 @@ boards (a lead and workers that talk through posts):
   daemon board changes <board> <handle> [--json]     (the commits and files of that member's branch and worktree that are not merged)
   daemon board diff <board> <handle> <path> [--json]     (what changed in one of those files, as a unified diff)
   daemon board budget <board> [<usd>|none]     (shows it, or sets it: once the board's runs have cost that much, no new run starts)
+  daemon board merge <board> <handle>     (merges that member's branch into the branch the main checkout is on, as git merge does; a merge that conflicts is undone and reported)
   daemon board recipe <board> [candidates|none]     (shows it, or sets it; candidates: several workers try the task, one command checks every branch, a branch that passes is merged)
   daemon board check <board> [--timeout <seconds>] [--] <command>     (runs the command in every member's worktree, two at a time, waits, and says which branches passed: exit 0)
   daemon board pin <board> <seq>     (into the board's dossier, which every member is given)
@@ -101,6 +102,7 @@ type Parsed =
   | { kind: "monitor"; id: ThreadId; after: number; json: boolean }
   | { kind: "thread-show"; id: ThreadId; json: boolean }
   | { kind: "board-new"; cwd: string; model?: string; title?: string; lead: boolean; text?: string; driver?: "daemon" | "claude"; recipe?: Recipe }
+  | { kind: "board-merge"; board: BoardId; handle: string }
   | { kind: "board-recipe"; board: BoardId; recipe?: Recipe | null }
   | { kind: "board-check"; board: BoardId; command: string; timeoutS?: number }
   | { kind: "member-tool"; name: string; args: string }
@@ -368,6 +370,14 @@ function parseBoard(rest: readonly string[]): Parsed {
         ...(recipe !== undefined ? { recipe } : {}),
       };
     }
+    case "merge": {
+      const { positionals } = scanArgs(tail, new Map());
+      const board = boardArg(positionals[0], "board merge");
+      const handle = positionals[1];
+      if (handle === undefined) throw new UsageError("board merge needs a member's handle: daemon board merge <board> <handle>");
+      expectNoArgs(positionals.slice(2));
+      return { kind: "board-merge", board, handle: handle.replace(/^@/, "") };
+    }
     case "recipe": {
       const { positionals } = scanArgs(tail, new Map());
       const board = boardArg(positionals[0], "board recipe");
@@ -519,7 +529,7 @@ function parseBoard(rest: readonly string[]): Parsed {
     case "thread":
       return parseBoardThread(tail);
     case undefined:
-      throw new UsageError("board needs a command: new, list, show, watch, wait, cost, export, branches, changes, diff, budget, recipe, check, pin, unpin or thread");
+      throw new UsageError("board needs a command: new, list, show, watch, wait, cost, export, branches, changes, diff, budget, merge, recipe, check, pin, unpin or thread");
     default:
       throw new UsageError(`unknown board command ${sub}`);
   }
@@ -1065,6 +1075,8 @@ export async function main(argv: string[], output: Output): Promise<number> {
       return boardChanges(paths, { board: parsed.board, handle: parsed.handle, json: parsed.json }, output);
     case "board-diff":
       return boardDiff(paths, { board: parsed.board, handle: parsed.handle, path: parsed.path, json: parsed.json }, output);
+    case "board-merge":
+      return boardMerge(paths, { board: parsed.board, handle: parsed.handle }, output);
     case "board-recipe":
       return boardRecipe(paths, { board: parsed.board, ...(parsed.recipe !== undefined ? { recipe: parsed.recipe } : {}) }, output);
     case "board-check":

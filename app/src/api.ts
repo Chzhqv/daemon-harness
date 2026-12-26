@@ -175,7 +175,8 @@ export interface BoardLedger {
   runs: LedgerRun[];
   /** Each member that has run, with the sum of its runs. */
   members: (LedgerTotals & { handle: string; driver: string | null; model: string | null })[];
-  total: LedgerTotals & { errors: number; interrupted: number; held: number };
+  /** `cost_unreported`: runs with tokens and no reported cost, which the total's cost leaves out. Absent from a daemon that does not say it yet. */
+  total: LedgerTotals & { errors: number; interrupted: number; held: number; cost_unreported?: number };
 }
 
 /** A job of a board, from `job.list`: a command a member runs or ran. */

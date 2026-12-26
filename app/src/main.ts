@@ -8,7 +8,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Daemon, loadConnection, RpcError, type AttentionItem, type BoardGet, type BoardInfo, type BoardLedger, type BranchChanges, type BranchView, type Connection, type FileDiff, type JobLog, type JobView, type LaterInfo, type LinkState, type LiveNote, type MemberInfo, type PostView, type SearchResult, type UsageReport } from "./api.ts";
 import { $, h } from "./dom.ts";
 import { pickFolder } from "./folders.ts";
-import { branchesPanel, costPanel, jobsPanel, put, tabBar, usagePanel, type BranchesRead, type JobsRead, type LedgerRead, type Lists, type OpenChanges, type OpenDiff, type OpenLog, type UsageState } from "./panels.ts";
+import { branchesPanel, costPanel, jobsPanel, put, tabBar, usagePanel, type BranchesRead, type Merging, type JobsRead, type LedgerRead, type Lists, type OpenChanges, type OpenDiff, type OpenLog, type UsageState } from "./panels.ts";
 import { alreadyEnded, askAbout, attentionByBoard, awaitsRemoval, BRANCH_SETTLE_MS, BRANCH_SETTLE_READS, changesStay, diffStays, attentionLine, attentionNote, baseName, clock, count, ledgerDue, logAfterRead, LOG_LINES, nowNote, postsWaiting, replyWake, runningJobs, runOpen, type NowNote, seenThrough, selectClick, type Tab, tokensOf, costOf, defaultWake, modelLabel, money, oneLine, traceLines, windowTitle } from "./view.ts";
 import { ctrlKSearches, FOUND_MARK_MS, foundNote, foundWhere, highlight, moveChoice, SEARCH_SHOWN, SEARCH_WAIT_MS, searchText, slashSearches } from "./view.ts";
 import { dossierOf, feedStart, pinAction, pinChanges, pinnedLabel, postMarks, threadPosts, whereIs } from "./pins.ts";
@@ -625,7 +625,7 @@ function onBoardNote(note: LiveNote): void {
     // A member that comes or goes changes which worktrees there are. A retired member's clean
     // worktree goes a while after the event, so the read is then made again (`readBranches`).
     if (e.type === "member_retired" && tabs.open === "branches") tabs.branchesSettle = BRANCH_SETTLE_READS;
-    if (e.type === "member_added" || e.type === "member_retired" || e.type === "branches_check_started" || e.type === "branches_checked") void readBranches(false);
+    if (e.type === "member_added" || e.type === "member_retired" || e.type === "branches_check_started" || e.type === "branches_checked" || e.type === "branch_merged") void readBranches(false);
   } else if (tabs.open === "jobs") {
     // A job's start and end change only what the Jobs tab shows, and a member's commands come many
     // a minute: the board is not read again, and the jobs only while that tab is open.
@@ -1197,6 +1197,8 @@ interface Tabs {
   /** How many more reads follow a retire, while a retired member's clean branch is still listed. */
   branchesSettle: number;
   /** The list of changes open in a branch's card. */
+  /** The Merge button of a branch's card: the one that asks "are you sure?", and the one whose merge is on its way. */
+  merging: Merging;
   changes: OpenChanges | null;
   /** Counts its reads, and its opening and closing: an answer to an earlier read is dropped. */
   changesRead: number;
@@ -1204,7 +1206,7 @@ interface Tabs {
   diffRead: number;
 }
 
-const noTabs = (): Tabs => ({ open: "members", running: 0, ledger: null, reading: false, worked: false, jobs: null, jobsRead: 0, log: null, sure: null, stopping: new Set(), branches: null, branchesReading: false, branchesOwed: false, branchesSettle: 0, changes: null, changesRead: 0, diffRead: 0 });
+const noTabs = (): Tabs => ({ open: "members", running: 0, ledger: null, reading: false, worked: false, jobs: null, jobsRead: 0, log: null, sure: null, stopping: new Set(), branches: null, branchesReading: false, branchesOwed: false, branchesSettle: 0, merging: { sure: null, busy: null }, changes: null, changesRead: 0, diffRead: 0 });
 let tabs = noTabs();
 /** What the daemon can list: false once it has answered that it does not know the method, as an older one does. */
 let can: Lists = { changes: true, diff: true };
@@ -1213,7 +1215,46 @@ let branchTimer: number | undefined;
 let sureTimer: number | undefined;
 const costActions = { refresh: (): void => void readCost(true) };
 const jobActions = { log: toggleLog, stop: stopJob, refreshLog: (job: number): void => void readLog(job) };
-const branchActions = { changes: toggleChanges, diff: toggleDiff, ask: askMember, refresh: (): void => void readBranches(true), copy: (command: string): void => void copyCommand(command), check: (command: string): void => void checkBranches(command) };
+const branchActions = { changes: toggleChanges, diff: toggleDiff, ask: askMember, refresh: (): void => void readBranches(true), copy: (command: string): void => void copyCommand(command), check: (command: string): void => void checkBranches(command), merge: mergeBranch };
+
+/**
+ * The Merge button of a branch's card. Two clicks, like stopping a job: it changes the human's
+ * checkout. The daemon runs the merge and undoes one that conflicts; its answer or its error is
+ * shown, and the branches are read again either way.
+ */
+function mergeBranch(handle: string): void {
+  const mine = tabs;
+  const id = state.boardId;
+  if (id === null || mine.merging.busy !== null) return;
+  clearTimeout(sureTimer);
+  if (mine.merging.sure !== handle) {
+    mine.merging = { sure: handle, busy: null };
+    sureTimer = window.setTimeout(() => {
+      mine.merging = { ...mine.merging, sure: null };
+      renderTabs();
+    }, 4000);
+    renderTabs();
+    return;
+  }
+  mine.merging = { sure: null, busy: handle };
+  renderTabs();
+  void daemon
+    .call<{ branch: string; target: string }>("board.merge", { board: id, handle })
+    .then(
+      (r) => toast(`Merged ${r.branch} into ${r.target}`, "info"),
+      (err: unknown) => {
+        // An older daemon: the button goes away, and Copy still gives the command.
+        if (err instanceof RpcError && err.code === METHOD_NOT_FOUND) can.merge = false;
+        else toast(`Merging the branch: ${err instanceof Error ? err.message : String(err)}`);
+      },
+    )
+    .then(() => {
+      mine.merging = { sure: null, busy: null };
+      if (mine !== tabs) return;
+      renderTabs();
+      void readBranches(false);
+    });
+}
 
 /** The Check button of the Branches tab: starts the command in every worktree; the read that follows shows it running. */
 async function checkBranches(command: string): Promise<void> {
@@ -1271,7 +1312,7 @@ function renderTabs(): void {
       : tabs.open === "jobs"
         ? jobsPanel(tabs.jobs, tabs.log, tabs, jobActions)
         : tabs.open === "branches"
-          ? branchesPanel(tabs.branches, tabs.branchesReading, tabs.changes, can, branchActions)
+          ? branchesPanel(tabs.branches, tabs.branchesReading, tabs.changes, can, branchActions, tabs.merging)
           : [],
   );
 }

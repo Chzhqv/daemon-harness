@@ -204,4 +204,23 @@ describe("E. the idle retire", () => {
     await windowPassed(b);
     expect(status(b, "pend").state).toBe("waiting");
   });
+
+  it("keeps a worker that an open later post wakes, so the post is made, and retires it once the post is cancelled", async () => {
+    const { hub, work } = openHub("later");
+    const b = board(hub, work);
+    b.addMember({ handle: "due", permission: "worker", owner: "lead" });
+    b.addMember({ handle: "daily", permission: "worker", owner: "lead" });
+    const once = b.later({ by: "human", thread: "general", body: "start the report", wake: ["due"], dueMs: Date.now() + 60 * 60_000 });
+    const every = b.later({ by: "human", thread: "general", body: "the daily check", wake: ["daily"], dueMs: Date.now() + 60 * 60_000, everyMs: 24 * 60 * 60_000 });
+
+    await windowPassed(b);
+    expect([retired(b, "due"), retired(b, "daily")]).toEqual([false, false]);
+    expect(b.fold.laters.size).toBe(2); // neither was cancelled for a retired member
+
+    // With the post gone, nothing holds the worker any more.
+    b.cancelLater("human", once.later);
+    b.cancelLater("human", every.later);
+    await until(() => retired(b, "due") && retired(b, "daily"), "the idle retires after the later posts were cancelled");
+    expect(status(b, "due")).toMatchObject({ by: "system", reason: "idle" });
+  });
 });

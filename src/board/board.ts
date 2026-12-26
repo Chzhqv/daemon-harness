@@ -552,6 +552,8 @@ export class BoardRuntime {
   readonly #jobBook: JobBook;
   #scheduled = false;
   #stopping = false;
+  /** A merge the human asked for is under way (`mergeBranch`): one at a time, in one checkout. */
+  #merging = false;
   /** The board's one timer: set for the next time limit of a wait, end of a hold or slot of a later post, or the next end of a delay. */
   #timer: NodeJS.Timeout | undefined;
   /**
@@ -1308,12 +1310,61 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
     return (await Promise.all(all)).flat();
   }
 
-  /** Sets the board's recipe, or takes it away (null). Setting one pins its steps into the dossier, as a post of `by`. */
+  /**
+   * Merges `handle`'s branch into the branch the main checkout has checked out, as `by` (the
+   * human): `git merge --no-edit` in the repository's main folder, by the rules of the human's own
+   * git (its identity, its hooks). A merge that git refuses or that conflicts is undone
+   * (`git merge --abort`) and thrown with git's words, so the checkout is never left half merged.
+   * One merge runs at a time on a board. On success `branch_merged` and a post in #main that
+   * wakes nobody are written. Git holds the merge: a daemon that dies between the merge and that
+   * event leaves a merged branch with no event, which `branches()` shows as merged all the same.
+   */
+  async mergeBranch(by: Handle, handle: Handle): Promise<{ handle: Handle; branch: string; target: string; head: string }> {
+    this.#notArchived();
+    if (!this.fold.isHumanLike(by)) throw new BoardError("EPERM", "only the human has the daemon merge a branch; a member merges with git in its shell");
+    const m = this.fold.members.get(handle);
+    const w = m === undefined ? null : worktreeOf(m.options);
+    if (w === null) throw new BoardError("EINVALID", `@${handle} has no worktree branch on ${formatBoardId(this.id)}`);
+    if (this.#merging) throw new BoardError("EBUSY", "a merge is under way on this board; wait for it");
+    this.#merging = true;
+    try {
+      const state = await branchState(w, this.#tmpRoot());
+      if (state === null) throw new BoardError("EINVALID", `branch ${w.branch} is gone`);
+      if (state.ahead === 0) throw new BoardError("EINVALID", `branch ${w.branch} has nothing to merge into ${state.target}`);
+      const merged = await git(w.repo, ["merge", "--no-edit", w.branch]);
+      if (!merged.ok) {
+        // Only when a merge was begun: `--abort` without one is an error of its own.
+        const begun = await git(w.repo, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]);
+        if (begun.ok) await git(w.repo, ["merge", "--abort"]);
+        const said = [merged.out, merged.err].filter((s) => s !== "").join("\n").split("\n").slice(0, 6).join("\n");
+        throw new BoardError("EINVALID", `git did not merge ${w.branch} into ${state.target}${merged.late ? " in time" : ""}, and the checkout is as it was:\n${said}`);
+      }
+      const head = await git(w.repo, ["rev-parse", "HEAD"]);
+      const at = head.ok ? head.out : "";
+      const body = `[merge] @${by} merged \`${w.branch}\` (@${handle}) into ${state.target}${at !== "" ? `, now at ${at.slice(0, 7)}` : ""}.${state.uncommitted > 0 ? ` Its worktree has ${state.uncommitted} uncommitted file${state.uncommitted === 1 ? "" : "s"}, which the merge did not bring.` : ""}`;
+      this.#commit([
+        { type: "branch_merged", handle, branch: w.branch, target: state.target, head: at, by },
+        { type: "posted", thread: MAIN_THREAD, author: SYSTEM, kind: "system", body, wake: [], refs: parseMentions(body), reply_to: null, origin: "system" },
+      ]);
+      return { handle, branch: w.branch, target: state.target, head: at };
+    } finally {
+      this.#merging = false;
+    }
+  }
+
+  /**
+   * Sets the board's recipe, or takes it away (null). Setting one pins its steps into the dossier,
+   * as a post of `by`. A change unpins, in the same transaction, the steps of the recipe before:
+   * a pinned post whose text is still exactly a recipe's. One that was superseded or rewritten is
+   * the human's own and stays.
+   */
   setRecipe(by: Handle, recipe: Recipe | null): void {
     this.#notArchived();
     if (!this.fold.isHumanLike(by)) throw new BoardError("EPERM", "only the human sets a board's recipe");
     if (this.fold.recipe === recipe) return;
-    this.#commit([{ type: "recipe_set", recipe, by }]);
+    const texts: readonly string[] = Object.values(RECIPE_TEXT);
+    const old = this.fold.dossier.filter((p) => texts.includes(p.body));
+    this.#commit([{ type: "recipe_set", recipe, by }, ...old.map((p): BoardEvent => ({ type: "pin_changed", target: p.seq, pinned: false, by }))]);
     if (recipe !== null) this.post({ author: by, thread: GENERAL_THREAD, body: RECIPE_TEXT[recipe], wake: [], pinned: true });
   }
 
@@ -2212,6 +2263,7 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
       awaitsReply: members.some((x) => x.handle !== h && x.retired === null && x.permission !== "client" && unread(x.handle).some((d) => d.from === h)),
       openAlert: this.#openAlert(h),
       followed: (this.#followers.get(h) ?? 0) > 0,
+      later: [...this.fold.laters.values()].some((l) => l.wake.includes(h)),
     };
   }
 

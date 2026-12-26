@@ -329,6 +329,15 @@ function boardMethods() {
       }),
     },
     /**
+     * Merges a member's branch into the branch the main checkout has checked out, as `git merge`
+     * does, for the human. A merge that conflicts or that git refuses is undone and is an error
+     * with git's words; nothing is left half merged.
+     */
+    "board.merge": {
+      params: z.looseObject({ board: BoardIdSchema, handle: HandleSchema }),
+      result: z.looseObject({ board: BoardIdSchema, handle: HandleSchema, branch: z.string(), target: z.string(), head: z.string() }),
+    },
+    /**
      * Starts a check of the branches: `command` in the worktree of every member that has one. It
      * answers at once with the members it covers; the end is a post of the daemon in #main, and
      * `board.branches` then says how each branch did.

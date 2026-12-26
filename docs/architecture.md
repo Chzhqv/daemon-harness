@@ -141,8 +141,8 @@ transaction so they can never disagree with the logs.
 `thread_reopened` (section 7, Thread archive), `thread_renamed` (a thread's title, `null` clears it:
 section 7, The thread tool), `member_added`, `member_retired`, `posted`,
 `pin_changed` (section 7, The dossier), `archived`, `restored`, `budget_set` and `budget_reached`
-(section 7, Budget and run cap), `human_seen` (section 7, What waits for the human), and the job events:
-(section 7, Budget and run cap), `recipe_set`, `branches_check_started` and `branches_checked`
+(section 7, Budget and run cap), `human_seen` (section 7, What waits for the human), `branch_merged` (section 7, A merge the human
+asks for), `recipe_set`, `branches_check_started` and `branches_checked`
 (section 7, Recipes and the check of the branches), the wait events and the later post events (both
 below), and the job events:
 
@@ -591,7 +591,7 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     daemon driver's `shell` and `js` tools have no rule at all (only its file tools do). A member's
     own run token is in its environment by design. The lead has the same rules as a worker and the
     same ways around them. No part of the harness keeps a member out for real, and none is
-    planned: there is no sandbox inside the harness (`AGENTS.md` rule 9).
+    planned: there is no sandbox inside the harness (`AGENTS.md` rule 8).
 - **Jobs** (`jobs/jobs.ts`, `jobs/log.ts`): every command the daemon runs for a member is a job of
   one engine, shared by all boards and milestone-1 threads. The daemon driver's `shell` tool runs
   on it, and so does a Claude Code member's `Bash`, which the member plugin answers from the
@@ -1124,7 +1124,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     owns; a running job it started or joined; a post of its own that an active agent has not
     finished with (still after that agent's cursor, like a review under way); a `[wake-guard]` or
     `[health]` post that wakes it in a thread it has not posted in since; a client following its
-    trace (`trace.subscribe`, until it unsubscribes or its connection closes). Never a lead, a
+    trace (`trace.subscribe`, until it unsubscribes or its connection closes); an open later post
+    that names it in `wake` (until that post is made, when it posts once, or cancelled). Never a lead, a
     client or a member with no driver, nor on an archived board or while the daemon stops or
     drains for a restart or an upgrade.
   - **Retired is final.** A post that wakes a retired member is refused: "@w1 is retired and
@@ -1231,13 +1232,20 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     tokens, cost, duration, and how it ended (`done`, `error`, `interrupted`, `held` at a usage
     limit, `running`), plus whether it redid an interrupted run (`resumed`), switched to its
     fallback model, or compacted. Then each member's sum and the board's.
+  - A Claude Code run that was stopped before Claude Code's result (interrupted, timed out, the
+    daemon killed) has its tokens, read from the stream, and a cost of 0, because the result is
+    the only place Claude Code says what a turn cost. Such a run has `cost_unreported: true` and
+    `cost not reported` on its line, and the board's total counts them (`total.cost_unreported`,
+    `N with cost not reported`): the total's cost leaves theirs out. The daemon does not estimate
+    it. If the member runs again in the same session, that run's cost is Claude Code's new total
+    less the last total it reported, so what the cut run cost may be counted there.
   - How full a member's context was: `prompt_last` and `prompt_max` of a run are what its last
     call, and its largest, gave the model to read (that one call's input, cache-read and
     cache-write tokens together). A member's `prompt_last` is that of its last run that says one,
     which for a daemon member is how large its history is now; a call that compacts counts, and
     the call after it is small again. The table's `prompt` column shows `prompt_last`; a line under
     it names each member whose largest prompt was more (`largest prompt: @lead 212,345`). It is the
-    measurement rule 9 asks for before the daemon gets a compaction pass of its own.
+    measurement rule 8 asks for before the daemon gets a compaction pass of its own.
   - Only a row that is one model call says a prompt's size. A Claude Code row without a message id
     is left out: it is the calls of a turn that had no line of their own, written as one row with
     their tokens together, or a row of a trace from before message ids were kept. So a run that
@@ -1363,7 +1371,7 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
 - **Recap** (`recap.ts`, RPC `board.recap`, CLI `daemon recap [--hours <n>] [--board <board>]
   [--json]`): what each board did in a window of time, and its state now. Like the ledger it is a
   pure reading of the logs: `boardRecap` takes a board's log, its members' traces, the window's
-  start and now. No model is called for it (rules 8 and 9), nothing is written and nothing is kept.
+  start and now. No model is called for it (rule 8), nothing is written and nothing is kept.
   - A board is in the window when an event of its log or a row of a member's trace has `at_ms` at or
     after the window's start (one a millisecond before is out). An archived board is treated like
     any other. The boards are listed the last active first, by the time of that last event or row.
@@ -1501,6 +1509,25 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   as a unified diff (`daemon board diff`), with the file's line counts in its first line unless the
   diff was cut ("not counted"), and the app opens it under the file's row.
 
+### A merge the human asks for (`board.ts`)
+
+`BoardRuntime.mergeBranch` (RPC `board.merge`, `daemon board merge <board> <handle>`, **Merge** on
+the app's Branches tab) merges a member's branch into the branch the main checkout has checked
+out: `git merge --no-edit` in the repository's main folder, with the human's own git identity and
+hooks. Only the human asks for it; a member merges with git in its own shell, as before.
+
+- Refused: a member with no worktree branch, a branch with nothing to merge, a second merge on
+  the board while one runs (`EBUSY`), an archived board.
+- A merge that git refuses or that conflicts is undone (`git merge --abort`, when one was begun)
+  and is an error with git's first lines: the checkout is never left half merged, and nothing is
+  written to the log.
+- On success `branch_merged` (`handle`, `branch`, `target`, `head`, `by`) and a `[merge]` post in
+  #main that wakes nobody are one transaction. The post says when the worktree had uncommitted
+  files, which a merge does not bring.
+- Git holds the merge, not the log: a daemon that dies between the merge and the event leaves a
+  merged branch without the event, and `board.branches` reads git, so it shows the branch as
+  merged all the same.
+
 ### Recipes and the check of the branches (`board.ts`, `member.ts`)
 
 A board may have a **recipe**: a way of working the human chose for it. There is one, `candidates`,
@@ -1512,7 +1539,9 @@ and a board has none unless the human sets it (`daemon board new --recipe candid
   write one test command that fails now for the task's reason; start two or three workers in
   worktrees with the same brief; run the command in every worktree; merge one branch that passed,
   and none that failed. Setting the recipe a board already has writes nothing. Taking it away
-  (`none`) writes `recipe_set` with null and leaves the post, which the human unpins.
+  (`none`) writes `recipe_set` with null and, in the same transaction, unpins the steps
+  (`pin_changed`): a pinned post whose text is still exactly the recipe's. A post the human
+  rewrote or superseded is their own and stays pinned.
 - With `candidates` the board's leads are offered one tool more, `branches_check`; a worker is not,
   and on a board without the recipe nobody is, so such a board's members get the prompt and tools
   they got before.
@@ -1603,10 +1632,10 @@ section 10, or "Later…" in the desktop app). Only the human sets one; no membe
   - A spent budget holds runs back, not posts: the post is made, and the run it wakes waits for the
     budget.
   - A later post that `post()` would refuse at its time is cancelled by the system, also one that
-    repeats. Today that is one case: a member in its wake list has retired. That includes the
-    idle retire: an open later post is no reason to keep a worker (it is not among the idle
-    facts), so a worker that is quiet for the idle window before the slot is retired, and the
-    later post that wakes it is cancelled at its time. A lead is never retired as idle.
+    repeats. Today that is one case: a member in its wake list has retired, by hand or when its
+    task was done. The idle retire does not cause it: an open later post that names a worker
+    holds that worker (the idle fact `later`), for as long as the post is open, which for one
+    that repeats is until it is cancelled.
     `later_cancelled` (by
     `system`) and a `[later]` post in `#general` that wakes the human are one transaction; the post
     names the later post, its thread and the reason, and not its text, which may be of a thread
@@ -1895,13 +1924,7 @@ and runs the real `cat`. The setting is off by default, so no other test's daemo
 | ------- | ----------------------------------------------------------------------------------------------------------------------------- |
 | Daemon  | `initialize`, `daemon.status`, `daemon.shutdown`                                                                        |
 | Threads | `thread.create`, `thread.get`, `thread.events`, `thread.subscribe`, `thread.unsubscribe`                            |
-| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.usage`, `board.budget`, `board.branches` |
-| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.budget`, `board.attention`, `board.seen`, `board.branches` |
-| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.budget`, `board.branches`, `board.search` |
-| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.recap`, `board.budget`, `board.branches` |
-| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.later`, `board.laters`, `board.later_cancel`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.budget`, `board.branches` |
-| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.budget`, `board.branches`, `board.changes`, `board.recipe`, `board.check` |
-| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.budget`, `board.branches`, `board.changes`, `board.diff` |
+| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.later`, `board.laters`, `board.later_cancel`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.search`, `board.archive`, `board.restore`, `board.cost`, `board.usage`, `board.recap`, `board.budget`, `board.attention`, `board.seen`, `board.branches`, `board.changes`, `board.diff`, `board.merge`, `board.recipe`, `board.check` |
 | Members | `member.add`, `member.retire`, `member.tool` (member token only)                                                          |
 | Jobs    | `job.list`, `job.read`, `job.stop` (the human's job control, section 7)                                                   |
 | Traces  | `trace.events`, `trace.subscribe`                                                                                         |
@@ -1993,6 +2016,7 @@ check, timed on the monotonic clock):
 ```
 daemon daemon run | status [--json] | stop [--force] | restart [--force] | upgrade [--now] [--wait <s>] [--always]
 daemon board new [--cwd <dir>] [--model <id>] [--driver daemon|claude] [--title <t>] [--recipe <name>] [--no-lead] [--] ["<first message>"]
+daemon board merge <board> <handle>     # the daemon runs the merge; one that conflicts is undone
 daemon board recipe <board> [candidates|none]  ·  daemon board check <board> [--timeout <seconds>] [--] <command>     # exit 0: a branch passed
 daemon board list | show <board> | watch <board> | wait <board> | cost <board> | branches <board> [--json]
 daemon board changes <board> <handle> [--json]  ·  daemon board diff <board> <handle> <path> [--json]
@@ -2746,6 +2770,9 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-25 | `daemon board diff <board> <handle> <path>` (RPC `board.diff`) shows the diff of one file that `daemon board changes` lists, from the merge base to what the worktree holds, at most 2000 lines and 256 KiB. The path must be a file that differs, so nothing outside the worktree is read. It writes nothing. In the desktop app's **Changes** list a click on a file opens its diff under the row, and **Ask @member** there starts a question about it in the composer |
 | 2026-12-25 | `daemon board branches` and the app's Branches tab say whether each branch with commits would merge into the main checkout's HEAD: cleanly, with conflicts in the files named, or not checked and why (`merge_check` in `board.branches`). `git merge-tree --write-tree` does the merge in memory; what it stores goes into a temporary folder, so nothing is written into the repository. In the app's **Changes** list the files that would conflict have a mark |
 | 2026-12-25 | The desktop app has a **Usage** button in the top bar: a dialog with the report of `board.usage` for a range to pick (today, 7, 14 or 30 days, all): the totals, a bar a day, by model, board and driver, by what started the run, and the cache figures. Read when it opens, when a range is picked and on Refresh, never on a timer. The wording is in the new `app/src/usage.ts`, the elements in `app/src/panels.ts`. No daemon change |
+| 2026-12-26 | The human can have the daemon merge a member's branch: `daemon board merge <board> <handle>` and **Merge** on the app's Branches tab (`board.merge`) run `git merge --no-edit` in the main checkout, undo a merge that conflicts or that git refuses, and write `branch_merged` with a `[merge]` post in #main |
+| 2026-12-26 | An open later post that names a worker holds it from the idle retire (the idle fact `later`), so the post is made instead of being cancelled because its worker was retired for having nothing to do. Taking a board's recipe away unpins its steps in the same transaction |
 | 2026-12-26 | A board can have a recipe, `candidates` (`daemon board new --recipe candidates`, `daemon board recipe`, the app's New board form): its steps are pinned into the dossier and its lead is offered `branches_check`, which runs one command in every member's worktree, two at a time, and posts in #main which branches passed (exit 0). The human starts the same check with `daemon board check` or **Check** on the app's Branches tab, on any board. The start and the end are in the log (`recipe_set`, `branches_check_started`, `branches_checked`); a check the daemon's end cut is written as interrupted at the next start and whoever asked is told. A board without the recipe offers nobody a tool more. Off by default: several candidates cost about as many times more, and no measurement here has shown what they gain |
 | 2026-12-25 | The app's self-test (`app/src/e2e.ts`) has six more steps, for what waits for the human, the dossier, the search, later posts, the Cost, Jobs and Branches tabs and the Usage dialog; it adds an orchestrator on the daemon driver for the first, so it makes two small model calls |
 | 2026-12-26 | `[drivers.claude] cache_ttl` (`"5m"` or `"1h"`) sets the prompt cache lifetime Claude Code asks for on a member's conversation: the driver adds `CLAUDE_CODE_PROMPT_CACHE_TTL` to the `--settings` env block that carries Code Mode (one block for both; none when neither is set). Unset, nothing is passed. On a subscription Claude Code asks for an hour, whose cache writes cost more than five minutes'; the option lets short runs take the cheaper rate. It is per role (`cache_ttl = "5m"` for both, or `[drivers.claude.cache_ttl]` with `lead` and `worker`), so a worker can take five minutes while a lead that waits for workers keeps the hour. The usage report's table of calls by the time since the member's call before has a `written` column (`idle.*.cache_write`), in the CLI and the app: a large one after a pause is a conversation written to the cache again |
+| 2026-12-26 | The ledger says when a run's cost was never reported: a Claude Code run stopped before its result has tokens and a cost of 0, and now `cost_unreported: true`, `cost not reported` on its line of `daemon board cost`, and a count in the board's total. Read from the trace as before; nothing is estimated |

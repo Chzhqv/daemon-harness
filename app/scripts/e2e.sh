@@ -18,6 +18,9 @@ $CLI daemon status >/dev/null 2>&1 || { echo "start the daemon first: daemon dae
 
 # Folders for the picker check: a git project, a plain folder, a hidden one.
 mkdir -p "$WORK/proj/alpha/.git" "$WORK/proj/Beta" "$WORK/proj/.secret"
+# A real repository, beside those, for the check of the branches and the merge.
+git init -q -b main "$WORK/repo"
+git -C "$WORK/repo" -c user.name=e2e -c user.email=e2e@e2e commit -q --allow-empty -m first
 # X11 so the window can be screenshotted with xwd on a Wayland desktop.
 GDK_BACKEND=x11 DAEMON_APP_E2E=1 DAEMON_APP_E2E_CWD="$WORK/proj" "$APP" > "$OUT" 2> "$WORK/app.err" &
 PID=$!
