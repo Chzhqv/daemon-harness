@@ -1248,7 +1248,9 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   before its member was added is removed by the next spawn of that handle when it is clean and merged.
 - **Branches.** `board.branches` reads git and `du` for each member with a recorded worktree and changes
   nothing. `ahead` counts the commits the main worktree's branch does not have; `uncommitted` counts
-  files, each file of a new folder (`--untracked-files=all`), as `board.changes` lists them. The CLI
+  files, each file of a new folder (`--untracked-files=all`), as `board.changes` lists them; that
+  `git status` runs with `--no-optional-locks`, so it neither takes the index's lock, on which a
+  member's own `git commit` at that moment would fail, nor writes the index. The CLI
   prints it (`daemon board branches`) and the app's Branches tab shows it.
 - **Would it merge?** `merge_check` in each of those branches says what its merge command would do:
   `clean`, `conflicts` with the paths (in path order, at most 20, and `files_more`), or `unknown` with a
@@ -1261,7 +1263,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   a check leaves that folder to the system's temp cleaning. The paths are git's: where a file and a
   folder want one path, the file is named as the merge would rename it (`cart~HEAD`). `files` is empty
   when git finds a conflict that belongs to no file. The merge is `unknown` when the two have no common
-  commit, when git fails or passes the time limit (60 s), and when git does not know the option; that
+  commit, when git fails or passes the time limit (60 s), when the branch went between the count and
+  the check (git then ends as for a conflict but prints nothing), and when git does not know the option; that
   last answer is kept until the daemon stops, and git is not asked again. The branches are checked at
   the same time, and an `unknown` one does not fail the call. The answer comes with the slowest check.
 - **Changes** (`changes.ts`). `board.changes {board, handle}` says what one member's branch and worktree

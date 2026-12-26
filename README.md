@@ -455,7 +455,8 @@ stop a running one with **Stop**, then **Sure?** (`daemon job stop`). **Branches
 commits to merge or files to commit first, its size, whether it would merge cleanly, and the merge
 command with a **Copy** button.
 **Changes** on such a card opens its commits and files (`daemon board changes`), and closes them; a ✕
-marks a file in which the merge would conflict.
+marks a file in which the merge would conflict (not one that the main checkout renamed: git names
+that conflict by the new name, which is in the card's hover text).
 Click a file there to see its diff under it (`daemon board diff`); **Ask @w1** under the diff starts a
 message to that member about the file in the composer, for you to finish and send.
 The tab is read when it opens, by **Refresh**, and when a member is added or retired (after a

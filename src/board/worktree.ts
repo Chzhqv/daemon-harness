@@ -168,7 +168,7 @@ let gitTooOld = false;
  * `merge-tree --write-tree` stores the merged tree and files as objects. They go into a folder of
  * their own under `scratch`, removed afterwards, and the repository's objects are only read.
  *
- * The exit codes (0 clean, 1 conflicts, 128 a failure, 129 an option it does not know) and the
+ * The exit codes (0 clean, 1 conflicts, or with no output a commit it could not read, 128 a failure, 129 an option it does not know) and the
  * output (the tree, then the paths, each ended by a NUL) are those of git 2.47.3.
  */
 export async function mergeCheck(repo: string, branch: string, scratch: string, timeoutMs = GIT_TIMEOUT_MS): Promise<MergeCheck> {
@@ -187,7 +187,9 @@ export async function mergeCheck(repo: string, branch: string, scratch: string, 
     // puts that name into the path it gives the file (`cart~daemon_b1_w1`).
     const merge = await git(repo, ["merge-tree", "--write-tree", "-z", "--name-only", "--no-messages", "HEAD", branch], { env, timeoutMs });
     if (merge.code === 0) return { state: "clean" };
-    if (merge.code === 1) {
+    // A merge that conflicts prints the tree first. With 1 and nothing printed, git could not read
+    // one of the two commits (the branch went meanwhile): a failure, not a conflict.
+    if (merge.code === 1 && merge.out !== "") {
       const files = parseConflicts(merge.out);
       return { state: "conflicts", files: files.slice(0, MOST_CONFLICTS), files_more: Math.max(0, files.length - MOST_CONFLICTS) };
     }
@@ -240,7 +242,9 @@ export async function branchState(w: WorktreeInfo, scratch: string): Promise<Bra
     counted,
     counted.then((n) => (n > 0 ? mergeCheck(w.repo, w.branch, scratch) : null)),
     // Every untracked file, not a new folder as one line: the count is of files, as `board.changes` lists them.
-    path === null ? null : git(path, ["status", "--porcelain", "--untracked-files=all"]),
+    // Without optional locks: a plain `status` takes the index's lock and may write the index, and
+    // the member's own `git add` or `git commit` at that moment would fail on the lock.
+    path === null ? null : git(path, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=all"]),
     path === null ? null : diskBytes(path),
   ]);
   if (path === null && !exists.ok) return null;

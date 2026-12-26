@@ -155,6 +155,11 @@ describe("a merge that is only tried", () => {
     expect(readdirSync(scratch)).toEqual([]);
   });
 
+  it("is not known, and no conflict, when the branch went meanwhile: git then ends as for a conflict, with nothing printed", async () => {
+    expect(await mergeCheck(repo, "daemon/b1/gone", scratch)).toEqual({ state: "unknown", reason: "git failed: merge-tree: daemon/b1/gone - not something we can merge" });
+    expect(readdirSync(scratch)).toEqual([]);
+  });
+
   it("is part of a branch's state: null once it is merged, and there when only the branch is left", async () => {
     await writeFile(join(w.path, "a.txt"), "two\n");
     commit(w.path);
