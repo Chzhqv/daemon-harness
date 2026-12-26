@@ -90,6 +90,7 @@ export const COMMAND_LINES: readonly CommandLine[] = [
   onBoard("board changes", "--json"),
   onBoard("board diff", "--json"),
   onBoard("board budget"),
+  onBoard("board merge"),
   onBoard("board recipe"),
   onBoard("board check", "--timeout="),
   onBoard("board pin"),

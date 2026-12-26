@@ -403,6 +403,10 @@ When the board's directory is a git repository, a worker can get its own checkou
   it says what that command would do: "merges cleanly", "would conflict in 3 file(s): …" or "merge not
   checked: …" (git before 2.38 cannot tell). It tries the merge in memory and changes nothing.
   Uncommitted changes in the main checkout are not looked at, and git may refuse a merge over them.
+- `daemon board merge <board> <handle>` has the daemon run that merge for you, in the main checkout,
+  with your git identity and hooks. A merge that conflicts, or that git refuses (uncommitted changes
+  in the way, say), is undone and reported with git's words, so the checkout is as it was. The app's
+  Branches tab has **Merge** for a branch that would merge cleanly.
 - `daemon board changes <board> <handle>` lists what one of them holds: the commits not merged yet, and
   each file with its state (A, M, D or R), its lines added and removed, and `(uncommitted)` when the
   worktree has changes to it that are not committed. It changes nothing. When the member switched its

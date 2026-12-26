@@ -578,6 +578,8 @@ describe("the Branches tab", () => {
       check: null, // as from a daemon that does not give the field
       conflicts: [],
       tested: null,
+      target: "main",
+      mergesCleanly: false,
       note: null,
       changes: true,
     });

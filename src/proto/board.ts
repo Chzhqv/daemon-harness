@@ -204,6 +204,20 @@ const RecipeSetSchema = z.looseObject({
   by: HandleSchema,
 });
 
+/**
+ * The human had the daemon merge a member's branch into the branch the main checkout has checked
+ * out (`target`); `head` is that branch's commit after the merge. Git holds the merge itself: this
+ * records who asked and when. Written with the post that says so.
+ */
+const BranchMergedSchema = z.looseObject({
+  type: z.literal("branch_merged"),
+  handle: HandleSchema,
+  branch: z.string(),
+  target: z.string(),
+  head: z.string(),
+  by: HandleSchema,
+});
+
 /** One branch in a check: how the command ended in the branch's worktree, and the commit it ran on. */
 export const BranchCheckResultSchema = z.looseObject({
   handle: HandleSchema,
@@ -466,6 +480,7 @@ export const BoardEventSchema = z.discriminatedUnion("type", [
   BudgetSetSchema,
   BudgetReachedSchema,
   RecipeSetSchema,
+  BranchMergedSchema,
   BranchesCheckStartedSchema,
   BranchesCheckedSchema,
   HumanSeenSchema,

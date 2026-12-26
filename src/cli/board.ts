@@ -114,6 +114,8 @@ export function renderBoardEvent(raw: Raw, slugs: Map<number, string>): string {
       return `${at} @${String(e["by"])} ${e["usd_micros"] === null ? "removed the board's budget" : `set the board's budget to ${dollars(Number(e["usd_micros"]))}`}`;
     case "recipe_set":
       return `${at} @${String(e["by"])} ${e["recipe"] === null ? "took the board's recipe away" : `set the board's recipe to ${String(e["recipe"])}`}`;
+    case "branch_merged":
+      return `${at} @${String(e["by"])} merged ${String(e["branch"])} (@${String(e["handle"])}) into ${String(e["target"])}`;
     case "branches_check_started":
       return `${at} @${String(e["by"])} started a check of the branches: ${String(e["command"])}`;
     case "branches_checked": {
@@ -621,6 +623,15 @@ export function checkLine(c: BranchCheck): string {
     ...(c.stale ? ["the branch has changed since: check again"] : []),
   ];
   return `check ${how} in ${seconds(c.ms)}: ${c.command}${notes.length > 0 ? ` (${notes.join("; ")})` : ""}`;
+}
+
+/** `daemon board merge`: has the daemon merge a member's branch into the branch the main checkout is on. */
+export async function boardMerge(paths: StatePaths, opts: { board: BoardId; handle: string }, output: Output): Promise<number> {
+  return withDaemon(paths, output, 2, async ({ client }) => {
+    const r = await client.call("board.merge", { board: opts.board, handle: opts.handle });
+    output.out(`merged ${r.branch} into ${r.target}${r.head !== "" ? `, now at ${r.head.slice(0, 7)}` : ""}`);
+    return 0;
+  });
 }
 
 /** `daemon board recipe`: shows a board's recipe, sets it or takes it away (null). */

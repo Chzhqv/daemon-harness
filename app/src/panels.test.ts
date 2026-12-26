@@ -511,6 +511,35 @@ describe("the Branches tab's elements", () => {
     expect(done).toEqual([`copy ${merge}`]);
   });
 
+  it("offers Merge only for a branch that would merge cleanly, asks before it merges, and is off while one merges", () => {
+    const done: string[] = [];
+    const on: BranchActions = { ...actions().on, merge: (handle) => done.push(`merge ${handle}`) };
+    const box = new FakeElement("div");
+    const merge = "git -C /home/u/shop merge daemon/b1-w1";
+    const clean = branch({ ahead: 1, merge, merge_check: { state: "clean" } });
+    const buttons = (): FakeElement[] => box.querySelectorAll("[data-e2e]").filter((x) => x.dataset["e2e"] === "branch-merge");
+    const draw = (data: BranchView[], merging = { sure: null as string | null, busy: null as string | null }, can = both): void =>
+      show(box, branchesPanel({ data }, false, null, can, on, merging));
+
+    // Not for a merge that would conflict, was not checked or has nothing to merge, nor with a daemon that knows no merge.
+    draw([branch({ ahead: 1, merge, merge_check: { state: "conflicts", files: ["a.ts"], files_more: 0 } }), branch({ handle: "w2", ahead: 1, merge }), branch({ handle: "w3" })]);
+    expect(buttons()).toEqual([]);
+    draw([clean], undefined, { ...both, merge: false });
+    expect(buttons()).toEqual([]);
+
+    draw([clean]);
+    expect([buttons()[0]!.textContent, buttons()[0]!.className, buttons()[0]!.disabled]).toEqual(["Merge", "small", false]);
+    buttons()[0]!.click();
+    expect(done).toEqual(["merge w1"]);
+    draw([clean], { sure: "w1", busy: null });
+    expect([buttons()[0]!.textContent, buttons()[0]!.className]).toEqual(["Merge into main?", "small danger"]);
+    draw([clean, { ...clean, handle: "w2" }], { sure: null, busy: "w1" });
+    expect(buttons().map((x) => [x.textContent, x.disabled])).toEqual([
+      ["Merging…", true],
+      ["Merge", true],
+    ]);
+  });
+
   it("says under the counts what the merge would do, in its tone, and nothing for a daemon that does not say", () => {
     const { on } = actions();
     const box = new FakeElement("div");

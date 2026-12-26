@@ -185,6 +185,14 @@ export interface OpenDiff {
 export interface Lists {
   changes: boolean;
   diff: boolean;
+  /** `board.merge`. Left out: as if true. */
+  merge?: boolean;
+}
+
+/** The Merge button's state: the member whose button asks "are you sure?", and the one whose merge is on its way. */
+export interface Merging {
+  sure: string | null;
+  busy: string | null;
 }
 
 export interface BranchActions {
@@ -199,6 +207,8 @@ export interface BranchActions {
   copy: (command: string) => void;
   /** Starts a check of the branches with this command. */
   check?: (command: string) => void;
+  /** A click on Merge: the first asks, the second has the daemon merge that member's branch. */
+  merge?: (handle: string) => void;
 }
 
 /**
@@ -206,14 +216,14 @@ export interface BranchActions {
  * merge or commit first. `read` is null before the first answer. `reading`: a read is on its way.
  * `open`: the card whose changes are listed. `can`: what an older daemon does not know is not offered.
  */
-export function branchesPanel(read: BranchesRead | null, reading: boolean, open: OpenChanges | null, can: Lists, on: BranchActions): HTMLElement[] {
+export function branchesPanel(read: BranchesRead | null, reading: boolean, open: OpenChanges | null, can: Lists, on: BranchActions, merging: Merging = { sure: null, busy: null }): HTMLElement[] {
   const refresh = h("button", { class: "small", disabled: reading, dataset: { e2e: "branches-refresh" }, onclick: on.refresh }, reading ? "Reading…" : "Refresh");
   const head = (say: string): HTMLElement => h("div", { class: "member branches-total", dataset: { e2e: "branches-total" } }, h("div", { class: "cost-head" }, h("span", { class: "muted small" }, say), refresh));
   if (read === null) return [head(reading ? "Reading the members' branches…" : "The branches were not read.")];
   if (read.data.length === 0) return [head("No member's worktree or branch is left.")];
   // A check runs in worktrees: with none left, or a daemon that knows no check, there is nothing to offer.
   const checkable = read.checking !== undefined && on.check !== undefined && read.data.some((b) => b.path !== null);
-  return [head(branchesTotal(read.data)), ...(checkable ? [checkBar(read.checking ?? null, on.check!)] : []), ...branchRows(read.data).map((b) => branchCard(b, open?.handle === b.handle ? open : null, can, on))];
+  return [head(branchesTotal(read.data)), ...(checkable ? [checkBar(read.checking ?? null, on.check!)] : []), ...branchRows(read.data).map((b) => branchCard(b, open?.handle === b.handle ? open : null, can, on, merging))];
 }
 
 /**
@@ -250,8 +260,25 @@ function checkBar(running: string | null, check: (command: string) => void): HTM
   );
 }
 
-function branchCard(b: BranchRow, open: OpenChanges | null, can: Lists, on: BranchActions): HTMLElement {
+function branchCard(b: BranchRow, open: OpenChanges | null, can: Lists, on: BranchActions, merging: Merging): HTMLElement {
   const canList = can.changes && b.changes;
+  // Only a merge the daemon tried and found clean: one that would conflict is the human's to do by hand.
+  const canMerge = b.mergesCleanly && can.merge !== false && on.merge !== undefined;
+  const busy = merging.busy === b.handle;
+  const sure = merging.sure === b.handle;
+  const mergeButton = canMerge
+    ? h(
+        "button",
+        {
+          class: sure ? "small danger" : "small",
+          disabled: merging.busy !== null,
+          title: `Has the daemon run the command: it merges ${b.branch} into ${b.target} in ${b.repoPath}. A second click confirms.`,
+          dataset: { e2e: "branch-merge", merge: b.handle },
+          onclick: (e: Event) => on.merge?.((e.currentTarget as HTMLElement).dataset["merge"] ?? ""),
+        },
+        busy ? "Merging…" : sure ? `Merge into ${b.target}?` : "Merge",
+      )
+    : null;
   const work = h("div", { class: `small tone-${b.tone}` }, b.uncommitted !== null ? `${b.commits} · ${b.uncommitted}` : b.commits);
   return h(
     "div",
@@ -278,6 +305,7 @@ function branchCard(b: BranchRow, open: OpenChanges | null, can: Lists, on: Bran
           { class: "branch-merge" },
           h("code", { title: b.merge }, b.merge),
           h("button", { class: "small", title: "Copies the command. Run it in a shell to merge the branch.", dataset: { e2e: "branch-copy", copy: b.merge }, onclick: (e: Event) => on.copy((e.currentTarget as HTMLElement).dataset["copy"] ?? "") }, "Copy"),
+          mergeButton,
         )
       : null,
     b.note !== null ? h("div", { class: "muted small" }, b.note) : null,

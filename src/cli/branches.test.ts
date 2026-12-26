@@ -150,11 +150,18 @@ it("sets a board's recipe, checks its branches with a command and says which pas
     expect.stringMatching(/^@bad {2}daemon\/b1\/bad {2}check failed \(timed out\) in 1\.\ds: sleep 20$/),
   ]);
 
+  // The human has the daemon merge the branch that passed; one with nothing to merge is refused.
+  expect(await cli("board", "merge", "b1")).toMatchObject({ code: 2, err: expect.stringContaining("board merge needs a member's handle") });
+  expect((await cli("board", "merge", "b1", "@good")).out).toMatch(/^merged daemon\/b1\/good into main, now at [0-9a-f]{7}$/);
+  expect(git(repo, "log", "--format=%s", "-1")).toBe("the fix");
+  expect(await cli("board", "merge", "b1", "bad")).toMatchObject({ code: 1, out: "" });
+
   expect((await cli("board", "recipe", "b1", "none")).out).toBe("b1 has no recipe");
   const log = (await cli("board", "watch", "b1", "--no-follow")).out;
   expect(log).toContain("@human set the board's recipe to candidates");
   expect(log).toContain("@human started a check of the branches: test -f fix.txt");
   expect(log).toContain("the check of the branches ended: 1 of 2 passed");
+  expect(log).toContain("@human merged daemon/b1/good (@good) into main");
   expect(log).toContain("@human took the board's recipe away");
 });
 

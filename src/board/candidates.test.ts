@@ -149,6 +149,57 @@ describe("a board's recipe", () => {
   });
 });
 
+describe("a merge the human asks the daemon for", () => {
+  it("merges a member's branch into the main checkout, records it, and says so in #main without waking anyone", async () => {
+    const { b } = await candidates(false);
+    const tip = git(repo, "rev-parse", "daemon/b1/good");
+
+    expect(await b.mergeBranch("human", "good")).toEqual({ handle: "good", branch: "daemon/b1/good", target: "main", head: tip });
+    expect(git(repo, "rev-parse", "HEAD")).toBe(tip);
+    expect(store.boardEnvelopes(b.id).at(-2)!.event).toMatchObject({ type: "branch_merged", handle: "good", branch: "daemon/b1/good", target: "main", head: tip, by: "human" });
+    const post = b.posts().at(-1)!;
+    expect([post.author, post.thread, post.wake, post.body]).toEqual(["system", 1, [], `[merge] @human merged \`daemon/b1/good\` (@good) into main, now at ${tip.slice(0, 7)}.`]);
+    expect((await b.branches()).find((s) => s.handle === "good")).toMatchObject({ ahead: 0, merge: null });
+
+    // Merged already, a branch with no commits, no worktree, and a member: each refused, nothing written.
+    const before = types(b).length;
+    expect(await refused(() => b.mergeBranch("human", "good"))).toBe("EINVALID");
+    expect(await refused(() => b.mergeBranch("human", "bad"))).toBe("EINVALID");
+    expect(await refused(() => b.mergeBranch("human", "lead"))).toBe("EINVALID");
+    expect(await refused(() => b.mergeBranch("lead", "good"))).toBe("EPERM");
+    expect(types(b)).toHaveLength(before);
+  });
+
+  it("undoes a merge that conflicts, leaves the checkout as it was and gives git's words", async () => {
+    const { b, good } = await candidates(false);
+    git(repo, "config", "user.name", "t");
+    git(repo, "config", "user.email", "t@t");
+    // Both sides change the same line.
+    writeFileSync(join(good, "a.txt"), "theirs\n");
+    git(good, "commit", "-q", "-am", "theirs");
+    writeFileSync(join(repo, "a.txt"), "ours\n");
+    git(repo, "commit", "-q", "-am", "ours");
+    const head = git(repo, "rev-parse", "HEAD");
+    const before = types(b).length;
+
+    const err = await b.mergeBranch("human", "good").then(
+      () => null,
+      (e: unknown) => e as BoardError,
+    );
+    expect(err?.code).toBe("EINVALID");
+    expect(err?.message).toMatch(/^git did not merge daemon\/b1\/good into main, and the checkout is as it was:\n[\s\S]*CONFLICT/);
+    expect([git(repo, "rev-parse", "HEAD"), git(repo, "status", "--porcelain")]).toEqual([head, ""]);
+    expect(types(b)).toHaveLength(before);
+
+    // Uncommitted files in the worktree do not stop a merge, and the post says they were left.
+    git(repo, "reset", "-q", "--hard", "HEAD~1");
+    git(good, "reset", "-q", "--hard", "HEAD~1");
+    writeFileSync(join(good, "wip.txt"), "not committed\n");
+    await b.mergeBranch("human", "good");
+    expect(b.posts().at(-1)!.body).toMatch(/Its worktree has 1 uncommitted file, which the merge did not bring\.$/);
+  });
+});
+
 describe("a check of the branches", () => {
   it("runs the command in every worktree, records the start and the end, and tells the lead in #main", async () => {
     const { b, bad } = await candidates();

@@ -241,6 +241,10 @@ export class DaemonHandler implements RpcHandler {
         const checking = board.fold.openCheck?.command ?? null;
         return { branches: await board.branches(), checking };
       }
+      case "board.merge": {
+        const board = this.#hub.get(params["board"] as number);
+        return { board: board.id, ...(await board.mergeBranch(HUMAN, params["handle"] as string)) };
+      }
       case "board.check": {
         const board = this.#hub.get(params["board"] as number);
         const command = params["command"] as string;
