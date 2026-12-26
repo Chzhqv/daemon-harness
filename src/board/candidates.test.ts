@@ -134,6 +134,12 @@ describe("a board's recipe", () => {
     expect(() => b.setRecipe("lead", null)).toThrow(/only the human/);
     b.setRecipe("human", null);
     expect(b.info().recipe).toBeNull();
+    // Its steps leave the dossier with it; a pin of the human's own stays.
+    expect(b.fold.dossier).toEqual([]);
+    b.post({ author: "human", thread: "general", body: "always run the linter", wake: [], pinned: true });
+    b.setRecipe("human", "candidates");
+    b.setRecipe("human", null);
+    expect(b.fold.dossier.map((p) => p.body)).toEqual(["always run the linter"]);
     expect(toolNames(b, "lead")).not.toContain("branches_check");
     // A board that is loaded again has what the log says.
     const again = newHub();

@@ -1308,12 +1308,19 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
     return (await Promise.all(all)).flat();
   }
 
-  /** Sets the board's recipe, or takes it away (null). Setting one pins its steps into the dossier, as a post of `by`. */
+  /**
+   * Sets the board's recipe, or takes it away (null). Setting one pins its steps into the dossier,
+   * as a post of `by`. A change unpins, in the same transaction, the steps of the recipe before:
+   * a pinned post whose text is still exactly a recipe's. One that was superseded or rewritten is
+   * the human's own and stays.
+   */
   setRecipe(by: Handle, recipe: Recipe | null): void {
     this.#notArchived();
     if (!this.fold.isHumanLike(by)) throw new BoardError("EPERM", "only the human sets a board's recipe");
     if (this.fold.recipe === recipe) return;
-    this.#commit([{ type: "recipe_set", recipe, by }]);
+    const texts: readonly string[] = Object.values(RECIPE_TEXT);
+    const old = this.fold.dossier.filter((p) => texts.includes(p.body));
+    this.#commit([{ type: "recipe_set", recipe, by }, ...old.map((p): BoardEvent => ({ type: "pin_changed", target: p.seq, pinned: false, by }))]);
     if (recipe !== null) this.post({ author: by, thread: GENERAL_THREAD, body: RECIPE_TEXT[recipe], wake: [], pinned: true });
   }
 
@@ -2212,6 +2219,7 @@ To go on, raise it with \`daemon board budget ${id} <usd>\`, or remove it with \
       awaitsReply: members.some((x) => x.handle !== h && x.retired === null && x.permission !== "client" && unread(x.handle).some((d) => d.from === h)),
       openAlert: this.#openAlert(h),
       followed: (this.#followers.get(h) ?? 0) > 0,
+      later: [...this.fold.laters.values()].some((l) => l.wake.includes(h)),
     };
   }
 

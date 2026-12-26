@@ -431,7 +431,7 @@ as there are workers.
 
 ```sh
 daemon board new --recipe candidates "Fix the rounding bug in the cart total"
-daemon board recipe b1 candidates    # the same for a board that exists; `none` takes it away
+daemon board recipe b1 candidates    # the same for a board that exists; `none` takes it away and unpins its steps
 daemon board recipe b1               # what it has
 daemon board check b1 -- npm test    # run it yourself: every worktree, two at a time
 daemon board check b1 --timeout 1200 -- npm test
@@ -577,9 +577,8 @@ the open board's and cancels them.
 - An interval is a fixed length of time: `1d` is 24 hours. A post set for 09:00 every `1d` is
   made at 10:00 or at 08:00 from the day the clocks change.
 - When a member the post should wake has retired by then, the post is not made: the later post is
-  cancelled and a `[later]` post tells you why. A worker that has nothing to do is retired after
-  15 minutes, and a later post does not keep it: wake the lead, which is never retired that way,
-  unless the worker is sure to be busy until then.
+  cancelled and a `[later]` post tells you why. A worker that a later post wakes is not retired
+  for having nothing to do while that post is open; one that repeats keeps it until you cancel it.
 - After the machine was suspended, a post whose time passed meanwhile is made within a minute of
   the wake-up.
 

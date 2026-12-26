@@ -42,6 +42,7 @@ const quiet = (): IdleFacts => ({
   awaitsReply: false,
   openAlert: false,
   followed: false,
+  later: false,
 });
 
 describe("retire rules", () => {
@@ -61,6 +62,7 @@ describe("retire rules", () => {
       ["a post still waiting for a reply", { awaitsReply: true }],
       ["an open alert", { openAlert: true }],
       ["a follower", { followed: true }],
+      ["an open later post that wakes it", { later: true }],
     ];
     for (const [what, hold] of holds) expect(isIdle({ ...quiet(), ...hold }), what).toBe(false);
     // The window is a parameter: a test shortens it.

@@ -1124,7 +1124,8 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
     owns; a running job it started or joined; a post of its own that an active agent has not
     finished with (still after that agent's cursor, like a review under way); a `[wake-guard]` or
     `[health]` post that wakes it in a thread it has not posted in since; a client following its
-    trace (`trace.subscribe`, until it unsubscribes or its connection closes). Never a lead, a
+    trace (`trace.subscribe`, until it unsubscribes or its connection closes); an open later post
+    that names it in `wake` (until that post is made, when it posts once, or cancelled). Never a lead, a
     client or a member with no driver, nor on an archived board or while the daemon stops or
     drains for a restart or an upgrade.
   - **Retired is final.** A post that wakes a retired member is refused: "@w1 is retired and
@@ -1519,7 +1520,9 @@ and a board has none unless the human sets it (`daemon board new --recipe candid
   write one test command that fails now for the task's reason; start two or three workers in
   worktrees with the same brief; run the command in every worktree; merge one branch that passed,
   and none that failed. Setting the recipe a board already has writes nothing. Taking it away
-  (`none`) writes `recipe_set` with null and leaves the post, which the human unpins.
+  (`none`) writes `recipe_set` with null and, in the same transaction, unpins the steps
+  (`pin_changed`): a pinned post whose text is still exactly the recipe's. A post the human
+  rewrote or superseded is their own and stays pinned.
 - With `candidates` the board's leads are offered one tool more, `branches_check`; a worker is not,
   and on a board without the recipe nobody is, so such a board's members get the prompt and tools
   they got before.
@@ -1610,10 +1613,10 @@ section 10, or "Later…" in the desktop app). Only the human sets one; no membe
   - A spent budget holds runs back, not posts: the post is made, and the run it wakes waits for the
     budget.
   - A later post that `post()` would refuse at its time is cancelled by the system, also one that
-    repeats. Today that is one case: a member in its wake list has retired. That includes the
-    idle retire: an open later post is no reason to keep a worker (it is not among the idle
-    facts), so a worker that is quiet for the idle window before the slot is retired, and the
-    later post that wakes it is cancelled at its time. A lead is never retired as idle.
+    repeats. Today that is one case: a member in its wake list has retired, by hand or when its
+    task was done. The idle retire does not cause it: an open later post that names a worker
+    holds that worker (the idle fact `later`), for as long as the post is open, which for one
+    that repeats is until it is cancelled.
     `later_cancelled` (by
     `system`) and a `[later]` post in `#general` that wakes the human are one transaction; the post
     names the later post, its thread and the reason, and not its text, which may be of a thread
