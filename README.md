@@ -784,6 +784,7 @@ npm run tauri build -- --debug --no-bundle     # once; needs the Tauri system pa
 ./src-tauri/target/debug/daemon-app            # with the daemon running
 npm start                                      # or: starts the daemon if needed, then the window
 npm run e2e                                    # the window tests itself against the running daemon
+DAEMON_APP_E2E_AT=0,200 npm run e2e            # the same, with the test window moved there (another screen, say; needs xdotool)
 ```
 
 In the board list, **Archive** (top bar) puts the open board away; Ctrl+click picks several boards
