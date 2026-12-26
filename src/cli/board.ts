@@ -586,13 +586,6 @@ const STATE_LETTERS = { added: "A", changed: "M", deleted: "D", renamed: "R" } a
 /** A path on one line: one that holds a newline or another control character is quoted. */
 const pathText = (path: string): string => (/[\x00-\x1f\x7f]/.test(path) ? JSON.stringify(path) : path);
 
-/** A day in local time, `YYYY-MM-DD`: the day the person reading it had, not UTC's. */
-function localDay(ms: number): string {
-  const d = new Date(ms);
-  const two = (n: number): string => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
-}
-
 /** `daemon board changes`, as lines: the branch, its commits, its files and the totals. */
 export function renderChanges(c: Result<"board.changes">): string[] {
   const head = `@${c.handle}  ${c.branch}`;
