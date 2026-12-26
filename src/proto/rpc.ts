@@ -320,6 +320,25 @@ function boardMethods() {
         files_more: CountSchema,
       }),
     },
+    /** The diff of one file that `board.changes` finds, `path` as it is there: see `FileDiff` in `src/board/changes.ts`. */
+    "board.diff": {
+      params: z.looseObject({ board: BoardIdSchema, handle: HandleSchema, path: z.string() }),
+      result: z.looseObject({
+        handle: HandleSchema,
+        branch: z.string(),
+        elsewhere: z.string().nullable(),
+        target: z.string(),
+        path: z.string(),
+        /** The path it had before; only for "renamed". */
+        from: z.string().optional(),
+        state: z.enum(["added", "changed", "deleted", "renamed"]),
+        /** `hunks` is then empty. */
+        binary: z.boolean(),
+        hunks: z.array(z.looseObject({ header: z.string(), lines: z.array(z.looseObject({ kind: z.enum(["context", "added", "removed", "note"]), text: z.string() })) })),
+        /** The diff was longer than the limit and stops early; with no hunks, the file is too large to show any of it. */
+        cut: z.boolean(),
+      }),
+    },
     /** Sets the board's budget in micro-dollars, or takes it away (null). A board held at its budget goes on when it is raised. */
     "board.budget": {
       params: z.looseObject({ board: BoardIdSchema, usd_micros: z.number().int().positive().nullable() }),

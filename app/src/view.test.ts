@@ -1,9 +1,10 @@
 /** Phase I: the app's pure helpers (what the diary and panels show). */
 import { describe, expect, it } from "vitest";
-import type { AttentionItem, BoardLedger, BranchChanges, BranchView, ChangedFile, JobView, LedgerRun, LedgerTotals } from "./api.ts";
+import type { AttentionItem, BoardLedger, BranchChanges, BranchView, ChangedFile, FileDiff, JobView, LedgerRun, LedgerTotals } from "./api.ts";
 import {
   ago,
   alreadyEnded,
+  askAbout,
   attentionByBoard,
   attentionLine,
   attentionNote,
@@ -21,6 +22,8 @@ import {
   count,
   crumbs,
   defaultWake,
+  diffStays,
+  diffView,
   duration,
   earlier,
   filterFolders,
@@ -599,7 +602,7 @@ describe("the Branches tab", () => {
       elsewhere: null,
       commits: [{ sha: "0123456", subject: "Add a cart" }],
       moreCommits: null,
-      files: [{ letter: "M", tone: "plain", path: "a.ts", lines: "+3 −1", uncommitted: false, hover: "changed, committed: a.ts" }],
+      files: [{ letter: "M", tone: "plain", file: "a.ts", path: "a.ts", lines: "+3 −1", uncommitted: false, hover: "changed, committed: a.ts" }],
       moreFiles: null,
     });
     const rows = changesView({
@@ -621,6 +624,42 @@ describe("the Branches tab", () => {
     const cut = changesView({ ...changes, commits_more: 1, files: [{ ...file, uncommitted: true }], files_more: 12 });
     expect([cut.total, cut.uncommitted, cut.moreCommits, cut.moreFiles]).toEqual(["2 commits · 13 files", "1 of those listed not committed", "and 1 more commit", "and 12 more files"]);
     expect(changesView({ ...changes, commits: [], files: [] }).total).toBe("Nothing differs from main.");
+  });
+
+  it("words a file's diff: each hunk's header, its lines with their signs, and a note", () => {
+    const d: FileDiff = { handle: "w1", branch: "daemon/b1-w1", elsewhere: null, target: "main", path: "a.ts", state: "changed", binary: false, hunks: [], cut: false };
+    const hunks: FileDiff["hunks"] = [
+      { header: "@@ -1,2 +1,2 @@ f()", lines: [{ kind: "context", text: "" }, { kind: "removed", text: "-- a" }, { kind: "added", text: "\tb" }] },
+      { header: "@@ -9 +9 @@", lines: [{ kind: "note", text: "No newline at end of file" }] },
+    ];
+    expect(diffView({ ...d, hunks })).toEqual({
+      rows: [
+        { kind: "header", text: "@@ -1,2 +1,2 @@ f()" },
+        { kind: "context", text: " " },
+        { kind: "removed", text: "--- a" },
+        { kind: "added", text: "+\tb" },
+        { kind: "header", text: "@@ -9 +9 @@" },
+        { kind: "note", text: "\\ No newline at end of file" },
+      ],
+      note: null,
+    });
+    expect(diffView({ ...d, hunks, cut: true })).toMatchObject({ rows: { length: 6 }, note: "the diff is longer than is shown" });
+    expect(diffView({ ...d, cut: true })).toEqual({ rows: [], note: "the diff is longer than is shown" });
+    expect(diffView({ ...d, binary: true })).toEqual({ rows: [], note: "binary file" });
+    expect(diffView(d)).toEqual({ rows: [], note: "no lines to show" });
+  });
+
+  it("keeps an open diff while its file is in the list", () => {
+    const file: ChangedFile = { path: "new.ts", from: "old.ts", state: "renamed", added: 0, removed: 0, committed: true, uncommitted: false };
+    const changes: BranchChanges = { handle: "w1", branch: "b", elsewhere: null, target: "main", commits: [], commits_more: 0, files: [file], files_more: 0 };
+    expect(["new.ts", "old.ts", "gone.ts"].map((p) => diffStays(p, changes))).toEqual([true, false, false]);
+  });
+
+  it("starts a question about a file after what the composer holds, on a line of its own", () => {
+    const line = "About `src/a b.ts` on your branch: ";
+    expect(askAbout("", "src/a b.ts")).toBe(line);
+    expect(askAbout("Hello", "src/a b.ts")).toBe(`Hello\n${line}`);
+    expect(askAbout("Hello\n", "src/a b.ts")).toBe(`Hello\n${line}`);
   });
 
   it("puts the branches that hold work first, each group in the order the daemon gave", () => {

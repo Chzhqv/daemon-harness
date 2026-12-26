@@ -5,11 +5,11 @@
  */
 import "./style.css";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Daemon, loadConnection, RpcError, type AttentionItem, type BoardGet, type BoardInfo, type BoardLedger, type BranchChanges, type BranchView, type Connection, type JobLog, type JobView, type LaterInfo, type LinkState, type LiveNote, type MemberInfo, type PostView, type SearchResult } from "./api.ts";
+import { Daemon, loadConnection, RpcError, type AttentionItem, type BoardGet, type BoardInfo, type BoardLedger, type BranchChanges, type BranchView, type Connection, type FileDiff, type JobLog, type JobView, type LaterInfo, type LinkState, type LiveNote, type MemberInfo, type PostView, type SearchResult } from "./api.ts";
 import { $, h } from "./dom.ts";
 import { pickFolder } from "./folders.ts";
-import { branchesPanel, costPanel, jobsPanel, put, tabBar, type BranchesRead, type JobsRead, type LedgerRead, type OpenChanges, type OpenLog } from "./panels.ts";
-import { alreadyEnded, attentionByBoard, awaitsRemoval, BRANCH_SETTLE_MS, BRANCH_SETTLE_READS, changesStay, attentionLine, attentionNote, baseName, clock, count, ledgerDue, logAfterRead, LOG_LINES, nowNote, postsWaiting, replyWake, runningJobs, runOpen, type NowNote, seenThrough, selectClick, type Tab, tokensOf, costOf, defaultWake, modelLabel, money, traceLines, windowTitle } from "./view.ts";
+import { branchesPanel, costPanel, jobsPanel, put, tabBar, type BranchesRead, type JobsRead, type LedgerRead, type Lists, type OpenChanges, type OpenDiff, type OpenLog } from "./panels.ts";
+import { alreadyEnded, askAbout, attentionByBoard, awaitsRemoval, BRANCH_SETTLE_MS, BRANCH_SETTLE_READS, changesStay, diffStays, attentionLine, attentionNote, baseName, clock, count, ledgerDue, logAfterRead, LOG_LINES, nowNote, postsWaiting, replyWake, runningJobs, runOpen, type NowNote, seenThrough, selectClick, type Tab, tokensOf, costOf, defaultWake, modelLabel, money, traceLines, windowTitle } from "./view.ts";
 import { ctrlKSearches, FOUND_MARK_MS, foundNote, foundWhere, highlight, moveChoice, SEARCH_SHOWN, SEARCH_WAIT_MS, searchText, slashSearches } from "./view.ts";
 import { dossierOf, feedStart, pinAction, pinChanges, pinnedLabel, postMarks, threadPosts, whereIs } from "./pins.ts";
 import { checkLater, laterRow, laterSetText, stripLabel, wakesText } from "./later.ts";
@@ -174,7 +174,7 @@ function layout(): void {
 
 function showLink(s: LinkState): void {
   state.link = s;
-  if (s === "open") canListChanges = true; // it may be another daemon than before
+  if (s === "open") can = { changes: true, diff: true }; // it may be another daemon than before
   const el = document.getElementById("link");
   if (el === null) return;
   el.className = `link ${s}`;
@@ -1196,18 +1196,20 @@ interface Tabs {
   changes: OpenChanges | null;
   /** Counts its reads, and its opening and closing: an answer to an earlier read is dropped. */
   changesRead: number;
+  /** The same for the diff open in that list. */
+  diffRead: number;
 }
 
-const noTabs = (): Tabs => ({ open: "members", running: 0, ledger: null, reading: false, worked: false, jobs: null, jobsRead: 0, log: null, sure: null, stopping: new Set(), branches: null, branchesReading: false, branchesOwed: false, branchesSettle: 0, changes: null, changesRead: 0 });
+const noTabs = (): Tabs => ({ open: "members", running: 0, ledger: null, reading: false, worked: false, jobs: null, jobsRead: 0, log: null, sure: null, stopping: new Set(), branches: null, branchesReading: false, branchesOwed: false, branchesSettle: 0, changes: null, changesRead: 0, diffRead: 0 });
 let tabs = noTabs();
-/** False once the daemon has answered that it does not know `board.changes`: an older one. */
-let canListChanges = true;
+/** What the daemon can list: false once it has answered that it does not know the method, as an older one does. */
+let can: Lists = { changes: true, diff: true };
 let costTimer: number | undefined;
 let branchTimer: number | undefined;
 let sureTimer: number | undefined;
 const costActions = { refresh: (): void => void readCost(true) };
 const jobActions = { log: toggleLog, stop: stopJob, refreshLog: (job: number): void => void readLog(job) };
-const branchActions = { changes: toggleChanges, refresh: (): void => void readBranches(true), copy: (command: string): void => void copyCommand(command) };
+const branchActions = { changes: toggleChanges, diff: toggleDiff, ask: askMember, refresh: (): void => void readBranches(true), copy: (command: string): void => void copyCommand(command) };
 
 /** A newly opened board starts on Members, with nothing of the board before it. */
 function closeTabs(): void {
@@ -1257,7 +1259,7 @@ function renderTabs(): void {
       : tabs.open === "jobs"
         ? jobsPanel(tabs.jobs, tabs.log, tabs, jobActions)
         : tabs.open === "branches"
-          ? branchesPanel(tabs.branches, tabs.branchesReading, tabs.changes, canListChanges, branchActions)
+          ? branchesPanel(tabs.branches, tabs.branchesReading, tabs.changes, can, branchActions)
           : [],
   );
 }
@@ -1309,7 +1311,7 @@ function toggleChanges(handle: string): void {
   tabs.changesRead++; // an answer still on its way is for a list that is closed now
   if (tabs.changes?.handle === handle) tabs.changes = null;
   else {
-    tabs.changes = { handle, data: null, error: null };
+    tabs.changes = { handle, data: null, error: null, diff: null };
     void readChanges(handle);
   }
   renderTabs();
@@ -1321,16 +1323,68 @@ async function readChanges(handle: string): Promise<void> {
   const read = ++mine.changesRead;
   let shown: OpenChanges | null;
   try {
-    shown = { handle, data: await daemon.call<BranchChanges>("board.changes", { board: state.boardId, handle }), error: null };
+    shown = { handle, data: await daemon.call<BranchChanges>("board.changes", { board: state.boardId, handle }), error: null, diff: null };
   } catch (err) {
     if (err instanceof RpcError && err.code === METHOD_NOT_FOUND) {
-      canListChanges = false;
+      can.changes = false;
       shown = null;
-    } else shown = { handle, data: null, error: err instanceof Error ? err.message : String(err) };
+    } else shown = { handle, data: null, error: err instanceof Error ? err.message : String(err), diff: null };
   }
   if (mine !== tabs || read !== mine.changesRead) return; // closed, or read again, meanwhile
+  // The diff that is open now, which may have been opened since the read began. It is read again
+  // with the list, and closes when its file is not in the list any more. A failed read of the list
+  // says nothing of the file, so the diff is there again with the list.
+  const diff = mine.changes?.diff ?? null;
+  if (shown !== null && diff !== null && (shown.data === null || diffStays(diff.path, shown.data))) shown.diff = diff;
   mine.changes = shown;
+  if (shown?.data != null && shown.diff !== null) void readDiff(shown.diff.path);
   renderTabs();
+}
+
+/** A click on a file of the open list: opens its diff, in place of another file's, or closes it. */
+function toggleDiff(path: string): void {
+  if (tabs.changes === null) return;
+  tabs.diffRead++; // an answer still on its way is for a diff that is closed now
+  if (tabs.changes.diff?.path === path) tabs.changes.diff = null;
+  else {
+    tabs.changes.diff = { path, data: null, error: null };
+    void readDiff(path);
+  }
+  renderTabs();
+}
+
+/** Reads the diff open in the list of changes. What was read before stays until the answer. */
+async function readDiff(path: string): Promise<void> {
+  const mine = tabs;
+  const handle = mine.changes?.handle;
+  const read = ++mine.diffRead;
+  let shown: OpenDiff | null;
+  try {
+    shown = { path, data: await daemon.call<FileDiff>("board.diff", { board: state.boardId, handle, path }), error: null };
+  } catch (err) {
+    if (err instanceof RpcError && err.code === METHOD_NOT_FOUND) {
+      can.diff = false;
+      shown = null;
+    } else shown = { path, data: null, error: err instanceof Error ? err.message : String(err) };
+  }
+  // Closed, or read again, meanwhile; or the whole list closed, or gave way to another card's.
+  if (mine !== tabs || read !== mine.diffRead || mine.changes === null || mine.changes.handle !== handle) return;
+  // The list may have been read again meanwhile, and the file be gone from it.
+  if (mine.changes.diff?.path !== path) return;
+  mine.changes.diff = shown;
+  renderTabs();
+}
+
+/** Starts a question to a member about a file: in the composer, with the member among those it wakes. Sends nothing. */
+function askMember(handle: string, path: string): void {
+  const box = $<HTMLTextAreaElement>("#compose-text");
+  if (box.disabled) return toast(box.placeholder, "info"); // an archived board: it says to restore it
+  box.value = askAbout(box.value, path);
+  state.wake.add(handle);
+  renderWakeChips();
+  box.focus();
+  box.setSelectionRange(box.value.length, box.value.length);
+  box.scrollTop = box.scrollHeight;
 }
 
 /** Puts a branch's merge command on the clipboard, for the human to run in a shell. */

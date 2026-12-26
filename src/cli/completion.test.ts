@@ -262,7 +262,7 @@ describe("the bash script", () => {
     ["daemon notify ", ["test"]],
     ["daemon recap --", ["--hours", "--board", "--json"]],
     ["daemon daemon ", ["run", "status", "stop", "restart", "upgrade"]],
-    ["daemon board ", ["new", "list", "archive", "restore", "show", "watch", "wait", "cost", "usage", "export", "branches", "changes", "budget", "pin", "unpin", "thread"]],
+    ["daemon board ", ["new", "list", "archive", "restore", "show", "watch", "wait", "cost", "usage", "export", "branches", "changes", "diff", "budget", "pin", "unpin", "thread"]],
     ["daemon board export ", BOARDS],
     ["daemon board thread ", ["new", "rename", "archive"]],
     ["daemon member ", ["add", "retire"]],

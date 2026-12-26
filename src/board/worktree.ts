@@ -34,6 +34,19 @@ export function git(cwd: string, args: string[]): Promise<{ ok: boolean; out: st
   });
 }
 
+/**
+ * Runs git in `cwd` for output that may be long: at most its first `most` bytes come back, as they are
+ * (not trimmed), and git is stopped there. `whole`: that was all of it.
+ */
+export function gitStart(cwd: string, args: string[], most: number): Promise<{ ok: boolean; out: string; whole: boolean; err: string }> {
+  return new Promise((done) => {
+    execFile("git", ["-C", cwd, ...args], { timeout: GIT_TIMEOUT_MS, maxBuffer: most, encoding: "buffer" }, (error, stdout, stderr) => {
+      const whole = error?.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
+      done({ ok: error === null || !whole, out: stdout.toString("utf8"), whole, err: stderr.toString("utf8").trim() || (error?.message ?? "") });
+    });
+  });
+}
+
 /** The top level of the git repository containing `dir`, or null. */
 export async function repoRoot(dir: string): Promise<string | null> {
   const r = await git(dir, ["rev-parse", "--show-toplevel"]);

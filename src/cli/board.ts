@@ -586,22 +586,28 @@ const STATE_LETTERS = { added: "A", changed: "M", deleted: "D", renamed: "R" } a
 /** A path on one line: one that holds a newline or another control character is quoted. */
 const pathText = (path: string): string => (/[\x00-\x1f\x7f]/.test(path) ? JSON.stringify(path) : path);
 
+/** Said when the member switched its worktree away from its branch: what follows is the worktree's. */
+const elsewhereLines = (c: { branch: string; elsewhere: string | null }): string[] =>
+  c.elsewhere === null ? [] : [`the worktree is on ${oneLine(c.elsewhere)}, not on ${c.branch}: this is what the worktree holds, and merging ${c.branch} does not bring it`];
+
+/** A changed file on one line: its state's letter, its line counts and its path. */
+function changedFile(f: Pick<Result<"board.changes">["files"][number], "path" | "from" | "state" | "added" | "removed">): string {
+  // A file with no count of its own lines, but with one of those removed, is too large to count.
+  const lines = f.added !== null ? `+${f.added} -${f.removed ?? 0}` : f.removed === null ? "binary" : "not counted";
+  return `${STATE_LETTERS[f.state]}  ${lines}  ${f.from !== undefined ? `${pathText(f.from)} -> ` : ""}${pathText(f.path)}`;
+}
+
 /** `daemon board changes`, as lines: the branch, its commits, its files and the totals. */
 export function renderChanges(c: Result<"board.changes">): string[] {
   const head = `@${c.handle}  ${c.branch}`;
-  // The member switched its worktree away from its branch: what follows is the worktree's.
-  const elsewhere = c.elsewhere === null ? [] : [`the worktree is on ${oneLine(c.elsewhere)}, not on ${c.branch}: this is what the worktree holds, and merging ${c.branch} does not bring it`];
+  const elsewhere = elsewhereLines(c);
   if (c.commits.length === 0 && c.files.length === 0) return [`${head}  nothing differs from ${c.target}`, ...elsewhere];
   const out = [`${head}  into ${c.target}`, ...elsewhere];
   if (c.commits.length > 0) out.push("commits:");
   for (const k of c.commits) out.push(`  ${k.sha.slice(0, 7)}  ${localDay(k.at_ms)}  ${oneLine(k.subject)}`);
   if (c.commits_more > 0) out.push(`  and ${c.commits_more} more commit(s)`);
   if (c.files.length > 0) out.push("files:");
-  for (const f of c.files) {
-    // A file with no count of its own lines, but with one of those removed, is too large to count.
-    const lines = f.added !== null ? `+${f.added} -${f.removed ?? 0}` : f.removed === null ? "binary" : "not counted";
-    out.push(`  ${STATE_LETTERS[f.state]}  ${lines}  ${f.from !== undefined ? `${pathText(f.from)} -> ` : ""}${pathText(f.path)}${f.uncommitted ? "  (uncommitted)" : ""}`);
-  }
+  for (const f of c.files) out.push(`  ${changedFile(f)}${f.uncommitted ? "  (uncommitted)" : ""}`);
   if (c.files_more > 0) out.push(`  and ${c.files_more} more file(s)`);
   const sum = (key: "added" | "removed"): number => c.files.reduce((n, f) => n + (f[key] ?? 0), 0);
   const uncommitted = c.files.filter((f) => f.uncommitted).length;
@@ -617,6 +623,34 @@ export async function boardChanges(paths: StatePaths, opts: { board: BoardId; ha
     const changes = await client.call("board.changes", { board: opts.board, handle: opts.handle });
     if (opts.json) output.out(JSON.stringify(changes));
     else for (const line of renderChanges(changes)) output.out(line);
+    return 0;
+  });
+}
+
+/** What a diff's line starts with, in a unified diff. */
+const DIFF_SIGNS = { context: " ", added: "+", removed: "-", note: "\\ " } as const;
+
+/** `daemon board diff`, as lines: the file, then its hunks as a unified diff. */
+export function renderDiff(d: Result<"board.diff">): string[] {
+  const count = (kind: "added" | "removed"): number => d.hunks.reduce((n, k) => n + k.lines.filter((l) => l.kind === kind).length, 0);
+  // Of a diff that was cut the lines shown are not all the file's, so they are not counted: the
+  // sum would read as the file's, beside the one `daemon board changes` prints.
+  const counts = d.binary ? { added: null, removed: null } : d.cut ? { added: null, removed: 0 } : { added: count("added"), removed: count("removed") };
+  return [
+    changedFile({ path: d.path, from: d.from, state: d.state, ...counts }),
+    ...elsewhereLines(d),
+    ...(d.binary ? ["(binary)"] : []),
+    ...d.hunks.flatMap((k) => [k.header, ...k.lines.map((l) => `${DIFF_SIGNS[l.kind]}${l.text}`)]),
+    ...(d.cut ? ["(cut: the diff is longer)"] : []),
+  ];
+}
+
+/** `daemon board diff`: one file's diff on a member's branch and worktree. */
+export async function boardDiff(paths: StatePaths, opts: { board: BoardId; handle: string; path: string; json: boolean }, output: Output): Promise<number> {
+  return withDaemon(paths, output, 2, async ({ client }) => {
+    const diff = await client.call("board.diff", { board: opts.board, handle: opts.handle, path: opts.path });
+    if (opts.json) output.out(JSON.stringify(diff));
+    else for (const line of renderDiff(diff)) output.out(line);
     return 0;
   });
 }

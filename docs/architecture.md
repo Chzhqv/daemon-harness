@@ -66,6 +66,7 @@ Rules everything else follows:
 |             | `attention.ts`                                                   | **What waits for the human** on a board: unanswered posts that woke them, members on hold    |
 |             | `recap.ts`                                                       | **The recap**: what a board did in a window of time and its state now, read from its log and the window's trace rows |
 |             | `changes.ts` | What a member's branch and worktree changed: commits and files, read from git for `board.changes` |
+|             | `changes.ts` | What a member's branch and worktree changed: commits and files, read from git for `board.changes`, and one file's diff for `board.diff` |
 | | `sql.ts` | **board_sql**: read-only SQL over one board, in a worker thread with a time limit |
 | | `search.ts` | **Search**: a searched text as the pattern SQLite is given, and the one-line snippet of a post around the match |
 |             | `subscription.ts`                                                | **LogPump**: gapless live streaming of events to clients                                      |
@@ -89,10 +90,10 @@ methods as the CLI, over the network door.
 | `app/src-tauri/src/main.rs` | Tauri 2 shell: opens the window; `connection` (reads `[server] http` and the token file), `list_dirs` (folders for the picker) and `e2e_report` (self-test only) |
 | `app/src/api.ts` | `Daemon`: calls over `POST /rpc`; live views over one WebSocket, each resuming from its last seq after a reconnect |
 | `app/src/main.ts`, `style.css` | The screens: what waits for the human ("Waiting for you", with its count in the window's title), boards, threads, feed, composer with wake chips, later posts (dialog and strip), members (add, retire), a member's live diary; the right column's open tab, and the calls and timers that read the Cost, Jobs and Branches tabs; the search field and its results |
-| `app/src/panels.ts` | The right column's tab bar and its Cost, Jobs and Branches tabs, built from what `board.cost`, `job.list`, `job.read`, `board.branches` and `board.changes` returned; `put` brings the column up to date in place, changing only what differs (unit-tested against a stand-in for the DOM) |
+| `app/src/panels.ts` | The right column's tab bar and its Cost, Jobs and Branches tabs, built from what `board.cost`, `job.list`, `job.read`, `board.branches`, `board.changes` and `board.diff` returned; `put` brings the column up to date in place, changing only what differs (unit-tested against a stand-in for the DOM) |
 | `app/src/folders.ts` | The folder picker: walk folders, filter, choose |
 | `app/src/dom.ts` | The tiny `h()` element helper the screens share |
-| `app/src/view.ts` | Pure helpers: trace events as plain lines, cost, model labels, default wake, breadcrumbs, list multi-select; for what waits for the human: an item's line, "ago", the count per board, the `through` per board of "Seen all", who an answer to a waiting post wakes, the window title; a board's ledger and jobs as the Cost and Jobs tabs word them: durations, shares, the order, the cut at 50, a job's state, a log's end; a member's branch, and what it changed, as the Branches tab words them; the search's marks in a snippet and its arrow keys (unit-tested) |
+| `app/src/view.ts` | Pure helpers: trace events as plain lines, cost, model labels, default wake, breadcrumbs, list multi-select; for what waits for the human: an item's line, "ago", the count per board, the `through` per board of "Seen all", who an answer to a waiting post wakes, the window title; a board's ledger and jobs as the Cost and Jobs tabs word them: durations, shares, the order, the cut at 50, a job's state, a log's end; a member's branch, what it changed and one file's diff, as the Branches tab words them, and the question about a file that goes into the composer; the search's marks in a snippet and its arrow keys (unit-tested) |
 | `app/src/pins.ts` | Pure helpers for a post's marks and the dossier: what a `posted` or `pin_changed` event changes in the loaded posts (the fold's rules; its test holds them to `BoardFold` over one history), which posts are the dossier, where a thread's feed starts, where a post can be shown (unit-tested) |
 | `app/src/later.ts` | Pure helpers for later posts: durations and local times by the CLI's rules, the check of the dialog's fields, the strip's label and rows (unit-tested) |
 | `app/scripts/start.sh` | `npm start`: starts the daemon if needed, then the window |
@@ -1458,6 +1459,22 @@ Look inside with `sqlite3 ~/.local/state/daemon-harness/daemon.db`, for example:
   `-z`. An unknown member is `ENOTFOUND`; one with no worktree, one whose worktree and branch are both
   gone, and a git that fails are `EINVALID`. The CLI prints it (`daemon board changes`), and the app's
   Branches tab opens it in a card.
+- **One file's diff** (`changes.ts`). `board.diff {board, handle, path}` gives the diff of one of those
+  files, from the same merge base to what the worktree holds now, committed or not (with the folder
+  gone, to the branch's tip): `state`, `from` for a renamed file, and `hunks` with three lines of
+  context, each line `context`, `added`, `removed` or a `note` ("No newline at end of file"). It is
+  refused like `board.changes`, and `path` must be the exact name of a file that differs, one past the
+  200 listed too; anything else is `EINVALID` ("… does not differ on <branch>"). So no file outside
+  the worktree is read, by `..`, an absolute path or a link: a link's diff is the path it points to.
+  Git is given the name as `:(literal)`, so no character in it is a pattern. An untracked file is read
+  and shown as all added. At most 2000 lines (hunk headers among them) and 256 KiB come back, and
+  `cut` says that there is more; a line over 2000 characters ends in an ellipsis. A binary file has
+  `binary` and no hunks; an untracked text file over 1 MB has no hunks and `cut`. An empty file, a new
+  name or mode alone and a repository inside the worktree have no hunks and neither mark. A file
+  whose name is not UTF-8 is listed with U+FFFD in its name and its diff is refused (`EINVALID`):
+  git could not be asked for it by that name. It writes nothing, no index either. The CLI prints it
+  as a unified diff (`daemon board diff`), with the file's line counts in its first line unless the
+  diff was cut ("not counted"), and the app opens it under the file's row.
 
 ### Budget and run cap (`board.ts`, `slots.ts`)
 
@@ -1821,6 +1838,7 @@ and runs the real `cat`. The setting is off by default, so no other test's daemo
 | Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.recap`, `board.budget`, `board.branches` |
 | Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.later`, `board.laters`, `board.later_cancel`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.budget`, `board.branches` |
 | Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.budget`, `board.branches`, `board.changes` |
+| Boards  | `board.create`, `board.list`, `board.get`, `board.post`, `board.pin`, `board.thread`, `board.events`, `board.subscribe`, `board.unsubscribe`, `board.archive`, `board.restore`, `board.cost`, `board.budget`, `board.branches`, `board.changes`, `board.diff` |
 | Members | `member.add`, `member.retire`, `member.tool` (member token only)                                                          |
 | Jobs    | `job.list`, `job.read`, `job.stop` (the human's job control, section 7)                                                   |
 | Traces  | `trace.events`, `trace.subscribe`                                                                                         |
@@ -1913,7 +1931,7 @@ check, timed on the monotonic clock):
 daemon daemon run | status [--json] | stop [--force] | restart [--force] | upgrade [--now] [--wait <s>] [--always]
 daemon board new [--cwd <dir>] [--model <id>] [--driver daemon|claude] [--title <t>] [--no-lead] [--] ["<first message>"]
 daemon board list | show <board> | watch <board> | wait <board> | cost <board> | branches <board> [--json]
-daemon board changes <board> <handle> [--json]
+daemon board changes <board> <handle> [--json]  ·  daemon board diff <board> <handle> <path> [--json]
 daemon board budget <board> [<usd>|none]
 daemon board usage [--days <n>] [--json]     # tokens and cost over every board: by driver, model, board, day and what started the run
 daemon notify test     # runs `[notify] command` once with a made-up notice, in front of the human
@@ -2657,3 +2675,4 @@ Newest last. Add a line here (and update the sections above) whenever a feature 
 | 2026-12-25 | The desktop app's right column has a fourth tab, `Branches`: what `board.branches` returns, the members' worktrees and branches that are still there, those with commits to merge or files to commit first, with the merge command to copy. Read when the tab opens, on Refresh and when a member is added or retired. No daemon change |
 | 2026-12-25 | A retire tries again to remove the worktree of every retired member of the board, not only of the members it retired: one that was merged since an earlier retire goes at the next retire, as the `[worktree]` post says. Before, only a daemon start tried again |
 | 2026-12-25 | `daemon board changes <board> <handle>` (RPC `board.changes`) lists what a member's branch and worktree changed: the commits not in the main checkout's branch and each file with its state, its lines added and removed and whether it is uncommitted. It reads git and writes nothing. In the desktop app's Branches tab, a card with work has a **Changes** button that opens the same list in the card. The parsing is in the new `src/board/changes.ts` |
+| 2026-12-25 | `daemon board diff <board> <handle> <path>` (RPC `board.diff`) shows the diff of one file that `daemon board changes` lists, from the merge base to what the worktree holds, at most 2000 lines and 256 KiB. The path must be a file that differs, so nothing outside the worktree is read. It writes nothing. In the desktop app's **Changes** list a click on a file opens its diff under the row, and **Ask @member** there starts a question about it in the composer |

@@ -2,7 +2,7 @@
  * Pure helpers for what the app shows: no DOM, no Tauri, so they are tested on their own.
  */
 import type { AttentionItem } from "./api.ts";
-import type { BoardInfo, BoardLedger, BranchChanges, BranchView, ChangedFile, JobLog, JobView, LedgerRun } from "./api.ts";
+import type { BoardInfo, BoardLedger, BranchChanges, BranchView, ChangedFile, FileDiff, JobLog, JobView, LedgerRun } from "./api.ts";
 
 export type TraceLineKind = "run" | "context" | "model" | "call" | "result" | "error" | "note";
 
@@ -745,6 +745,8 @@ export interface FileRow {
   /** A, M, D or R, as git and `daemon board changes` have it. */
   letter: string;
   tone: Tone;
+  /** The path as the daemon has it, to ask for the file's diff. */
+  file: string;
   /** The path; a renamed file's as "old → new". */
   path: string;
   /** "+3 −1", "binary", or "not counted". */
@@ -784,6 +786,7 @@ function fileRow(f: ChangedFile): FileRow {
   const where = f.uncommitted ? (f.committed ? "committed, with more changes not committed" : "not committed") : "committed";
   return {
     ...FILE_STATES[f.state],
+    file: f.path,
     path,
     lines: f.added !== null ? `+${f.added} −${f.removed ?? 0}` : f.removed === null ? "binary" : "not counted",
     uncommitted: f.uncommitted,
@@ -809,6 +812,37 @@ export function changesView(c: BranchChanges): ChangesView {
 /** Whether the list open under `handle`'s card stays after the branches were read again: its card is there and still has changes. */
 export function changesStay(handle: string, branches: readonly BranchView[]): boolean {
   return branches.some((b) => b.handle === handle && holdsWork(b));
+}
+
+/** One line of an open diff: a hunk's header, or a line with the sign it has in a unified diff. */
+export interface DiffRow {
+  kind: "header" | "context" | "added" | "removed" | "note";
+  text: string;
+}
+
+/** What `board.diff` returned, as the block under a file's row shows it. */
+export interface DiffView {
+  rows: DiffRow[];
+  /** Why there are no rows, or that they are not all. Null: nothing to say. */
+  note: string | null;
+}
+
+const DIFF_SIGNS = { context: " ", added: "+", removed: "-", note: "\\ " } as const;
+
+export function diffView(d: FileDiff): DiffView {
+  const rows = d.hunks.flatMap((k): DiffRow[] => [{ kind: "header", text: k.header }, ...k.lines.map((l) => ({ kind: l.kind, text: `${DIFF_SIGNS[l.kind]}${l.text}` }))]);
+  // Neither binary nor cut, and no rows: an empty file, or one with only a new name or mode.
+  return { rows, note: d.binary ? "binary file" : d.cut ? "the diff is longer than is shown" : rows.length === 0 ? "no lines to show" : null };
+}
+
+/** Whether the diff open under a file's row stays after the list was read again: the file still differs. */
+export function diffStays(path: string, changes: BranchChanges): boolean {
+  return changes.files.some((f) => f.path === path);
+}
+
+/** What the composer holds once a member is asked about a file: `held`, then the start of a question on a line of its own. */
+export function askAbout(held: string, path: string): string {
+  return `${held}${held === "" || held.endsWith("\n") ? "" : "\n"}About \`${path}\` on your branch: `;
 }
 
 /** The line above the rows: "3 branches · 2 with work to merge or commit · 340 MB on disk". */

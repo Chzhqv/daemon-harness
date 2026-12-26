@@ -33,6 +33,7 @@ const specMethods = [
   "board.seen",
   "board.branches",
   "board.changes",
+  "board.diff",
   "board.restore",
   "board.get",
   "board.post",
