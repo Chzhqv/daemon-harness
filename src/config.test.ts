@@ -226,6 +226,15 @@ effort = "minimal"
     expect(loadConfig(paths).claude).toEqual({});
   });
 
+  it("reads cache_ttl as 5m or 1h and refuses anything else", async () => {
+    await writeConfig('[drivers.claude]\ncache_ttl = "5m"\n');
+    expect(loadConfig(paths).claude).toEqual({ cacheTtl: "5m" });
+    await writeConfig('[drivers.claude]\ncache_ttl = "1h"\n');
+    expect(loadConfig(paths).claude).toEqual({ cacheTtl: "1h" });
+    await writeConfig('[drivers.claude]\ncache_ttl = "10m"\n');
+    expect(() => loadConfig(paths)).toThrow(/cache_ttl/);
+  });
+
   it("reads the per-role session switches and code_mode; both roles are strict and lean unless set", async () => {
     await writeConfig(`
 [drivers.claude]

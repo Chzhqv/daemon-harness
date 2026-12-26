@@ -292,6 +292,7 @@ lead = false      # worker = false for workers
   ```toml
   [drivers.claude]
   code_mode = true                    # default: tools are called from scripts
+  cache_ttl = "5m"                    # "5m" or "1h"; unset: Claude Code's own choice (see below)
 
   [drivers.claude.strict_tools]       # the short tool list
   lead = false                        # default true: the lead gets every Claude Code tool but the team tools
@@ -301,6 +302,13 @@ lead = false      # worker = false for workers
   lead = false                        # default true: the lead gets your own plugins, skills and hooks back
   worker = true                       # default
   ```
+
+  `cache_ttl` sets how long the prompt cache keeps a member's conversation
+  (`CLAUDE_CODE_PROMPT_CACHE_TTL`). On a Claude subscription Claude Code asks for one hour, and
+  an hour's cache writes are charged at a higher rate than five minutes'. `"5m"` is cheaper for
+  members whose runs have no pause longer than five minutes between two model calls; after a
+  longer pause (a long command, a member woken again later) the whole conversation is written to
+  the cache again, which costs more than the hour would have. Unset, the daemon passes nothing.
 
 - `AGENTS.md` reaches every Claude Code member: the daemon sends the project's `AGENTS.md` files
   (from the project root down to the member's folder, each cut at 20,000 bytes) in the member's

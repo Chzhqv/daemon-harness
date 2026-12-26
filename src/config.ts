@@ -91,6 +91,8 @@ export interface ClaudeDriverConfig {
   leanSession?: { lead?: boolean; worker?: boolean };
   /** `code_mode`: whether members run with Claude Code's Code Mode (tools called from scripts). Default on. */
   codeMode?: boolean;
+  /** `cache_ttl`: how long Claude Code asks the prompt cache to keep a member's conversation, "5m" or "1h". Unset: Claude Code's own choice. */
+  cacheTtl?: "5m" | "1h";
   /** `[drivers.claude.deny_daemon_files]`: whether a lead, and a worker, get the deny rules for the daemon's own files. Both on unless set. */
   denyDaemonFiles?: { lead?: boolean; worker?: boolean };
   /** `resume_after_limit`: a member held at a usage limit runs again by itself once the limit resets. Default on. */
@@ -226,6 +228,7 @@ const FileSchema = z.object({
           strict_tools: z.object({ lead: z.boolean().optional(), worker: z.boolean().optional() }).optional(),
           lean_session: z.object({ lead: z.boolean().optional(), worker: z.boolean().optional() }).optional(),
           code_mode: z.boolean().optional(),
+          cache_ttl: z.enum(["5m", "1h"]).optional(),
           resume_after_limit: z.boolean().optional(),
         })
         .optional(),
@@ -314,6 +317,7 @@ export function loadConfig(paths: StatePaths): Config {
       ...(claude.strict_tools !== undefined ? { strictTools: perRole(claude.strict_tools) } : {}),
       ...(claude.lean_session !== undefined ? { leanSession: perRole(claude.lean_session) } : {}),
       ...(claude.code_mode !== undefined ? { codeMode: claude.code_mode } : {}),
+      ...(claude.cache_ttl !== undefined ? { cacheTtl: claude.cache_ttl } : {}),
       ...(claude.resume_after_limit !== undefined ? { resumeAfterLimit: claude.resume_after_limit } : {}),
     };
   }

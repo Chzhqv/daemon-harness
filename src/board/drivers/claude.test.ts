@@ -162,6 +162,18 @@ describe("claudeArgs", () => {
     expect(claudeArgs({ permissionMode: "default", allowedTools: [], systemPrompt: "P" })).not.toContain("--model");
   });
 
+  it("passes Code Mode and the cache's lifetime in one --settings env block, and no --settings when neither is set", () => {
+    const base = { permissionMode: "default", allowedTools: [], systemPrompt: "P" } as const;
+    const settings = (a: string[]): unknown => JSON.parse(a[a.indexOf("--settings") + 1]!);
+    expect(claudeArgs(base)).not.toContain("--settings");
+    expect(claudeArgs({ ...base, codeMode: false })).not.toContain("--settings");
+    expect(settings(claudeArgs({ ...base, codeMode: true }))).toEqual({ env: { CLAUDE_CODE_EXPERIMENTAL_CODE_MODE: "1" } });
+    expect(settings(claudeArgs({ ...base, cacheTtl: "5m" }))).toEqual({ env: { CLAUDE_CODE_PROMPT_CACHE_TTL: "5m" } });
+    const both = claudeArgs({ ...base, codeMode: true, cacheTtl: "1h" });
+    expect(settings(both)).toEqual({ env: { CLAUDE_CODE_EXPERIMENTAL_CODE_MODE: "1", CLAUDE_CODE_PROMPT_CACHE_TTL: "1h" } });
+    expect(both.filter((x) => x === "--settings")).toHaveLength(1);
+  });
+
   it("T11. asks for the model's output as it is written (partial messages), once, in every run", () => {
     for (const a of [
       claudeArgs({ permissionMode: "acceptEdits", allowedTools: ["Read"], model: "sonnet", sessionId: "s1", systemPrompt: "P" }),
@@ -1099,6 +1111,13 @@ describe("a Claude Code member's session", () => {
     await both(2);
     expect(await of("w1", 1)).toEqual({ strict: "1", lean: false, codeMode: false, plugin: true });
     expect(await of("lead", 1)).toEqual({ strict: "0", lean: true, codeMode: false, plugin: true });
+    // The cache's lifetime from [drivers.claude] reaches a lead's and a worker's Claude Code alike.
+    Object.assign(claudeConfig, { cacheTtl: "5m" });
+    await both(3);
+    for (const member of ["w1", "lead"]) {
+      const r = (await runs()).filter((x) => x.member === member)[2]!;
+      expect(JSON.parse(r.args[r.args.indexOf("--settings") + 1]!)).toEqual({ env: { CLAUDE_CODE_PROMPT_CACHE_TTL: "5m" } });
+    }
   });
 
   it("counts what a turn's unseen model calls read, from the result's exact usage", async () => {

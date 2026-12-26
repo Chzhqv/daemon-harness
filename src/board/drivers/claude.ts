@@ -104,6 +104,8 @@ export interface ClaudeRunOptions {
   pluginDir?: string;
   /** Run with Code Mode. */
   codeMode?: boolean;
+  /** The prompt cache's lifetime for the member's conversation; unset: Claude Code's own choice. */
+  cacheTtl?: "5m" | "1h";
   /** Run with the project's settings only. */
   leanSession?: boolean;
   /** The whole environment of the run; unset: the daemon's own with `env` added. */
@@ -166,8 +168,14 @@ export function isLostSession(text: string): boolean {
 }
 
 export function claudeArgs(
-  o: Pick<ClaudeRunOptions, "permissionMode" | "allowedTools" | "deniedTools" | "model" | "effort" | "sessionId" | "systemPrompt" | "pluginDir" | "codeMode" | "leanSession">,
+  o: Pick<ClaudeRunOptions, "permissionMode" | "allowedTools" | "deniedTools" | "model" | "effort" | "sessionId" | "systemPrompt" | "pluginDir" | "codeMode" | "cacheTtl" | "leanSession">,
 ): string[] {
+  // Under -p, Code Mode is taken only from the env block of --settings, never from the environment;
+  // the cache's lifetime goes the same way, so a member's Bash does not get it as a variable.
+  const settingsEnv = {
+    ...(o.codeMode === true ? { CLAUDE_CODE_EXPERIMENTAL_CODE_MODE: "1" } : {}),
+    ...(o.cacheTtl !== undefined ? { CLAUDE_CODE_PROMPT_CACHE_TTL: o.cacheTtl } : {}),
+  };
   return [
     "-p",
     "--output-format",
@@ -190,8 +198,7 @@ export function claudeArgs(
     ...(o.sessionId !== undefined ? ["--resume", o.sessionId] : []),
     // The member plugin: the board tools, and Claude Code's own team tools gone.
     ...(o.pluginDir !== undefined ? ["--plugin-dir", o.pluginDir] : []),
-    // Under -p, Code Mode is taken only from the env block of --settings, never from the environment.
-    ...(o.codeMode === true ? ["--settings", JSON.stringify({ env: { CLAUDE_CODE_EXPERIMENTAL_CODE_MODE: "1" } })] : []),
+    ...(Object.keys(settingsEnv).length > 0 ? ["--settings", JSON.stringify({ env: settingsEnv })] : []),
     // Only the project's own settings: none of the user's plugins, skills, hooks or settings.
     ...(o.leanSession === true ? ["--setting-sources", "project"] : []),
     "--append-system-prompt",
